@@ -185,7 +185,7 @@ export async function agentAccess(headers: Headers, id: string): Promise<"ok" | 
 
 /** Routes that still make sense for a destroyed workspace: read the record/snapshot, see attempts, stop it. */
 const LENIENT = /^\/api\/playgrounds\/[^/]+(\/snapshot(\.tar)?|\/attempts)?$/;
-const RESUMING = /\/(preview\/ensure|agent\/run)$/;
+const RESUMING = /\/(preview\/ensure|agent\/run|heartbeat)$/;
 
 async function authz(c: any, next: () => Promise<void>) {
   const path = c.req.path as string;

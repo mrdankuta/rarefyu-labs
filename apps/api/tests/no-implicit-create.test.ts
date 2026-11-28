@@ -154,6 +154,10 @@ describe("pause and seat revocation reach the websocket", () => {
     expect(await upgradeStatus(id, h)).toBe(503);
     expect(await connect(id, h)).toBe("refused");
     expect(getPlayground(id)!.status).toBe("sleeping");
+    // the heartbeat is the other way a hibernated workspace wakes: also refused, and it stays asleep
+    const hb = await app.request(`/api/playgrounds/${id}/heartbeat`, { method: "POST", headers: h });
+    expect(hb.status).toBe(503);
+    expect(getPlayground(id)!.status).toBe("sleeping");
     setCreationPaused(false);
     expect(await connect(id, h)).toBe("open");
     await driver.destroy(id);
