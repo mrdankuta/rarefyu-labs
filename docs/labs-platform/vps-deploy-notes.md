@@ -40,3 +40,14 @@ Panels have draggable dividers in the 12px gaps (Classic: Learn | Explorer | edi
 The official "Submit for grade" route runs a lesson check script as a process on the API host, which is unsafe on a shared host. It is off by default: `GRADING_ENABLED` is unset or `0` in `.env`, and the API answers the grade route with HTTP 503 and `{"error":"grading is unavailable","code":"grading_disabled"}` without running anything. The lab page shows "Grading is unavailable right now". The Caddyfile also answers that route with the same 503 so a mistaken `GRADING_ENABLED=1` is still not reachable from outside. The in-lab "Check" button is unaffected: with the Docker drivers it runs inside the student's own workspace container (with `DRIVER=local`, a dev-only mode, everything runs on the host anyway).
 
 Only set `GRADING_ENABLED=1` on a laptop for local development (the grading tests do this themselves). Re-enable on the VPS only after grading runs in an isolated sandbox, and remove the Caddyfile block at the same time. After changing the switch: `docker compose --env-file .env -f infra/compose.yaml up -d api`.
+
+## Workspaces are created in one place only (security hardening #56/#58)
+
+Only `POST /api/playgrounds` creates a workspace, and it enforces the seat, the pause switch, `MAX_WORKSPACES_GLOBAL`
+and `MAX_WORKSPACES_PER_IP` (the guided-session route enforces the same pause and caps). The terminal websocket, file,
+preview and agent routes only *resume* an existing workspace: an unknown or destroyed id is "not found" and nothing is
+created, and the owner check fails closed. A workspace is reachable only while its record exists, is not destroyed,
+belongs to the caller, and its seat is still valid. Pausing creation (`POST /api/admin/creation`) now also refuses
+terminal websockets, agent routes and preview start (HTTP 503) until resumed; the kill switch destroys everything.
+A seat removed in the seat store behind the API's back is noticed within ~5 s and its workspace is destroyed.
+No deploy change needed. The web client already creates through the creation route and then connects.
