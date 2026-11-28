@@ -47,7 +47,8 @@ Only `POST /api/playgrounds` creates a workspace, and it enforces the seat, the 
 and `MAX_WORKSPACES_PER_IP` (the guided-session route enforces the same pause and caps). The terminal websocket, file,
 preview and agent routes only *resume* an existing workspace: an unknown or destroyed id is "not found" and nothing is
 created, and the owner check fails closed. A workspace is reachable only while its record exists, is not destroyed,
-belongs to the caller, and its seat is still valid. Pausing creation (`POST /api/admin/creation`) now also refuses
-terminal websockets, agent routes and preview start (HTTP 503) until resumed; the kill switch destroys everything.
+belongs to the caller, and its seat is still valid. Pausing creation (`POST /api/admin/creation`) stops new workspaces and the waking of hibernated ones (HTTP 503 on the
+terminal websocket, agent routes and preview start) but does not cut off students whose workspace is already running;
+the kill switch is the tool that destroys everything.
 A seat removed in the seat store behind the API's back is noticed within ~5 s and its workspace is destroyed.
 No deploy change needed. The web client already creates through the creation route and then connects.

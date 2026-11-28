@@ -142,7 +142,8 @@ export type GateResult =
  * The one door to an existing workspace. RESUME-ONLY: the record must exist, not be destroyed, belong to the
  * caller, and (for class workspaces) its seat must still be valid; nothing here ever creates a workspace.
  * `resume` is for anything that starts or reattaches a process (terminal, agent, preview): it also honours
- * the admin pause. `lenient` skips the destroyed/seat/pause checks for reading the record, its snapshot and
+ * the admin pause, but only for a hibernated ("sleeping") workspace: pausing stops new work starting, it never
+ * cuts off a student who is already running. `lenient` skips the destroyed/seat/pause checks for reading the record, its snapshot and
  * stopping it.
  */
 export async function workspaceGate(
@@ -169,7 +170,7 @@ export async function workspaceGate(
       return { ok: false, status: 404, error: "playground not found" };
     }
   }
-  if (opts.resume && isCreationPaused()) return { ok: false, status: 503, error: "workspaces are paused right now" };
+  if (opts.resume && isCreationPaused() && rec.status === "sleeping") return { ok: false, status: 503, error: "workspaces are paused right now" };
   return { ok: true, rec };
 }
 

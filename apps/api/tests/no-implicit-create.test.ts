@@ -140,14 +140,20 @@ describe("the owner check fails closed", () => {
 });
 
 describe("pause and seat revocation reach the websocket", () => {
-  test("creation paused: the owner's websocket is refused and the workspace stays untouched", async () => {
+  test("creation paused: students already working keep their terminal; only waking a stopped workspace is refused", async () => {
     const res = await create();
     const id = (await res.json()).id;
     const h = { cookie: `rfy_sid=${cookieFrom(res)}` };
     expect(await connect(id, h)).toBe("open");
     setCreationPaused(true);
+    // live workspace: reconnect (refresh) still works, files still readable
+    expect(await connect(id, h)).toBe("open");
+    expect((await app.request(`/api/playgrounds/${id}/files`, { headers: h })).status).toBe(200);
+    // the same workspace once hibernated would have to be started again: refused while paused
+    getPlayground(id)!.status = "sleeping";
     expect(await upgradeStatus(id, h)).toBe(503);
     expect(await connect(id, h)).toBe("refused");
+    expect(getPlayground(id)!.status).toBe("sleeping");
     setCreationPaused(false);
     expect(await connect(id, h)).toBe("open");
     await driver.destroy(id);
