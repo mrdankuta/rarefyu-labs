@@ -216,6 +216,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("terminal executes input and replays scrollback on reattach", async () => {
       const id = sid("term");
+      await d.create(id); // drivers resume only; creating is explicit
       const term = await d.openTerminal(id, "t1");
       let out = "";
       term.onData((x) => (out += x));
@@ -227,6 +228,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("terminals are independent per termId", async () => {
       const id = sid("multi");
+      await d.create(id); // drivers resume only; creating is explicit
       const a = await d.openTerminal(id, "a");
       const b = await d.openTerminal(id, "b");
       a.write("echo only-in-a\n");
@@ -237,6 +239,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("closeTerminal kills that shell only; reopening gives a fresh shell", async () => {
       const id = sid("close");
+      await d.create(id); // drivers resume only; creating is explicit
       const a = await d.openTerminal(id, "a");
       const b = await d.openTerminal(id, "b");
       a.write("echo marker-a\n");
@@ -254,6 +257,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("terminal and run see the same workspace", async () => {
       const id = sid("shared");
+      await d.create(id); // drivers resume only; creating is explicit
       await d.writeFile(id, "from-api.txt", "api-wrote-this");
       const term = await d.openTerminal(id, "t1");
       term.write("cat from-api.txt\n");
@@ -266,6 +270,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("files: write, read, list, nested dirs", async () => {
       const id = sid("files");
+      await d.create(id); // drivers resume only; creating is explicit
       await d.writeFile(id, "src/app.txt", "hello");
       const r = await d.readFile(id, "src/app.txt");
       expect(r).toEqual({ content: "hello", truncated: false });
@@ -285,6 +290,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("files: rename and delete, guarded", async () => {
       const id = sid("mv");
+      await d.create(id); // drivers resume only; creating is explicit
       await d.writeFile(id, "a.txt", "A");
       await d.writeFile(id, "dir/b.txt", "B");
       await d.renamePath(id, "a.txt", "sub/renamed.txt");
@@ -319,6 +325,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("snapshot streams a tarball containing workspace files", async () => {
       const id = sid("snap");
+      await d.create(id); // drivers resume only; creating is explicit
       await d.writeFile(id, "keep.txt", "snapshot-me");
       const bytes = new Uint8Array(await new Response(await d.snapshotTar(id)).arrayBuffer());
       expect(bytes.length).toBeGreaterThan(20);
@@ -328,6 +335,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("hibernate stops terminals but keeps files; wake restores access", async () => {
       const id = sid("hib");
+      await d.create(id); // drivers resume only; creating is explicit
       await d.writeFile(id, "persist.txt", "still-here");
       const term = await d.openTerminal(id, "t1");
       term.write("echo before-hibernate\n");
@@ -364,6 +372,7 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
 
     t("destroy removes the workspace", async () => {
       const id = sid("destroy");
+      await d.create(id); // drivers resume only; creating is explicit
       await d.writeFile(id, "gone.txt", "bye");
       await d.openTerminal(id, "t1");
       await d.destroy(id);

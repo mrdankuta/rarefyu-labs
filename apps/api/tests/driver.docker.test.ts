@@ -107,6 +107,7 @@ describe("docker driver: isolation and hardening", () => {
 
   t("hibernate really stops the container; wake restores it with files", async () => {
     const id = sid("hib");
+    await d.create(id);
     await d.writeFile(id, "keep.txt", "kept");
     await d.hibernate(id);
     expect(sh(["inspect", "--format", "{{.State.Running}}", `rfy-${id}`]).out.trim()).toBe("false");

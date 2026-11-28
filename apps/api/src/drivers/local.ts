@@ -96,7 +96,7 @@ export class LocalDriver implements ExecDriver {
   }
 
   async injectCredentials(sessionId: string, files: { path: string; content: string }[]) {
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     const home = this.home(sessionId);
     for (const f of files) {
       assertHomeRel(f.path);
@@ -148,11 +148,16 @@ export class LocalDriver implements ExecDriver {
     return { workspaceDir: dir };
   }
 
+  /** Resume-only guard: every method except create() requires the workspace to exist already. */
+  private async mustExist(sessionId: string) {
+    if (!(await Bun.file(`${this.dir(sessionId)}/README.md`).exists())) throw new Error(`no such workspace: ${sessionId}`);
+  }
+
   async openTerminal(sessionId: string, termId: string): Promise<TerminalHandle> {
     const key = `${sessionId}/${termId}`;
     let shell = this.shells.get(key);
     if (!shell) {
-      await this.create(sessionId); // idempotent
+      await this.mustExist(sessionId);
       shell = new Shell(this.dir(sessionId), await this.homeIfInjected(sessionId));
       this.shells.set(key, shell);
     }
@@ -185,7 +190,7 @@ export class LocalDriver implements ExecDriver {
 
   async run(sessionId: string, cmd: string, opts?: { timeoutMs?: number; stdin?: string }) {
     const dir = this.dir(sessionId);
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     const timeout = opts?.timeoutMs ?? 30_000;
     const home = await this.homeIfInjected(sessionId);
     const servicePort = await this.servicePort(sessionId);
@@ -214,7 +219,7 @@ export class LocalDriver implements ExecDriver {
   }
 
   async archiveZip(sessionId: string, sub = "", opts?: { heavy?: boolean }): Promise<ReadableStream<Uint8Array>> {
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     const proc = Bun.spawn(["python3", TRANSFER, this.dir(sessionId), "zip-out", sub || ".", ...(opts?.heavy ? ["--heavy"] : [])], {
       stdout: "pipe", stderr: "ignore", stdin: "ignore",
     });
@@ -222,13 +227,13 @@ export class LocalDriver implements ExecDriver {
   }
 
   async readBytes(sessionId: string, path: string): Promise<ReadableStream<Uint8Array>> {
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     const proc = Bun.spawn(["python3", TRANSFER, this.dir(sessionId), "cat", path], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
     return proc.stdout as unknown as ReadableStream<Uint8Array>;
   }
 
   async importUpload(sessionId: string, dest: string, input: ImportInput): Promise<TransferResult> {
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     const body = input.kind === "zip" ? input.data : frameFiles(input.files);
     const proc = Bun.spawn(["python3", TRANSFER, this.dir(sessionId), input.kind === "zip" ? "unzip" : "put", dest || "."], {
       stdin: new Blob([body as BlobPart]), stdout: "pipe", stderr: "pipe",
@@ -240,7 +245,7 @@ export class LocalDriver implements ExecDriver {
 
   async snapshotTar(sessionId: string): Promise<ReadableStream<Uint8Array>> {
     const dir = this.dir(sessionId);
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     // GNU tar to stdout; stream bytes straight to the response.
     const proc = Bun.spawn(["tar", "-czf", "-", "-C", dir, "."], {
       stdout: "pipe",
@@ -271,7 +276,7 @@ export class LocalDriver implements ExecDriver {
   async startAgentServer(sessionId: string, password: string): Promise<WorkspaceAddress> {
     const cur = await this.agentServerAddress(sessionId);
     if (cur) return cur;
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     // All local workspaces share the host's loopback, so each gets its own free port
     // (the Docker driver uses one fixed port per container).
     const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
@@ -321,7 +326,7 @@ export class LocalDriver implements ExecDriver {
 
   async wake(sessionId: string): Promise<void> {
     // Shells are opened lazily by openTerminal; just make sure files exist.
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
   }
 
   async address(_sessionId: string, port: number): Promise<WorkspaceAddress> {
@@ -355,11 +360,11 @@ export class LocalDriver implements ExecDriver {
   }
 
   private async ensureStarter(sessionId: string) {
-    await this.create(sessionId); // create() owns the starter snapshot
+    await this.mustExist(sessionId);
   }
 
   async walkFiles(sessionId: string) {
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     const root = this.resolve(sessionId, "");
     const proc = Bun.spawn(walkArgs("."), { cwd: root, stdout: "pipe", stderr: "pipe" });
     const [text] = await Promise.all([new Response(proc.stdout as unknown as ReadableStream).text(), proc.exited]);
@@ -367,7 +372,7 @@ export class LocalDriver implements ExecDriver {
   }
 
   async listFiles(sessionId: string, sub = "") {
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     const dir = this.resolve(sessionId, sub);
     // `ls -p` marks dirs with trailing `/`; dotfiles (incl. starter state) hidden.
     const proc = Bun.spawn(["ls", "-p", dir], { stdout: "pipe", stderr: "pipe" });
@@ -410,7 +415,7 @@ export class LocalDriver implements ExecDriver {
   async writeFile(sessionId: string, path: string, content: string) {
     if (content.length > 1024 * 1024) throw new Error("file too large (1MB cap)");
     const full = this.resolve(sessionId, path);
-    await this.create(sessionId);
+    await this.mustExist(sessionId);
     await Bun.write(full, content);
     return { bytes: new TextEncoder().encode(content).length };
   }

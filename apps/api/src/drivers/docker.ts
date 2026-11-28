@@ -157,7 +157,9 @@ export class DockerDriver implements ExecDriver {
       if (r.exitCode !== 0) throw new Error(`cannot start workspace: ${r.stderr.trim()}`);
       return;
     }
-    await this.create(id);
+    // Resume-only: a missing container is never recreated here. Creation goes through create(), called
+    // solely by the authenticated creation route.
+    throw new Error(`no such workspace: ${id}`);
   }
 
   async previewPort(_sessionId: string): Promise<number> {
