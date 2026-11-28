@@ -20,7 +20,7 @@ import { Hono } from "hono";
 import type { AgentServers, AgentTarget } from "./agent-server";
 import { createSseRedactor, redactJsonText } from "./agent-redact";
 
-export type Access = "ok" | "denied" | "missing";
+export type Access = "ok" | "denied" | "missing" | "paused" | "unavailable";
 
 export interface AgentRouteDeps {
   servers: AgentServers;
@@ -114,6 +114,8 @@ export function agentRoutes(deps: AgentRouteDeps) {
     const a = await deps.access(c.req.raw.headers, c.req.param("id"));
     if (a === "missing") return c.json({ error: "playground not found" }, 404);
     if (a === "denied") return c.json({ error: "not your workspace" }, 403);
+    if (a === "paused") return c.json({ error: "workspaces are paused right now" }, 503);
+    if (a === "unavailable") return c.json({ error: "the class service is unreachable right now — try again in a moment" }, 503);
     return null;
   };
 

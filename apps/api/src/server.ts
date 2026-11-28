@@ -1,6 +1,5 @@
-import { agentAccess, agentServers, app, canAccess } from "./app";
+import { agentAccess, agentServers, app, workspaceGate } from "./app";
 import { upstreamPath } from "./agent-proxy";
-import { getPlayground } from "./playgrounds";
 import { driver } from "./drivers";
 import { resolvePreviewTarget } from "./preview-proxy";
 
@@ -24,7 +23,10 @@ export function startServer(port: number) {
       if (am && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
         const id = decodeURIComponent(am[1]!);
         const a = await agentAccess(req.headers, id);
-        if (a !== "ok") return new Response(a === "missing" ? "playground not found" : "not your workspace", { status: a === "missing" ? 404 : 403 });
+        if (a !== "ok") {
+          const status = a === "missing" ? 404 : a === "denied" ? 403 : 503;
+          return new Response(a === "missing" ? "playground not found" : a === "denied" ? "not your workspace" : "workspace unavailable", { status });
+        }
         const path = upstreamPath(id, url.pathname);
         const t = await agentServers.target(id);
         if (path === null) return new Response("not found", { status: 404 });
@@ -36,8 +38,9 @@ export function startServer(port: number) {
       if (url.pathname === "/ws/terminal") {
         const session = url.searchParams.get("session") ?? "";
         const term = url.searchParams.get("term") ?? "main";
-        const rec = getPlayground(session);
-        if (rec && !(await canAccess(req.headers, rec))) return new Response("not your workspace", { status: 403 });
+        // Resume-only: unknown, destroyed, revoked or paused workspaces are refused here and nothing is created.
+        const g = await workspaceGate(req.headers, session, { resume: true });
+        if (!g.ok) return new Response(g.error, { status: g.status });
         const data: WsData = { kind: "terminal", session, term };
         if (server.upgrade(req, { data })) return undefined as unknown as Response;
         return new Response("websocket upgrade failed", { status: 426 });

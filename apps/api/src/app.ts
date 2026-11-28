@@ -5,6 +5,8 @@ import {
   cookieOfKey,
   createPlayground,
   destroyPlayground,
+  type PlaygroundRecord,
+  assertCapacity,
   getAllPlaygroundIds,
   getPlayground,
   heartbeat,
@@ -19,7 +21,7 @@ import {
   sweepPlaygrounds,
   takeWoke,
 } from "./playgrounds";
-import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, type Seat } from "./seats";
+import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, seatIsValid, type Seat } from "./seats";
 import { driver } from "./drivers";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
@@ -33,6 +35,7 @@ import { agentRoutes } from "./agent-proxy";
 import { listTracks, loadTrack, trackLayout } from "./tracks";
 import { getAttempts, getProgress, runCheck, runSolve } from "./checks";
 import {
+  countGuided,
   countGuidedToday,
   createGuidedRec,
   destroyGuided,
@@ -113,30 +116,81 @@ async function callerOf(c: Parameters<typeof cookieOf>[0]) {
 }
 
 /**
- * Workspace access rule. Set ENFORCE_OWNERSHIP=0 only in dev/tests.
+ * Workspace access rule. Set ENFORCE_OWNERSHIP=0 only in dev/tests. Fails CLOSED: no record, or a record
+ * with no owner on it, is never accessible.
  * User-owned workspaces need that user; anonymous ones need the cookie they were created with.
  */
-async function canAccess(headers: Headers, rec: { userId?: string; ownerKey: string }): Promise<boolean> {
+async function canAccess(headers: Headers, rec: { userId?: string; ownerKey: string } | undefined): Promise<boolean> {
+  if (!rec) return false;
   if (process.env.ENFORCE_OWNERSHIP === "0") return true;
   const c = { req: { header: (n: string) => headers.get(n) ?? undefined } };
   if (rec.userId) return (await resolveUser(c)) === rec.userId;
   const recCookie = cookieOfKey(rec.ownerKey);
-  return recCookie === "anon" || cookieOf(c) === recCookie;
+  if (!rec.ownerKey || recCookie === "anon") return false; // no owner recorded: nobody can prove they are it
+  return cookieOf(c) === recCookie;
 }
 export { canAccess };
 
 /** Per-workspace OpenCode servers (spec #50), started on demand through the driver. */
 export const agentServers = new AgentServers(driver);
-/** Same ownership rule as every other workspace route; a destroyed workspace is "missing". */
-export async function agentAccess(headers: Headers, id: string): Promise<"ok" | "denied" | "missing"> {
+
+export type GateResult =
+  | { ok: true; rec: PlaygroundRecord }
+  | { ok: false; status: 403 | 404 | 503; error: string };
+
+/**
+ * The one door to an existing workspace. RESUME-ONLY: the record must exist, not be destroyed, belong to the
+ * caller, and (for class workspaces) its seat must still be valid; nothing here ever creates a workspace.
+ * `resume` is for anything that starts or reattaches a process (terminal, agent, preview): it also honours
+ * the admin pause. `lenient` skips the destroyed/seat/pause checks for reading the record, its snapshot and
+ * stopping it.
+ */
+export async function workspaceGate(
+  headers: Headers,
+  id: string,
+  opts: { resume?: boolean; lenient?: boolean } = {},
+): Promise<GateResult> {
   const rec = getPlayground(id);
-  if (!rec || rec.status === "destroyed") return "missing";
-  return (await canAccess(headers, rec)) ? "ok" : "denied";
+  if (!rec) return { ok: false, status: 404, error: "playground not found" };
+  if (!(await canAccess(headers, rec))) return { ok: false, status: 403, error: "not your workspace" };
+  if (opts.lenient) return { ok: true, rec };
+  if (rec.status === "destroyed") return { ok: false, status: 404, error: "playground not found" };
+  if (rec.seatId) {
+    let valid: boolean;
+    try {
+      valid = await seatIsValid(rec.seatId);
+    } catch {
+      return { ok: false, status: 503, error: "the class service is unreachable right now — try again in a moment" };
+    }
+    if (!valid) {
+      // Seat revoked behind our back (e.g. in the seat backend): end the workspace, its key lives in it.
+      destroyPlayground(rec.id);
+      void driver.destroy(rec.id).catch(() => {});
+      return { ok: false, status: 404, error: "playground not found" };
+    }
+  }
+  if (opts.resume && isCreationPaused()) return { ok: false, status: 503, error: "workspaces are paused right now" };
+  return { ok: true, rec };
 }
 
+/** Agent-route flavour of the gate (see agent-proxy.ts `Access`). */
+export async function agentAccess(headers: Headers, id: string): Promise<"ok" | "denied" | "missing" | "paused" | "unavailable"> {
+  const g = await workspaceGate(headers, id, { resume: true });
+  if (g.ok) return "ok";
+  if (g.status === 403) return "denied";
+  if (g.status === 404) return "missing";
+  return g.error.includes("paused") ? "paused" : "unavailable";
+}
+
+/** Routes that still make sense for a destroyed workspace: read the record/snapshot, see attempts, stop it. */
+const LENIENT = /^\/api\/playgrounds\/[^/]+(\/snapshot(\.tar)?|\/attempts)?$/;
+const RESUMING = /\/(preview\/ensure|agent\/run)$/;
+
 async function authz(c: any, next: () => Promise<void>) {
-  const rec = getPlayground(c.req.param("id"));
-  if (rec && !(await canAccess(c.req.raw.headers, rec))) return c.json({ error: "not your workspace" }, 403);
+  const path = c.req.path as string;
+  const lenient = LENIENT.test(path) && (c.req.method === "GET" || c.req.method === "DELETE");
+  const g = await workspaceGate(c.req.raw.headers, c.req.param("id"), { lenient, resume: RESUMING.test(path) });
+  if (!g.ok) return c.json({ error: g.error }, g.status);
   await next();
 }
 app.use("/api/playgrounds/:id", authz);
@@ -680,6 +734,14 @@ app.post("/api/guided-sessions", async (c) => {
       { error: q.error, remedy: q.remedy, retryAfterSec: q.retryAfterSec },
       429,
     );
+  // Same pause + global/per-IP caps as the main creation route (guided sessions hold a container too).
+  try {
+    assertCapacity(`${clientIp(c)}::guided`, countGuided());
+  } catch (err) {
+    const { status = 500, code } = err as { status?: number; code?: string };
+    if (code === "at_capacity") c.header("Retry-After", String(CAPACITY_RETRY_SEC));
+    return c.json({ error: (err as Error).message, code }, status as 429 | 503 | 500);
+  }
   const rec = createGuidedRec({
     userId: gate.userId,
     organizationId: body.orgId ? String(body.orgId) : undefined,

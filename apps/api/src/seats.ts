@@ -44,6 +44,7 @@ function load() {
   if (loaded === f) return;
   seats.clear();
   byCode.clear();
+  validity.clear();
   loaded = f;
   if (!existsSync(f)) return;
   for (const s of JSON.parse(readFileSync(f, "utf8")) as Seat[]) {
@@ -157,14 +158,32 @@ export async function listSeats(): Promise<Omit<Seat, "key">[]> {
 }
 
 export async function removeSeat(id: string): Promise<boolean> {
+  validity.delete(id);
   if (!convexUrl()) return fileRemove(id);
   return convex<boolean>("mutation", "seats:remove", { secret: secret(), id });
+}
+
+const SEAT_VALID_TTL_MS = 5_000;
+const validity = new Map<string, { ok: boolean; at: number }>();
+
+/**
+ * Is this seat still good (exists, not revoked)? Gate for resuming a workspace: a revoked seat must not
+ * keep a workspace reachable. Cached for a few seconds so file polling does not hit the seat backend on
+ * every request. Throws SeatBackendError when the backend cannot answer; callers fail closed.
+ */
+export async function seatIsValid(id: string, now = Date.now()): Promise<boolean> {
+  const hit = validity.get(id);
+  if (hit && now - hit.at < SEAT_VALID_TTL_MS) return hit.ok;
+  const ok = !!(await getSeat(id));
+  validity.set(id, { ok, at: now });
+  return ok;
 }
 
 /** Test helper: forget in-memory state (does not touch the file). */
 export function resetSeatsCache() {
   seats.clear();
   byCode.clear();
+  validity.clear();
   loaded = null;
 }
 

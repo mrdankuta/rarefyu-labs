@@ -145,9 +145,11 @@ describe("grading disabled (default)", () => {
     expect(after).toEqual(before);
   });
 
-  test("disabled response comes before any session lookup", async () => {
+  test("disabled grading runs nothing: 503 for a real workspace, 404 for an unknown id", async () => {
     delete process.env.GRADING_ENABLED;
-    const res = await grade("no-such-id", "d3");
-    expect(res.status).toBe(503);
+    const real = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-session-key": "grade-off" }, body: "{}" });
+    const id = (await real.json()).id;
+    expect((await grade(id, "d3")).status).toBe(503);
+    expect((await grade("no-such-id", "d3")).status).toBe(404);
   });
 });
