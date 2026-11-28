@@ -136,7 +136,9 @@
       if (r.status === 404) throw new Error("gone — it expired or was stopped");
       if (r.status === 403) throw new Error("this workspace belongs to another browser or account");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      pg = await r.json();
+      const got = await r.json();
+      if (got?.status === "destroyed") throw new Error("gone — it expired, was stopped, or its class seat ended");
+      pg = got;
       TRACK = pg?.track ?? "";
       tickTtl();
     } catch (e) {
@@ -1190,6 +1192,7 @@
     window.addEventListener("keydown", onGlobalKey);
     window.addEventListener("resize", refitTerms);
     loadSession().then(async () => {
+      if (!pg) return; // not found / not yours: nothing to attach to, and nothing may be created by trying
       loadAgentStatus(); loadTrack();
       await loadLayout();
       ensurePreviewTab();
@@ -1248,6 +1251,14 @@
 
   <input type="file" multiple hidden bind:this={filePick} onchange={onPicked} aria-label="upload files" />
   <input type="file" hidden webkitdirectory bind:this={dirPick} onchange={onPicked} aria-label="upload folder" />
+
+  {#if loadError && !pg}
+    <main class="gone" role="alert" data-testid="workspace-unavailable">
+      <h1>Workspace not found</h1>
+      <p>{loadError.replace(/^couldn't load this playground \((.*)\)$/, "$1")}</p>
+      <p><button class="retry" onclick={loadSession}>↻ retry</button> <a href="/">← open a workspace</a></p>
+    </main>
+  {/if}
 
   <div class="dock" bind:this={dockEl} style={paneVars(panes)} class:learn={hasLesson && !hideLearn} class:chat={shell === "chat"} class:dfiles={drawer === "files"} class:dterm={drawer === "terminal"}>
     {#if hasLesson && !hideLearn}
@@ -1610,6 +1621,8 @@
   .retry,.mini{background:var(--accent);color:var(--accent-ink);border:0;border-radius:6px;padding:5px 12px;font-size:12px;cursor:pointer}
   .mini.ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
   .errtxt{color:var(--danger)}
+  .gone{position:fixed;inset:56px 0 0;z-index:50;display:grid;place-content:center;gap:.5rem;text-align:center;background:var(--bg,#0b1b26)}
+  .gone h1{font-size:1.4rem;margin:0}
 
   .dock{flex:1;min-height:0;display:grid;grid-template-columns:var(--w-files,236px) minmax(0,1fr) var(--w-right,minmax(360px,44%));gap:12px;padding:12px;position:relative}
   .dock.learn{grid-template-columns:var(--w-steps,minmax(240px,24%)) var(--w-files,220px) minmax(0,1fr) var(--w-right,minmax(340px,38%))}
