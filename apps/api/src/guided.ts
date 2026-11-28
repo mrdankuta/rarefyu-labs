@@ -19,6 +19,11 @@ export function clearGuided() {
   guided.clear();
 }
 
+/** Live guided sessions across all users (each holds a workspace container, so they count toward the global cap). */
+export function countGuided(): number {
+  return [...guided.values()].filter((g) => g.status === "active").length;
+}
+
 export function listGuided(userId: string): GuidedRecord[] {
   return [...guided.values()].filter((g) => g.userId === userId && g.status === "active");
 }

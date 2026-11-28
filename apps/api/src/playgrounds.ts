@@ -95,7 +95,8 @@ export const cookieOfKey = (ownerKey: string) => {
   return i < 0 ? "anon" : ownerKey.slice(i + 2) || "anon";
 };
 
-function assertCapacity(ownerKey: string) {
+/** Throws a coded error if one more workspace may not be created now (pause, per-owner, per-IP, global). */
+export function assertCapacity(ownerKey: string, extraRunning = 0) {
   if (creationPaused) throw capErr("new playgrounds are temporarily paused", 503, "paused");
   const lim = getLimits();
   let mine = 0, sameIp = 0, running = 0;
@@ -109,7 +110,7 @@ function assertCapacity(ownerKey: string) {
     throw capErr(`quota exceeded: ${lim.perOwner} concurrent playground session${lim.perOwner === 1 ? "" : "s"}`, 429, "quota_owner");
   if (sameIp >= lim.perIp)
     throw capErr(`quota exceeded: ${lim.perIp} concurrent playground sessions per network`, 429, "quota_ip");
-  if (running >= lim.global)
+  if (running + extraRunning >= lim.global)
     throw capErr("the platform is at capacity right now", 503, "at_capacity");
 }
 
