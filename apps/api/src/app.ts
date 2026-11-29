@@ -89,6 +89,7 @@ import {
 import { decideCall, getAudit as getAgentAudit, getPending, redact, submitRun } from "./agent";
 import { SandboxInputError, SandboxUnavailableError } from "./drivers/sandbox";
 import { GRADING_DISABLED_CODE, GradingBusyError, GradingCancelledError, GradingInProgressError, getGrade, gradingEnabled, getSubmission, gradeWorkspace } from "./grading";
+import { buildOverview } from "./admin-overview";
 import { noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisionStart, renderMetrics } from "./metrics";
 import { adminWorkspaceDetail } from "./admin-workspace-detail";
 
@@ -312,6 +313,7 @@ function publicRec(rec: Record<string, unknown>) {
   return disk ? { ...pub, disk } : pub;
 }
 app.post("/api/playgrounds", async (c) => {
+  const requestedAt = Date.now(); // boot latency (admin overview) runs from here to ready
   const body = await c.req.json().catch(() => ({}));
   const who = await callerOf(c);
   // Rate limit by real client IP (+ session/user where there is one). The operator's admin token is exempt.
@@ -436,20 +438,16 @@ app.post("/api/playgrounds", async (c) => {
   try {
     // Provision exec workspace (warm-claim path lands here in the gVisor driver).
     noteProvisionStart(rec.id);
-    try {
-      // Every new workspace starts with the agent instruction file (never overwriting an existing one).
-      await driver.create(rec.id, { seedFiles: [{ path: AGENT_RULES_FILE, content: agentRules(await driver.previewPort(rec.id)) }] });
-    } catch (err) {
-      noteProvisionErr();
-      throw err;
-    }
+    // Every new workspace starts with the agent instruction file (never overwriting an existing one).
+    await driver.create(rec.id, { seedFiles: [{ path: AGENT_RULES_FILE, content: agentRules(await driver.previewPort(rec.id)) }] });
     if (seat) {
       await driver.injectCredentials(rec.id, credentialFiles(seat));
       await installSeatKey(driver, rec.id, seat); // OpenCode 2.x credential store (best effort)
     }
-    noteProvisionOk();
+    noteProvisionOk(Date.now() - requestedAt);
     auditEvent(who.userId ? `user:${who.userId}` : "student", "create", rec.id, rec.mode);
   } catch (err) {
+    if (!rec.endedReason) noteProvisionErr(); // a failure between "create started" and "ready" (driver or seat credentials); a seat revoked mid-build is a class decision, not a fault
     // No orphan records: failed provisioning releases the quota slot.
     const removed = rec.status === "destroyed";
     destroyPlayground(rec.id);
@@ -1015,6 +1013,8 @@ app.get(`${DASHBOARD_API_PREFIX}workspaces/:id`, async (c) => {
   const d = await adminWorkspaceDetail(c.req.param("id"));
   return d ? c.json(d) : c.json({ error: "no such workspace", code: "not_found" }, 404);
 });
+/** Host overview bar (#73): counts and numbers only, cheap enough for a 5 s poll (admin-overview.ts). */
+app.get(`${DASHBOARD_API_PREFIX}overview`, async (c) => c.json(await buildOverview()));
 /** Who am I: the admin shell shows this identity. Safe fields only. */
 app.get(`${DASHBOARD_API_PREFIX}me`, (c) => {
   const g = c.get("admin" as never) as unknown as Awaited<ReturnType<typeof requireAdminSession>> & { ok: true };

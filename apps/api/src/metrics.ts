@@ -10,7 +10,25 @@ import { getAttempts } from "./checks";
  * pipe; the metric NAMES here are the contract dashboards will use.
  */
 
-export const bootMs: number[] = []; // create → first heartbeat per session
+/** Newest-last cap for the boot-time series: a long-lived API must not grow a list per session forever. */
+export const BOOT_SAMPLES_MAX = 200;
+export function pushBounded(a: number[], v: number, max = BOOT_SAMPLES_MAX) {
+  a.push(v);
+  if (a.length > max) a.splice(0, a.length - max);
+}
+/** Nearest-rank percentile (p in 0..100) of ANY array; null when there are no samples. */
+export function percentileOf(values: readonly number[], p: number): number | null {
+  if (!values.length) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const rank = Math.ceil((Math.min(100, Math.max(0, p)) / 100) * s.length);
+  return s[Math.max(0, rank - 1)];
+}
+
+export const bootMs: number[] = []; // create → first heartbeat per session (bounded, BOOT_SAMPLES_MAX)
+/** create request → workspace ready (driver create + credentials done), bounded. Feeds the admin overview (#73). */
+export const readyMs: number[] = [];
+/** Counters and the series reset when the API process restarts: the admin overview says so. */
+export const startedAt = Date.now();
 const createdAt = new Map<string, number>();
 let provisionsOk = 0;
 let provisionsErr = 0;
@@ -18,6 +36,7 @@ let kills = 0;
 
 export function clearMetrics() {
   bootMs.length = 0;
+  readyMs.length = 0;
   createdAt.clear();
   provisionsOk = 0;
   provisionsErr = 0;
@@ -28,9 +47,13 @@ export function noteProvisionStart(id: string) {
   createdAt.set(id, Date.now());
 }
 
-export function noteProvisionOk() {
+/** `elapsedMs`: create request → ready, when the caller measured it. */
+export function noteProvisionOk(elapsedMs?: number) {
   provisionsOk++;
+  if (elapsedMs !== undefined && Number.isFinite(elapsedMs) && elapsedMs >= 0) pushBounded(readyMs, elapsedMs);
 }
+
+export const provisionCounts = () => ({ ok: provisionsOk, failed: provisionsErr });
 
 export function noteProvisionErr() {
   provisionsErr++;
@@ -40,7 +63,7 @@ export function noteHeartbeat(id: string) {
   const t0 = createdAt.get(id);
   if (t0 === undefined) return;
   createdAt.delete(id);
-  bootMs.push(Date.now() - t0);
+  pushBounded(bootMs, Date.now() - t0);
 }
 
 export function noteKill(n: number) {

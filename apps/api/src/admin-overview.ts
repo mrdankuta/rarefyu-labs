@@ -1,0 +1,149 @@
+import { readFileSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
+import { availableParallelism, loadavg } from "node:os";
+import { hostDisk } from "./disk-quota";
+import { percentileOf, provisionCounts, readyMs, startedAt } from "./metrics";
+import { getAllPlaygroundIds, getLimits, getPlayground, isCreationPaused } from "./playgrounds";
+import { listSeats } from "./seats";
+
+/**
+ * GET /api/dash/overview (spec #73): the admin top bar. COUNTS AND NUMBERS ONLY. No seat code, key, owner key, email or
+ * workspace id is ever put in this object (tests plant canaries to prove it). Polled every few seconds by every open
+ * admin tab on a 1 vCPU box, so everything here is in-memory, a procfs read, or cached with a TTL:
+ *   - snapshot dir size: one readdir + stat pass, cached 30 s, bounded to SNAPSHOT_SCAN_MAX files;
+ *   - seat listing (a Convex network call in production): cached 10 s, concurrent callers share one request;
+ *   - no docker calls anywhere.
+ * Provisioning counters and boot-time percentiles live in memory and reset when the API restarts.
+ */
+export const SNAPSHOT_TTL_MS = 30_000;
+export const SEATS_TTL_MS = 10_000;
+export const SNAPSHOT_SCAN_MAX = 5000;
+
+export interface Overview {
+  generatedAt: string;
+  workspaces: { creating: number; active: number; sleeping: number; running: number; cap: number; headroom: number; headroomPct: number };
+  creation: { paused: boolean; diskLow: boolean };
+  host: { load: [number, number, number]; cpus: number; memAvailableBytes: number; memTotalBytes: number; freeDiskBytes: number; totalDiskBytes: number };
+  snapshots: { bytes: number; files: number; truncated: boolean };
+  provisioning: { ok: number; failed: number; bootP50Ms: number | null; bootP95Ms: number | null; bootSamples: number; since: string };
+  /** null when the seat store is unreachable right now (the bar says "unavailable", not zero). */
+  seats: { total: number; inUse: number; active: number; expired: number; revoked: number } | null;
+}
+
+// --- host (procfs; zeros where it does not exist) ---
+export function readHost(read: (p: string) => string = (p) => readFileSync(p, "utf8")): Pick<Overview["host"], "load" | "cpus" | "memAvailableBytes" | "memTotalBytes"> {
+  let load: [number, number, number] = [0, 0, 0];
+  try {
+    const l = loadavg();
+    load = [l[0] ?? 0, l[1] ?? 0, l[2] ?? 0];
+    if (!l[0] && !l[1] && !l[2]) {
+      const p = read("/proc/loadavg").split(" ").map(Number);
+      load = [p[0] || 0, p[1] || 0, p[2] || 0];
+    }
+  } catch { /* unknown */ }
+  let memAvailableBytes = 0, memTotalBytes = 0;
+  try {
+    const mem = read("/proc/meminfo");
+    const kb = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(mem)?.[1] ?? 0) * 1024;
+    memAvailableBytes = kb("MemAvailable");
+    memTotalBytes = kb("MemTotal");
+  } catch { /* non-Linux dev machine: zeros, not an error */ }
+  let cpus = 0;
+  try { cpus = availableParallelism(); } catch { /* unknown */ }
+  return { load, cpus, memAvailableBytes, memTotalBytes };
+}
+
+// --- snapshot disk usage (cached) ---
+let snap: { at: number; v: Overview["snapshots"] } | null = null;
+let snapInflight: Promise<Overview["snapshots"]> | null = null;
+export const snapshotDir = () => process.env.SNAPSHOT_DIR ?? "/tmp/labs-snapshots";
+
+async function scanSnapshots(): Promise<Overview["snapshots"]> {
+  const dir = snapshotDir();
+  let bytes = 0, files = 0, truncated = false;
+  try {
+    const names = await readdir(dir);
+    for (const n of names) {
+      if (files >= SNAPSHOT_SCAN_MAX) { truncated = true; break; }
+      try {
+        const s = await stat(`${dir}/${n}`);
+        if (s.isFile()) { bytes += s.size; files++; }
+      } catch { /* deleted while scanning */ }
+    }
+  } catch { /* no directory yet: nothing stored */ }
+  return { bytes, files, truncated };
+}
+
+export async function snapshotUsage(now = Date.now()): Promise<Overview["snapshots"]> {
+  if (snap && now - snap.at < SNAPSHOT_TTL_MS) return snap.v;
+  snapInflight ??= scanSnapshots().then((v) => { snap = { at: Date.now(), v }; return v; }).finally(() => { snapInflight = null; });
+  return snapInflight;
+}
+
+// --- seats (cached; counts only, ids stay inside this module) ---
+type SeatRow = { id: string; status: "active" | "expired" | "revoked" };
+let seatCache: { at: number; rows: SeatRow[] } | null = null;
+let seatInflight: Promise<SeatRow[] | null> | null = null;
+let seatFailAt = 0;
+
+async function seatRows(now = Date.now()): Promise<SeatRow[] | null> {
+  if (seatCache && now - seatCache.at < SEATS_TTL_MS) return seatCache.rows;
+  if (!seatCache && now - seatFailAt < 5_000) return null; // do not hammer a down backend from every tab
+  seatInflight ??= listSeats()
+    .then((l) => {
+      const rows = l.map((s) => ({ id: s.id, status: s.status }));
+      seatCache = { at: Date.now(), rows };
+      return rows;
+    })
+    .catch(() => {
+      seatFailAt = Date.now();
+      return seatCache?.rows ?? null; // serve the last known figures rather than blank the bar
+    })
+    .finally(() => { seatInflight = null; });
+  return seatInflight;
+}
+
+export function resetOverviewCaches() {
+  snap = null; snapInflight = null; seatCache = null; seatInflight = null; seatFailAt = 0;
+}
+
+export async function buildOverview(now = Date.now()): Promise<Overview> {
+  let creating = 0, active = 0, sleeping = 0;
+  const liveSeatIds = new Set<string>();
+  for (const id of getAllPlaygroundIds()) {
+    const r = getPlayground(id);
+    if (!r) continue;
+    if (r.status === "creating") creating++;
+    else if (r.status === "active") active++;
+    else if (r.status === "sleeping") sleeping++;
+    if (r.seatId && r.status !== "destroyed" && !r.lostReason) liveSeatIds.add(r.seatId);
+  }
+  const cap = getLimits().global;
+  const running = creating + active;
+  const headroom = Math.max(0, cap - running);
+  const disk = hostDisk(now);
+  const [snapshots, rows] = await Promise.all([snapshotUsage(now), seatRows(now)]);
+  const counts = provisionCounts();
+
+  let seats: Overview["seats"] = null;
+  if (rows) {
+    seats = { total: rows.length, inUse: 0, active: 0, expired: 0, revoked: 0 };
+    for (const s of rows) {
+      seats[s.status]++;
+      if (s.status === "active" && liveSeatIds.has(s.id)) seats.inUse++;
+    }
+  }
+  return {
+    generatedAt: new Date(now).toISOString(),
+    workspaces: { creating, active, sleeping, running, cap, headroom, headroomPct: cap > 0 ? Math.round((headroom / cap) * 100) : 0 },
+    creation: { paused: isCreationPaused(), diskLow: disk.low },
+    host: { ...readHost(), freeDiskBytes: disk.freeBytes ?? 0, totalDiskBytes: disk.totalBytes ?? 0 },
+    snapshots,
+    provisioning: {
+      ok: counts.ok, failed: counts.failed,
+      bootP50Ms: percentileOf(readyMs, 50), bootP95Ms: percentileOf(readyMs, 95), bootSamples: readyMs.length,
+      since: new Date(startedAt).toISOString(),
+    },
+    seats,
+  };
+}
