@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { app } from "../src/app";
@@ -504,6 +504,47 @@ describe("reconcile safety: races and scope", () => {
     const real = await reconcile();
     expect(real.orphansDestroyed).toEqual([]);
   });
+  test("local driver lists only real directories with a safe name: never files, symlinks, dotfiles, dotted or spaced names", async () => {
+    const root = process.env.PLAYGROUND_ROOT!;
+    mkdirSync(join(root, "good-ws-1"), { recursive: true });
+    for (const d of [".hidden", "has space", "a.b", "_internal"]) mkdirSync(join(root, d), { recursive: true });
+    writeFileSync(join(root, "afile"), "x");
+    symlinkSync(tmpdir(), join(root, "linkdir"));
+    expect(await driver.list()).toEqual(["good-ws-1"]);
+    const real = await reconcile();
+    expect(real.orphansDestroyed).toEqual(["good-ws-1"]);
+    for (const d of [".hidden", "has space", "a.b", "_internal"]) expect(existsSync(join(root, d))).toBe(true);
+    expect(existsSync(join(root, "afile"))).toBe(true);
+    expect(existsSync(tmpdir())).toBe(true);
+  });
+  test("local driver list(): a missing root is empty, any other error fails closed (reconcile 502, nothing marked lost)", async () => {
+    expect(await driver.list()).toEqual([]); // root not created yet
+    const live = createPlayground({ ownerKey: "a::b" });
+    live.createdAt = new Date(Date.now() - 5 * minute).toISOString();
+    writeFileSync(process.env.PLAYGROUND_ROOT!, "i am a file, not a directory"); // readdir -> ENOTDIR
+    await expect(driver.list()).rejects.toBeDefined();
+    const r = await post("/api/dash/reconcile", { confirm: true });
+    expect(r.status).toBe(502);
+    expect(getPlayground(live.id)!.status).toBe("active");
+  });
+  test("a workspace created while a slow list() ran is never judged lost against that older list", async () => {
+    const orig = driver.list.bind(driver);
+    let rec: ReturnType<typeof createPlayground> | undefined;
+    (driver as { list: () => Promise<string[]> }).list = async () => {
+      const l = await orig();
+      await new Promise((r) => setTimeout(r, 40));
+      return l;
+    };
+    try {
+      rec = createPlayground({ ownerKey: "a::b" });
+      rec.createdAt = new Date(Date.now() - 30_000 + 20).toISOString(); // inside the grace window at the START of the run, outside it 40 ms later
+      const r = await reconcile();
+      expect(r.lost).not.toContain(rec.id);
+      expect(getPlayground(rec.id)!.status).toBe("active");
+    } finally {
+      (driver as { list: () => Promise<string[]> }).list = orig;
+    }
+  });
   test("a lost record is reported in the dry run and only marked on the real run", async () => {
     const live = createPlayground({ ownerKey: "a::b" }); // no workspace in the backend
     live.createdAt = new Date(Date.now() - 5 * minute).toISOString();
@@ -519,6 +560,7 @@ describe("reconcile safety: races and scope", () => {
     expect(list).toContain("label=${LABEL}");
     expect(list).toContain("r.exitCode !== 0");
     expect(src).toMatch(/const LABEL = "rfy\.workspace"/);
+    expect(list).toContain("SAFE_WORKSPACE_ID.test"); // `<no value>`, empty and odd label values are never workspace ids
   });
 });
 

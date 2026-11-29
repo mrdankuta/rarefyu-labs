@@ -101,7 +101,7 @@ export async function reconcile(opts: { dryRun?: boolean; onPlan?: (p: Reconcile
     const listed = await within(driver.list(), deadline - Date.now());
     if (listed === TIMED_OUT) throw new Error("the workspace backend did not answer in time");
     const held = new Set(listed);
-    const p = plan(held, Date.now());
+    const p = plan(held, t0); // judged as of the start: a workspace created while a slow list() ran is never "lost"
     const base = { dryRun, orphans: p.orphans, lost: p.lost, orphansDestroyed: [] as string[], removed: 0, errors: 0, timedOut: false };
     if (dryRun) return { ...base, durationMs: Date.now() - t0 };
     if (opts.onPlan && !opts.onPlan(p)) throw new ReconcileAborted("not authorised");
@@ -110,8 +110,10 @@ export async function reconcile(opts: { dryRun?: boolean; onPlan?: (p: Reconcile
     let errors = 0, timedOut = false;
     for (const id of p.orphans) {
       if (owned(id)) continue; // a record appeared since the plan: never destroy what is owned now
+      const left = deadline - Date.now();
+      if (left <= 0) { timedOut = true; break; }
       try {
-        const done = await within(driver.destroy(id), deadline - Date.now());
+        const done = await within(driver.destroy(id), left);
         if (done === TIMED_OUT) { errors++; timedOut = true; break; }
         orphansDestroyed.push(id);
         auditEvent("system", "reconcile-orphan", id, "workspace had no live session; destroyed");

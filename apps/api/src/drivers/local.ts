@@ -1,3 +1,4 @@
+import { readdir } from "node:fs/promises";
 import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
 import { assertHomeRel, resolveInside } from "./paths";
@@ -9,6 +10,8 @@ const playgroundRoot = () => process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgroun
 /** The same helper the lab image ships; found in the repo checkout when not on PATH. */
 const TRANSFER =
   process.env.LAB_TRANSFER ?? new URL("../../../../images/base-lab/lab-transfer", import.meta.url).pathname;
+/** A workspace folder name we would ever have created (uuid or test id): no dots, no leading "_" (internal dirs), no spaces. */
+const SAFE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const RING_MAX = 50 * 1024; // 50KB WS replay ring (plan.md T4.2)
 
 /** One persistent shell: long-lived bash + output ring + subscribers. */
@@ -358,8 +361,16 @@ export class LocalDriver implements ExecDriver {
   }
 
   async list(): Promise<string[]> {
-    const r = await Bun.$`ls -1 ${playgroundRoot()}`.quiet().nothrow();
-    return r.exitCode === 0 ? r.stdout.toString().split("\n").map((l: string) => l.trim()).filter((l: string) => Boolean(l) && !l.startsWith("_")) : [];
+    // Only real directories with a safe name count (never files, symlinks, dotfiles or internal `_` dirs). A missing root
+    // is empty; any other error THROWS so reconcile fails closed instead of treating live workspaces as missing.
+    let entries;
+    try {
+      entries = await readdir(playgroundRoot(), { withFileTypes: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+      throw e;
+    }
+    return entries.filter((e) => e.isDirectory() && SAFE_WORKSPACE_ID.test(e.name)).map((e) => e.name);
   }
 
   async diskUsageBytes(sessionId: string): Promise<number> {

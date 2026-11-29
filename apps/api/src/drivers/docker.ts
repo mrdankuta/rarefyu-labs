@@ -11,6 +11,8 @@ const WORKSPACE = `${HOME}/workspace`;
 const STARTER = `${HOME}/.starter`;
 const RING_MAX = 50 * 1024;
 const LABEL = "rfy.workspace";
+/** Label values we would ever have written; `<no value>`, empty or odd values are never workspace ids. */
+const SAFE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** Fixed in-container port of the agent server (spec #50). Never published; reached over the per-workspace network. */
 export const AGENT_PORT = 4096;
 const AGENT_PID = "/tmp/agent-server.pid";
@@ -395,7 +397,7 @@ export class DockerDriver implements ExecDriver {
     ] as const) {
       const r = await this.docker([...kind, "--filter", `label=${LABEL}`, "--format", fmt]);
       if (r.exitCode !== 0) throw new Error(`cannot list workspaces: ${r.stderr.trim() || "docker failed"}`);
-      for (const l of r.stdout.split("\n")) if (l.trim()) ids.add(l.trim());
+      for (const l of r.stdout.split("\n")) if (SAFE_WORKSPACE_ID.test(l.trim())) ids.add(l.trim());
     }
     return [...ids];
   }
