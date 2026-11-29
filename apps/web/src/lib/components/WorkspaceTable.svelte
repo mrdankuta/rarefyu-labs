@@ -38,7 +38,8 @@
       if (mine !== seq) return;
       if (res.status === 401 || res.status === 403) {
         sessionLost = true;
-        error = res.status === 401 ? "Your session ended. Sign in again to keep watching." : "This account is no longer allowed to see this page.";
+        if (res.status === 401) { location.assign("/sign-in?next=%2Fadmin"); return; } // signed out elsewhere: back to sign-in, no polling loop
+        error = "This account is no longer allowed to see this page.";
         return;
       }
       if (!res.ok) throw new Error(`The server answered ${res.status}`);
@@ -157,7 +158,7 @@
               </button>
             </th>
           {/each}
-          <th scope="col" class="c-flags">Live</th>
+          <th scope="col" class="c-flags" title="Cheap signals, not probes: P = a preview was seen starting or ready in the last 5 minutes; A = this API has started an agent server for the workspace">Seen</th>
         </tr>
       </thead>
       <tbody>
@@ -183,8 +184,8 @@
               <td class="c-num">{fmtDuration(w.idleSec)}</td>
               <td class="c-time">{w.endedAt ? clock(w.endedAt) + " (ended)" : clock(w.lastSeenAt)}</td>
               <td class="c-flags">
-                <span class="dot" class:on={w.previewActive} title={w.previewActive ? "Preview active" : "No preview"} aria-label={w.previewActive ? "Preview active" : "No preview"}>P</span>
-                <span class="dot" class:on={w.agentActive} title={w.agentActive ? "Agent active" : "No agent"} aria-label={w.agentActive ? "Agent active" : "No agent"}>A</span>
+                <span class="dot" class:on={w.previewActive} title={w.previewActive ? "Preview seen starting or ready in the last 5 minutes" : "No preview seen recently"} aria-label={w.previewActive ? "Preview seen recently" : "No preview seen recently"}>P</span>
+                <span class="dot" class:on={w.agentActive} title={w.agentActive ? "An agent server was started for this workspace" : "No agent server started"} aria-label={w.agentActive ? "Agent server started" : "No agent server started"}>A</span>
               </td>
             </tr>
           {/each}
@@ -218,9 +219,9 @@
   .banner.fatal { border-left-color: var(--danger); }
   .banner a { color: var(--link); margin-left: 8px; }
   .scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
-  table { width: 100%; min-width: 980px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+  table { width: 100%; min-width: 1000px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
   col.w-id { width: 120px; } col.w-status { width: 110px; } col.w-owner { width: 19%; } col.w-seat { width: 11%; } col.w-lesson { width: 11%; }
-  col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 66px; }
+  col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 84px; }
   th { text-align: left; padding: 0; border-bottom: 1px solid var(--border); background: var(--surface2); }
   th button { all: unset; box-sizing: border-box; width: 100%; padding: 9px 10px; cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); display: flex; gap: 4px; align-items: center; }
   th button:hover { color: var(--text); }

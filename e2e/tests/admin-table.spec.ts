@@ -147,3 +147,41 @@ test("the table needs an admin session: the API answers 401 to an anonymous call
   expect((await request.get(`${base}/api/dash/workspaces`)).status()).toBe(401);
   expect((await request.get(`${base}/api/dash/workspaces`, { headers: admin })).status()).toBe(401);
 });
+
+test("hostile strings from students and spreadsheets render as text; the admin page carries a strict CSP and nothing runs", async ({ page, request, playwright }) => {
+  const hostile = `<img src=x onerror="window.__xss=1"><svg onload="window.__xss=2">`;
+  const seatRes = await request.post(`${base}/api/admin/seats`, { headers: admin, data: { seats: [{ label: hostile, key: SEAT_KEY + "-xss" }] } });
+  expect(seatRes.status()).toBe(201);
+  const seat = (await seatRes.json()).seats[0] as { id: string; code: string };
+  const student = await playwright.request.newContext();
+  let ws = "";
+  const dialogs: string[] = [];
+  page.on("dialog", (d) => { dialogs.push(d.message()); void d.dismiss(); });
+  try {
+    // A lab id is whatever the client sends; it is shown in the table too.
+    const made = await student.post(`${base}/api/playgrounds`, { data: { track: "demo-agent", seatCode: seat.code, labId: hostile } });
+    expect(made.status(), await made.text()).toBe(201);
+    ws = (await made.json()).id;
+    const csp: string[] = [];
+    page.on("response", (r) => { if (new URL(r.url()).pathname === "/admin" && r.request().resourceType() === "document") csp.push(r.headers()["content-security-policy"] ?? ""); });
+    await signInAsAdmin(page, request);
+    await expect(row(page, ws)).toBeVisible({ timeout: 20_000 });
+    await expect(row(page, ws)).toContainText("<img src=x onerror="); // shown literally
+    await page.waitForTimeout(500);
+    expect(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined();
+    expect(await page.locator("table img, table svg, table script").count()).toBe(0);
+    expect(dialogs).toEqual([]);
+    const policy = csp.at(-1) ?? "";
+    expect(policy).toContain("default-src 'self'");
+    expect(policy).toContain("frame-ancestors 'none'");
+    expect(policy).toContain("object-src 'none'");
+    expect(policy).not.toMatch(/script-src[^;]*unsafe-inline/);
+    // The CSP did not break the app: it hydrated (sorting is client-side).
+    await page.getByTestId("admin-ws-sort-age").click();
+    await expect(page.getByRole("columnheader", { name: /Age/ })).toHaveAttribute("aria-sort", "descending");
+  } finally {
+    if (ws) await student.delete(`${base}/api/playgrounds/${ws}`).catch(() => {});
+    await request.delete(`${base}/api/admin/seats/${seat.id}`, { headers: admin }).catch(() => {});
+    await student.dispose();
+  }
+});
