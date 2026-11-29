@@ -167,3 +167,68 @@ Bump deliberately and re-test. Before `up -d` on the VPS: `docker inspect` the r
 ### Database compatibility of the better-auth / drizzle bump (verified)
 
 No migration and no operator step is needed. What was resolved before the bump was better-auth 1.7.5 + drizzle-orm 0.36.4 (the lockfile, not the `^1.1` / `^0.36` floor); after: 1.7.29 + 0.45.4. Tested against one Postgres 16 container, old and new code on the same database: both expect the identical table set (`user, session, account, verification, organization, member, invitation`), report the identical schema mismatch, and create/alter nothing. Nothing in the repo creates these tables (no migration, no `auth generate`), and `packages/auth/src/schema.ts` lacks columns better-auth needs (`user.emailVerified/image/updatedAt`, `session.token`, the `account` and `verification` tables), so `auth.api.getSession` fails with "Drizzle schema mismatch" on old and new alike. `resolveUser` (`apps/api/src/guided.ts`) catches that and returns no user, so the guided-session route answers 401 exactly as before. Real student sign-in is the class code (seats, JSON file or Convex), which never touches Postgres, so the deploy cannot affect sign-in, sessions or workspace creation. If better-auth sign-in is ever turned on, generate the schema first (`npx auth generate`, additive) and add a migration step then.
+
+## Docker socket proxy (security hardening #56/#67)
+
+The `api` container no longer mounts `/var/run/docker.sock`. A new compose service, `docker-proxy`, is the only holder of the socket and serves a filtered Docker API on a unix socket in the shared volume `docker-proxy-sock` (`/run/docker-proxy/docker.sock`). The api reaches it through `DOCKER_HOST=unix:///run/docker-proxy/docker.sock`; the driver still shells out to the `docker` CLI and is unchanged. A compromised API process can therefore only ask for what the Docker driver legitimately needs.
+
+### Design choice
+An off-the-shelf socket proxy (tecnativa style) filters by API section only and cannot look inside `POST /containers/create`, so a compromised API could still create a privileged or host-mounting container. So the proxy is a small purpose-built one in this repo (`infra/docker-proxy/`, Bun/TypeScript, built-ins only, no packages): it parses each request, validates the JSON body of create calls field by field, and forwards a canonical re-serialised request (never the client's raw bytes: even a create body is `JSON.stringify` of the validated object), so there is no parser differential to smuggle through. Create bodies are refused outright if any object has two keys that differ only in case or a non-ASCII key, because Docker's Go decoder matches keys case-insensitively (last wins) while the policy reads exact keys. It runs with `network_mode: none` (unix sockets only), read-only root fs, `cap_drop: ALL`, `no-new-privileges`, and the `oven/bun:1.4.5-slim` base already used by api/web.
+
+### What is allowed (everything else is 403, never forwarded)
+| Call | Rule |
+|---|---|
+| `HEAD/GET /_ping`, `GET /info`, `GET /version` | allowed (health, runtime check) |
+| `POST /containers/create?name=rfy-<id>` | body must match the driver's shape exactly: image == `LAB_IMAGE`, `Cmd` = `sleep infinity`, user `1001:1001`, label exactly `rfy.workspace=<id>`, `Privileged` false, `Runtime` == `DOCKER_RUNTIME`, `NetworkMode` == its own `rfy-<id>`, binds only `rfy-<id>-home:/home/student` and (if set) `WORKSPACE_RESOLV_CONF:/etc/resolv.conf:ro`, `CapDrop=[ALL]`, no `CapAdd`, `SecurityOpt` only `no-new-privileges`, read-only rootfs, tmpfs only `/tmp`, memory/cpu/pids limits present and under the `PROXY_MAX_*` ceilings. No devices, no host pid/ipc/uts/userns/cgroupns, no cgroup parent, no published ports, no sysctls, no `Mounts`, no `VolumesFrom`. Any HostConfig/config field the proxy does not know must be empty/zero, so new Docker options are denied by default |
+| `GET /containers/json`, `/volumes`, `/networks` | only with a `label=rfy.workspace` filter |
+| `GET/DELETE /containers/{ref}`, `POST .../start`, `.../stop`, `.../wait`, `GET .../logs` | `ref` must be an `rfy-*` name or an id; the engine is asked, and an existing object must carry the label `rfy.workspace` (a name that does not exist is forwarded so the engine answers 404). An unlabelled container called `rfy-x` is refused |
+| `POST /containers/{ref}/exec` | same `ref` rule; no `User`, no `Privileged`, no `Env` |
+| `POST /exec/{id}/start`, `/resize`, `GET /exec/{id}/json` | only execs that belong to a workspace container; `start` may hijack the connection (HTTP Upgrade), nothing else may. The connection becomes a raw tunnel only after the engine answers `101`; any other answer (error, `Detach:true`) keeps it a filtered HTTP connection |
+| `POST /networks/create` | name `rfy-<id>`, driver bridge, label, the only option is `com.docker.network.bridge.name=rfyws<10 hex>` (#61), not internal/attachable |
+| `GET/DELETE /networks/{ref}` | `rfy-*` name or id; same label check as containers |
+| `POST /volumes/create`, `GET/DELETE /volumes/{name}` | name `rfy-<id>-home`, local driver, label, **no driver options** (those can bind-mount host paths) ; GET/DELETE on an existing volume require the label |
+| Everything else: image pull/build/load/list, commit, archive/cp, attach, kill, update, rename, stats, events, prune, swarm, plugins, secrets, system, exec on non-workspace containers, other volumes/networks | denied |
+
+Availability: a request must arrive completely within 10 s, a connection idle for 120 s is dropped (hijacked terminals are exempt), and at most 256 client connections are held (extra ones are closed at once). Request framing is also strict: no `Transfer-Encoding`, duplicate or conflicting `Content-Length`, obsolete folding or bare-LF heads are rejected; paths with `..`, `//` or encoded slashes are rejected; only whitelisted query parameters survive.
+
+Consequence: **the workspace image is never pulled or built through the proxy.** `LAB_IMAGE` must already exist on the box (`provision-vps.sh` builds it; the compose `LAB_IMAGE` for `docker-proxy` and `api` must be the same value).
+
+### Config (`docker-proxy` service env)
+`LAB_IMAGE`, `DOCKER_RUNTIME` (default `runsc`; use `runc` only on a dev box without gVisor), `WORKSPACE_RESOLV_CONF` (same value as the api's), `PROXY_MAX_MEMORY` (default `8g`), `PROXY_MAX_CPUS` (default `4`), `PROXY_MAX_PIDS` (default `4096`). The api's `WORKSPACE_MEMORY` / `WORKSPACE_CPUS` / `WORKSPACE_PIDS` must stay at or below those ceilings. `DOCKER_GID` (written by `provision-vps.sh`) now applies to `docker-proxy`, not `api`.
+
+### Deploy order
+1. `git pull`; confirm `.env` has `DOCKER_GID`, `LAB_IMAGE`, `WORKSPACE_RESOLV_CONF` as before.
+2. `docker compose -f infra/compose.yaml build docker-proxy api` (the image is tiny; no packages are installed).
+3. `docker compose -f infra/compose.yaml up -d docker-proxy` and wait for `healthy` (`docker compose -f infra/compose.yaml ps`).
+4. `docker compose -f infra/compose.yaml up -d api` (it `depends_on` the proxy being healthy; this recreates the api without the socket mount). Running workspaces keep running; the new api re-adopts them through the proxy.
+5. Smoke: open a workspace as a student (create, terminal, file upload/download, hibernate/wake, delete), then run the checks below.
+
+### Verify the proxy is the only socket holder
+```sh
+# only docker-proxy should list the socket among its mounts
+for c in $(docker ps -q); do
+  docker inspect -f '{{.Name}}: {{range .Mounts}}{{.Source}} {{end}}' "$c"
+done | grep docker.sock          # expect exactly one line: /infra-docker-proxy-1 (or similar)
+docker compose -f infra/compose.yaml exec api ls /var/run/docker.sock   # expect: No such file
+docker compose -f infra/compose.yaml exec api env | grep ^DOCKER_HOST   # unix:///run/docker-proxy/docker.sock
+```
+
+### Test a denied call (should print `docker-proxy: ...` and exit non-zero; nothing is created)
+```sh
+docker compose -f infra/compose.yaml exec api docker run -d --name rfy-probe --privileged "$LAB_IMAGE" sleep 60
+docker compose -f infra/compose.yaml exec api docker run -d --name rfy-probe -v /:/host "$LAB_IMAGE" sleep 60
+docker compose -f infra/compose.yaml exec api docker ps -a            # unfiltered listing is refused
+docker ps -a --filter name=rfy-probe                                  # on the host: empty
+docker compose -f infra/compose.yaml logs docker-proxy | tail         # one JSON line per denial (method, path, reason; never bodies)
+```
+Run these only from a shell you control; they are the same shapes the automated tests cover (`bun test infra/docker-proxy`, `apps/api/tests/driver.docker-proxy.test.ts`).
+
+### Rollback
+If workspaces cannot be created after the deploy, restore the old wiring in `infra/compose.yaml`: on `api` re-add `group_add: ["${DOCKER_GID:-999}"]` and the volume `/var/run/docker.sock:/var/run/docker.sock`, remove `DOCKER_HOST` and the `docker-proxy` dependency, then `docker compose -f infra/compose.yaml up -d api` (or `git revert` the #67 commits and redeploy). Stop the proxy afterwards with `docker compose -f infra/compose.yaml rm -sf docker-proxy`. While rolled back, the API process holds root-equivalent access to the host again; do it only to rescue a class in progress.
+
+### Not covered / to confirm on the real VPS
+- The proxy was exercised end to end on a dev machine with runc (full driver contract through the proxy, docker CLI 29 and the CLI 27.5.1 shipped in the api image). Not verified here: the `runsc` runtime string (`DOCKER_RUNTIME` must equal the runtime name registered in `/etc/docker/daemon.json`), and behaviour under the real compose volume permissions (the volume inherits `bun:bun` from the proxy image).
+- Everything the API can touch is identified by the `rfy.workspace` label, looked up in the engine on every call for names and cached for immutable hex ids. Anything an operator creates by hand is out of reach unless they give it that label.
+- A compromised API can still fill the proxy's connection cap with long-lived hijacked terminals on its own workspaces (they are exempt from idle timeouts). That is lab-availability only, not a boundary breach; restart `docker-proxy` to clear it.
+- The proxy trusts the engine's `101` to mean "hijacked"; that is Docker's documented behaviour for exec start.
+- The proxy buffers rather than back-pressures a slow reader on very large streams (zip/tar downloads); acceptable at class scale.
