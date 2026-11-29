@@ -1,0 +1,54 @@
+import { env } from "$env/dynamic/private";
+import { fail, redirect } from "@sveltejs/kit";
+import { safeNext } from "$lib/admin-gate";
+import { signInMessage, splitSetCookie, stripCredentialParams } from "$lib/sign-in";
+import type { Actions, PageServerLoad } from "./$types";
+
+const apiOrigin = () => env.API_ORIGIN || `http://127.0.0.1:${env.API_PORT || "3000"}`;
+
+/** A credential in a URL lands in history, access logs and Referer: refuse it on GET, drop it, never echo it. */
+export const load: PageServerLoad = ({ url }) => {
+  const clean = stripCredentialParams(url);
+  if (clean) redirect(303, clean);
+  return {};
+};
+
+export const actions: Actions = {
+  default: async ({ request, url, locals }) => {
+    const form = await request.formData().catch(() => null);
+    const str = (k: string) => (typeof form?.get(k) === "string" ? (form!.get(k) as string) : "");
+    const email = str("email").trim();
+    const password = str("password");
+    const signUp = str("mode") === "up";
+    // Never echo the password; the email is returned so the field stays filled.
+    const bad = (status: number, message: string) => fail(status, { message, email, mode: signUp ? "up" : "in" });
+    if (!email || email.length > 320 || !password || password.length > 1024) return bad(400, "Wrong email or password.");
+    // `next` comes from the form's hidden field (copied from the page URL), same-site relative paths only.
+    const next = safeNext(str("next") || url.searchParams.get("next"));
+
+    let res: Response;
+    try {
+      res = await fetch(`${apiOrigin()}${signUp ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email"}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          // Same as the /admin SSR gate: the API's failed-sign-in limiters (#71/#74) must see the visitor, not this process.
+          ...(request.headers.get("x-real-client-ip") ? { "x-real-client-ip": request.headers.get("x-real-client-ip")! } : {}),
+        },
+        body: JSON.stringify(signUp ? { email, password, name: str("name").trim().slice(0, 200) || email.split("@")[0] } : { email, password }),
+        redirect: "manual",
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      return bad(503, "Could not reach the server.");
+    }
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { code?: string };
+      return bad(res.status === 429 ? 429 : res.status >= 500 ? 503 : res.status, signInMessage(res.status, body.code));
+    }
+    // Hand the API's session cookie(s) to the browser verbatim: name, Secure/HttpOnly/SameSite/Path/Max-Age as the API set them.
+    locals.setCookies = splitSetCookie(res);
+    redirect(303, next);
+  },
+};

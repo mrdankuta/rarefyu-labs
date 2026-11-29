@@ -1,0 +1,46 @@
+/** Pure helpers for the server-side sign-in form action (routes/sign-in/+page.server.ts). */
+
+/**
+ * Same rule as the API's Origin check (apps/api/src/origin.ts) for a browser form POST to this server: a cross-site
+ * Sec-Fetch-Site is refused; an Origin must be a bare origin whose host:port equals the Host header (production: Caddy passes
+ * Host through, the browser Origin is https://<same host>); both loopback is fine (local dev). No Origin = not a browser form.
+ * SvelteKit's own csrf.checkOrigin compares against the scheme the node sees (http behind Caddy), so it is off and this runs instead.
+ */
+export function formOriginAllowed(h: { origin?: string | null; host?: string | null; secFetchSite?: string | null }): boolean {
+  if (h.secFetchSite?.toLowerCase() === "cross-site") return false;
+  if (h.origin === undefined || h.origin === null || h.origin === "") return true;
+  let u: URL;
+  try { u = new URL(h.origin); } catch { return false; }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.origin !== h.origin.trim().toLowerCase()) return false;
+  const host = (h.host ?? "").toLowerCase();
+  if (host && u.host.toLowerCase() === host) return true;
+  const loop = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
+  return loop.test(u.hostname) && loop.test(host.replace(/:\d+$/, ""));
+}
+
+/** Query parameters that must never carry credentials: if present on a GET, the request is bounced to the clean URL. */
+export const CREDENTIAL_PARAMS = ["password", "email", "name", "pass", "pwd"];
+
+/** The sign-in URL with credential params removed (keeps `next`), or null when there is nothing to strip. */
+export function stripCredentialParams(url: URL): string | null {
+  let hit = false;
+  const p = new URLSearchParams(url.search);
+  for (const k of [...p.keys()]) if (CREDENTIAL_PARAMS.includes(k.toLowerCase())) { p.delete(k); hit = true; }
+  if (!hit) return null;
+  const s = p.toString();
+  return url.pathname + (s ? `?${s}` : "");
+}
+
+/** Generic, non-enumerating message for an API answer to a sign-in / sign-up attempt. */
+export function signInMessage(status: number, code?: string): string {
+  if (status === 429) return "Too many attempts. Wait a minute and try again.";
+  if (status === 401 || status === 400 || status === 422) return code === "EMAIL_PASSWORD_SIGN_UP_DISABLED" ? "Account sign-up is closed. Ask an administrator for an account." : "Wrong email or password.";
+  if (status === 403 && code === "EMAIL_PASSWORD_SIGN_UP_DISABLED") return "Account sign-up is closed. Ask an administrator for an account.";
+  return "Could not sign in. Try again in a moment.";
+}
+
+/** Splits a combined Set-Cookie header value list into cookies, keeping attributes (Expires contains commas). */
+export function splitSetCookie(res: Response): string[] {
+  const h = res.headers as Headers & { getSetCookie?: () => string[] };
+  return typeof h.getSetCookie === "function" ? h.getSetCookie() : [];
+}

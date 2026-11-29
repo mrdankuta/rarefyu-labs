@@ -1,43 +1,35 @@
 <script lang="ts">
   import "../../app.css";
   import { onMount } from "svelte";
+  import { enhance } from "$app/forms";
   import { page } from "$app/state";
   import { safeNext } from "$lib/admin-gate";
+  let { form }: { form?: { message?: string; email?: string; mode?: "in" | "up" } | null } = $props();
 
-  let mode = $state<"in" | "up">("in");
+  let mode = $state<"in" | "up">(form?.mode === "up" ? "up" : "in");
   let name = $state("");
-  let email = $state("");
+  let email = $state(form?.email ?? "");
   let password = $state("");
   let busy = $state(false);
-  let msg = $state("");
+  let msg = $state(form?.message ?? "");
   let signupOpen = $state(false);
   onMount(() => {
     fetch("/api/config").then((r) => r.json()).then((c) => (signupOpen = c?.signupOpen === true)).catch(() => {});
   });
 
-  async function submit(e: Event) {
-    e.preventDefault();
+  // Progressive enhancement: with JS the form posts in the background and errors render in place; without it (or before
+  // hydration) the browser does a normal POST to this page's server action. Either way no credential is ever in a URL.
+  const enhanced = () => {
     busy = true;
     msg = "";
-    try {
-      const res = await fetch(mode === "in" ? "/api/auth/sign-in/email" : "/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(mode === "in" ? { email, password } : { email, password, name: name.trim() || email.split("@")[0] }),
-      });
-      if (res.ok) {
-        // Full navigation so the server-side gate of the next page sees the new cookie.
-        location.href = safeNext(page.url.searchParams.get("next"));
-        return;
-      }
-      const body = await res.json().catch(() => ({}));
-      msg = res.status === 429 ? "Too many attempts. Wait a minute and try again." : res.status === 401 ? "Wrong email or password." : body.code === "EMAIL_PASSWORD_SIGN_UP_DISABLED" ? "Account sign-up is closed. Ask an administrator for an account." : (body.message ?? body.error ?? "Could not sign in.");
-    } catch {
-      msg = "Could not reach the server.";
-    } finally {
+    return async ({ result }: { result: { type: string; location?: string; data?: { message?: string } } }) => {
       busy = false;
-    }
-  }
+      // Full navigation so the next page's server-side gate sees the new cookie.
+      if (result.type === "redirect" && result.location) { location.href = result.location; return; }
+      msg = result.data?.message ?? "Could not sign in.";
+      password = "";
+    };
+  };
 </script>
 
 <svelte:head><title>{mode === "in" ? "Sign in" : "Create account"} · RarefyU Labs</title></svelte:head>
@@ -45,7 +37,9 @@
   <a class="back" href="/">← RarefyU Labs</a>
   <h1 data-testid="signin-title">{mode === "in" ? "Sign in" : "Create account"}</h1>
   <p class="muted">For instructors and administrators. Students use their class code and do not need an account.</p>
-  <form onsubmit={submit}>
+  <form method="POST" action="/sign-in" use:enhance={enhanced}>
+    <input type="hidden" name="mode" value={mode} />
+    <input type="hidden" name="next" value={safeNext(page.url.searchParams.get("next"))} />
     {#if mode === "up"}
       <label>Name <input name="name" autocomplete="name" bind:value={name} data-testid="signin-name" /></label>
     {/if}
