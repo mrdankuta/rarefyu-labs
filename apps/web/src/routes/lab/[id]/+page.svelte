@@ -145,15 +145,56 @@
   let loadError = $state("");
   let ttlText = $state("--");
   let ttlUrgent = $state(false);
+  // Why a class seat's workspace stopped being ours (server codes from the workspace gate): shown as a clear page with a way back in.
+  type SeatEnd = "seat_moved" | "seat_expired" | "seat_revoked";
+  const SEAT_END_TEXT: Record<SeatEnd, { title: string; body: string }> = {
+    seat_moved: { title: "This seat was opened on another device", body: "Your class code was used somewhere else, so this device was signed out. Your work is safe: enter your class code to bring it back here." },
+    seat_expired: { title: "Your class has ended", body: "This class code has expired. Download anything you need from your last session, or enter a new class code if you were given one." },
+    seat_revoked: { title: "This seat was ended by your instructor", body: "Access to this class seat was withdrawn. Enter a different class code, or ask your instructor." },
+  };
+  let seatEnd = $state<SeatEnd | null>(null);
+  let reenterCode = $state("");
+  let reenterError = $state("");
+  let reentering = $state(false);
+  /** Look at a failed workspace response: if it says the seat ended or moved, show that page (returns true). */
+  async function noteSeatEnd(r: Response): Promise<boolean> {
+    if (r.ok) return false;
+    const code = (await r.clone().json().catch(() => ({})))?.code;
+    if (code === "seat_moved" || code === "seat_expired" || code === "seat_revoked") { seatEnd = code; return true; }
+    return false;
+  }
+  /** Ask the gate whether this seat is still ours (after a socket dropped, say). */
+  function probeSeat() {
+    fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).then((r) => noteSeatEnd(r)).catch(() => {});
+  }
+  async function reenter() {
+    const code = reenterCode.trim();
+    if (!code) { reenterError = "Enter your class code."; return; }
+    reentering = true;
+    reenterError = "";
+    try {
+      const r = await fetch(`${API}/api/playgrounds`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seatCode: code }) });
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) { reenterError = (b.error as string) ?? `That didn't work (HTTP ${r.status}).`; return; }
+      try { localStorage.setItem("rfy_class_code", code); } catch { /* storage blocked */ }
+      location.assign(`/lab/${b.id}`);
+    } catch (e) {
+      reenterError = `Couldn't reach the lab (${(e as Error).message}).`;
+    } finally {
+      reentering = false;
+    }
+  }
   async function loadSession() {
     loading = true;
     loadError = "";
     try {
       const r = await fetch(`${API}/api/playgrounds/${id}`);
+      if (await noteSeatEnd(r)) throw new Error("seat ended");
       if (r.status === 404) throw new Error("gone — it expired or was stopped");
       if (r.status === 403) throw new Error("this workspace belongs to another browser or account");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const got = await r.json();
+      if (got?.status === "destroyed" && got.endedReason) { seatEnd = got.endedReason === "expired" ? "seat_expired" : "seat_revoked"; throw new Error("seat ended"); }
       if (got?.status === "destroyed") throw new Error("gone — it expired, was stopped, or its class seat ended");
       pg = got;
       TRACK = pg?.track ?? "";
@@ -850,7 +891,7 @@
         else if (m.type === "error") term.writeln(`\r\n[relay: ${m.error}]`);
       } catch { term.write(e.data); }
     };
-    ws.onclose = () => { termState[name] = "disconnected"; term.writeln("\r\n[disconnected — hit ⟳ reconnect]"); };
+    ws.onclose = () => { probeSeat(); termState[name] = "disconnected"; term.writeln("\r\n[disconnected — hit ⟳ reconnect]"); };
     // Drop xterm's automatic device-attributes replies (ESC [ ? / > ... c): tmux queries them on
     // attach, and when the reply races the prompt it would be echoed as junk like "0;276;0c".
     term.onData((d: string) => { if (/^\x1b\[[?>][\d;]*c$/.test(d)) return; if (ws.readyState === 1) ws.send(JSON.stringify({ data: d })); });
@@ -962,7 +1003,7 @@
   }
   function focusEl(el: HTMLInputElement) { el.focus(); el.select(); }
   function heartbeat() {
-    fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).catch(() => {});
+    fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).then((r) => noteSeatEnd(r)).catch(() => {});
   }
   setInterval(heartbeat, 5 * 60_000);
 
@@ -1179,7 +1220,7 @@
   async function pollNotices() {
     try {
       const r = await fetch(`${API}/api/playgrounds/${id}/notices`);
-      if (!r.ok) return;
+      if (!r.ok) { await noteSeatEnd(r); return; }
       const body = await r.json();
       for (const n of body.notices) {
         showToast(n.message);
@@ -1269,7 +1310,18 @@
   <input type="file" multiple hidden bind:this={filePick} onchange={onPicked} aria-label="upload files" />
   <input type="file" hidden webkitdirectory bind:this={dirPick} onchange={onPicked} aria-label="upload folder" />
 
-  {#if loadError && !pg}
+  {#if seatEnd}
+    <main class="gone" role="alert" data-testid="seat-ended" data-reason={seatEnd}>
+      <h1>{SEAT_END_TEXT[seatEnd].title}</h1>
+      <p>{SEAT_END_TEXT[seatEnd].body}</p>
+      <form class="reenter" onsubmit={(e) => { e.preventDefault(); void reenter(); }}>
+        <input bind:value={reenterCode} placeholder="ABCD-EFGH" aria-label="class code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" data-testid="reenter-code" />
+        <button class="retry" type="submit" disabled={reentering}>{reentering ? "Opening…" : "Open workspace"}</button>
+      </form>
+      {#if reenterError}<p class="errtxt" data-testid="reenter-error">{reenterError}</p>{/if}
+      <p><a href="/">← back to the start</a></p>
+    </main>
+  {:else if loadError && !pg}
     <main class="gone" role="alert" data-testid="workspace-unavailable">
       <h1>Workspace not found</h1>
       <p>{loadError.replace(/^couldn't load this playground \((.*)\)$/, "$1")}</p>
@@ -1640,6 +1692,9 @@
   .errtxt{color:var(--danger)}
   .gone{position:fixed;inset:56px 0 0;z-index:50;display:grid;place-content:center;gap:.5rem;text-align:center;background:var(--bg,#0b1b26)}
   .gone h1{font-size:1.4rem;margin:0}
+  .gone p{max-width:34rem;margin:0 auto}
+  .reenter{display:flex;gap:.5rem;justify-content:center}
+  .reenter input{background:transparent;color:inherit;border:1px solid var(--border);border-radius:6px;padding:5px 10px;font:inherit;text-transform:uppercase;letter-spacing:.08em}
 
   .dock{flex:1;min-height:0;display:grid;grid-template-columns:var(--w-files,236px) minmax(0,1fr) var(--w-right,minmax(360px,44%));gap:12px;padding:12px;position:relative}
   .dock.learn{grid-template-columns:var(--w-steps,minmax(240px,24%)) var(--w-files,220px) minmax(0,1fr) var(--w-right,minmax(340px,38%))}
