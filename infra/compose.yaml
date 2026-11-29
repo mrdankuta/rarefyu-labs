@@ -47,6 +47,8 @@ services:
       HOST: 127.0.0.1
       PORT: "3001"
       API_ORIGIN: http://127.0.0.1:3000
+      # Caddy sets X-Forwarded-Proto (and strips client copies), keeping SvelteKit csrf.checkOrigin accurate on both https and local :80.
+      PROTOCOL_HEADER: x-forwarded-proto
       PUBLIC_DEFAULT_LAYOUT: ${PUBLIC_DEFAULT_LAYOUT:-}   # "classic" forces the Classic layout (kill switch for Chat)
 
   # The ONLY service that mounts the Docker socket (spec #67). It has no network at all (unix sockets only),
