@@ -1,15 +1,19 @@
 import { createHash } from "node:crypto";
 import { driver } from "./drivers";
-import { stepScript } from "./tracks";
+import { SandboxUnavailableError, gradingEnabled } from "./drivers/sandbox";
+import type { SandboxResult } from "./drivers/types";
+import { stepCheckBundle } from "./tracks";
 import { getPlayground } from "./playgrounds";
 
 /**
  * Isolated grading (issue #10, workspace-spec §4 split: this is the
  * record-of-truth half; in-session checks stay best-effort UX).
- * Grade runs in a FRESH directory seeded from a content snapshot of the
- * submission — never in the learner shell, never with the learner's env.
- * Check scripts come from the track (TRACKS_ROOT), so in-lab tampering with
- * anything (including a planted `check` binary) cannot change the verdict.
+ * Since #65 the check runs ONLY inside a throwaway sandbox (driver.runSandboxed: no network, no secrets,
+ * read-only copy of the student's files, resource limits, hard timeout). The API never runs a lesson check
+ * on its own host. Check scripts come from the track (TRACKS_ROOT), so in-lab tampering with anything
+ * (including a planted `check` binary or fail.sh) cannot change which script runs.
+ * Sandbox output is student-influenced: it is reduced to a strictly validated verdict (see parseVerdict)
+ * and the official record is written from that verdict only.
  * Identical submissions ⇒ identical verdict hashes (content-addressed).
  * Records are append-only; no update/delete API exists.
  */
@@ -23,24 +27,24 @@ export interface Submission {
   at: string;
 }
 
+export type GradeStatus = "passed" | "failed" | "timed_out" | "resource_limit";
+
 export interface Grade {
   submissionId: string;
   pass: boolean;
+  /** passed | failed | timed_out (hung or looping check) | resource_limit (memory, processes or output) */
+  status: GradeStatus;
   failures: { hint: string }[];
-  log: string; // immutable, redacted of nothing sensitive (hints only)
+  log: string; // immutable, capped and sanitised sandbox output (shown only to the student who ran it)
   verdictHash: string; // sha256(commitHash + pass + failures)
   gradedAt: string;
 }
 
 /**
- * Grading runs the track's check script as a process on the API host, in a
- * directory seeded from the student's files. That is not safe on a shared
- * host, so it is OFF unless GRADING_ENABLED is explicitly "1"/"true" (local
- * dev and tests only). Read per call so tests and operators can flip it.
+ * Grading is OFF unless GRADING_ENABLED is "1"/"true". When on, it only ever uses the sandbox (see
+ * drivers/sandbox.ts); the compose default stays 0 until an operator turns it on (vps-deploy-notes.md).
  */
-export function gradingEnabled(): boolean {
-  return ["1", "true"].includes((process.env.GRADING_ENABLED ?? "").trim().toLowerCase());
-}
+export { gradingEnabled };
 
 export const GRADING_DISABLED_CODE = "grading_disabled";
 
@@ -111,7 +115,70 @@ export async function submitForGrading(
   return sub;
 }
 
-/** Grade a submission in a fresh dir with a clean env. Deterministic. */
+const MAX_FAILURES = 20;
+const MAX_HINT = 300;
+const MAX_LOG_OUT = 8 * 1024;
+const MAX_LOG_ERR = 2 * 1024;
+const GRADE_TIMEOUT_MS = () => Number(process.env.GRADING_TIMEOUT_MS ?? 30_000);
+
+/** Strip control chars (keep \n, \t), so sandbox output can't smuggle terminal/escape tricks to the student's browser. */
+function clean(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
+}
+
+export interface Verdict {
+  status: GradeStatus;
+  pass: boolean;
+  failures: { hint: string }[];
+}
+
+/**
+ * Verdict contract. The check script's stdout is untrusted (the student's code can run inside the check), so
+ * only a tiny shape is accepted: exit status, plus up to 20 `FAIL: <hint>` lines of at most 300 chars each.
+ * Pass = sandbox exit 0 AND no FAIL line AND no timeout/resource event. Anything else is a fail.
+ */
+export function parseVerdict(r: SandboxResult, timeoutMs: number): Verdict {
+  if (r.timedOut) {
+    return { status: "timed_out", pass: false, failures: [{ hint: `Your check took too long (limit ${Math.round(timeoutMs / 1000)}s) and was stopped. Look for an infinite loop, or a server or command that never finishes.` }] };
+  }
+  const exhausted = r.oomKilled || r.outputTruncated || (r.exitCode === 137 && !r.timedOut)
+    || /Cannot fork|Resource temporarily unavailable|fork: retry/i.test(r.stderr);
+  if (exhausted) {
+    return { status: "resource_limit", pass: false, failures: [{ hint: "Your check used too much memory, too many processes or printed too much output, and was stopped." }] };
+  }
+  const failures = clean(r.stdout)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("FAIL:"))
+    .slice(0, MAX_FAILURES)
+    .map((l) => ({ hint: l.slice(5).trim().slice(0, MAX_HINT) }));
+  if (r.exitCode !== 0 && failures.length === 0) failures.push({ hint: "check script errored with no message" });
+  const pass = r.exitCode === 0 && failures.length === 0;
+  return { status: pass ? "passed" : "failed", pass, failures };
+}
+
+// Bound concurrent sandboxes so a class pressing Submit at once cannot exhaust the host.
+let running = 0;
+const waiters: (() => void)[] = [];
+const MAX_QUEUE = 50;
+export class GradingBusyError extends Error {}
+async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
+  const max = Math.max(1, Number(process.env.GRADING_CONCURRENCY ?? 2));
+  if (running >= max) {
+    if (waiters.length >= MAX_QUEUE) throw new GradingBusyError("grading is busy, try again in a moment");
+    await new Promise<void>((res) => waiters.push(res));
+  } else running++;
+  try {
+    return await fn();
+  } finally {
+    const next = waiters.shift();
+    if (next) next();
+    else running--;
+  }
+}
+
+/** Grade a submission inside a throwaway sandbox. Deterministic for passes/fails; write-once. */
 export async function gradeSubmission(submissionId: string): Promise<Grade> {
   assertGradingEnabled();
   const existing = grades.get(submissionId);
@@ -122,55 +189,29 @@ export async function gradeSubmission(submissionId: string): Promise<Grade> {
   const frozen: { path: string; content: string }[] = await Bun.file(
     `${GRADE_ROOT()}/${sub.id}/_files.json`,
   ).json();
-  const work = `${GRADE_ROOT()}/${sub.id}/work`;
-  await Bun.$`rm -rf ${work}`.quiet();
-  await Bun.$`mkdir -p ${work}`.quiet();
-  for (const f of frozen) {
-    if (f.path.includes("..")) continue;
-    await Bun.write(`${work}/${f.path}`, f.content);
-  }
-  // Check script from the TRACK — never from the learner session.
-  const script = await stepScript(sub.track, sub.step, "check");
-  // bash, matching the in-session runner: check scripts rely on bash's
-  // tolerant `. missing-file || fallback()` sourcing idiom.
-  const proc = Bun.spawn(["bash", "-c", script], {
-    cwd: work,
-    stdout: "pipe",
-    stderr: "pipe",
-    // Pinned, minimal env: no learner shell exports leak in.
-    env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", PORT: "3000", LANG: "C.UTF-8" },
-  });
-  const timeout = setTimeout(() => {
-    try {
-      proc.kill();
-    } catch {
-      /* done */
-    }
-  }, 30_000);
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout as unknown as ReadableStream).text(),
-    new Response(proc.stderr as unknown as ReadableStream).text(),
-    proc.exited,
-  ]);
-  clearTimeout(timeout);
-
-  const failures = stdout
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.startsWith("FAIL:"))
-    .map((l) => ({ hint: l.slice(5).trim() }));
-  if (exitCode !== 0 && failures.length === 0) {
-    failures.push({ hint: "check script errored with no message" });
-  }
-  const pass = exitCode === 0 && failures.length === 0;
+  // Check script + fail.sh come from the TRACK, never from the learner session.
+  const trusted = await stepCheckBundle(sub.track, sub.step);
+  const timeoutMs = GRADE_TIMEOUT_MS();
+  const result = await withSlot(() =>
+    driver.runSandboxed({
+      files: frozen.filter((f) => !f.path.includes("..")),
+      trusted,
+      argv: ["bash", "/sandbox/check/check"],
+      timeoutMs,
+    }),
+  );
+  const verdict = parseVerdict(result, timeoutMs);
   const verdictHash = createHash("sha256")
-    .update(`${sub.commitHash}:${pass}:${JSON.stringify(failures)}`)
+    .update(`${sub.commitHash}:${verdict.pass}:${JSON.stringify(verdict.failures)}`)
     .digest("hex");
+  const out = clean(result.stdout).slice(0, MAX_LOG_OUT);
+  const err = clean(result.stderr).slice(0, MAX_LOG_ERR);
   const grade: Grade = {
     submissionId,
-    pass,
-    failures,
-    log: `$ grade ${sub.track}/${sub.step} @${sub.commitHash.slice(0, 12)}\n${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`,
+    pass: verdict.pass,
+    status: verdict.status,
+    failures: verdict.failures,
+    log: `$ grade ${sub.track}/${sub.step} @${sub.commitHash.slice(0, 12)}\n${out}${err ? `\n[stderr]\n${err}` : ""}`,
     verdictHash,
     gradedAt: new Date().toISOString(),
   };

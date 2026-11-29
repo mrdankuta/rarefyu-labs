@@ -105,6 +105,18 @@ export async function stepScript(slug: string, step: string, kind: "check" | "so
 }
 
 /**
+ * Files a sandboxed check may use, all from the TRACK (never the learner): the `check` script and the
+ * `fail.sh` helper it sources. `solve` is deliberately never included, so a check cannot reveal the solution.
+ */
+export async function stepCheckBundle(slug: string, step: string): Promise<{ path: string; content: string }[]> {
+  const check = await stepScript(slug, step, "check");
+  const out = [{ path: "check", content: check }];
+  const helper = await readIf(`${ROOT}/${slug}/${step}/fail.sh`);
+  if (helper !== null) out.push({ path: "fail.sh", content: helper });
+  return out;
+}
+
+/**
  * Initial shell layout declared by a track. Unknown tab types are skipped;
  * a track with no usable tabs yields undefined so the platform default applies.
  */

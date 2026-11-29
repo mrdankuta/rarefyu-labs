@@ -2,7 +2,8 @@ import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
 import { assertHomeRel, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
-import type { CreateOpts, DriverCapabilities, ExecDriver, TerminalHandle, WorkspaceAddress } from "./types";
+import { DockerSandbox, SandboxUnavailableError, unsafeLocalAllowed } from "./sandbox";
+import type { CreateOpts, DriverCapabilities, ExecDriver, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
 const ROOT =
   process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgrounds";
@@ -93,6 +94,23 @@ export class LocalDriver implements ExecDriver {
   private async homeIfInjected(sessionId: string) {
     const h = this.home(sessionId);
     return (await Bun.file(`${h}/.injected`).exists()) ? h : undefined;
+  }
+
+  /**
+   * Grading sandbox for dev/tests. Prefers a real Docker sandbox whenever Docker and the lab image exist
+   * (runtime from GRADING_RUNTIME, default the daemon's: runc). Only if Docker is unavailable AND both
+   * GRADING_ENABLED and GRADING_UNSAFE_LOCAL=1 are set does it run the check as a plain host process, with
+   * NO isolation. The VPS compose never sets GRADING_UNSAFE_LOCAL.
+   */
+  async runSandboxed(input: SandboxInput): Promise<SandboxResult> {
+    const image = process.env.GRADING_IMAGE ?? process.env.LAB_IMAGE ?? "rarefyu/base-lab:dev";
+    const have = Bun.spawnSync(["docker", "image", "inspect", image], { stdout: "ignore", stderr: "ignore" }).exitCode === 0
+      && Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+    if (have) return new DockerSandbox({ image, runtime: process.env.GRADING_RUNTIME || undefined }).run(input);
+    if (!unsafeLocalAllowed()) {
+      throw new SandboxUnavailableError("no sandbox available: Docker and the lab image are required (dev only: GRADING_UNSAFE_LOCAL=1)");
+    }
+    return runUnsafeOnHost(input);
   }
 
   async injectCredentials(sessionId: string, files: { path: string; content: string }[]) {
@@ -469,5 +487,40 @@ export class LocalDriver implements ExecDriver {
     const starter = this.starterDir(sessionId);
     // Restore every starter entry; remove workspace files not in starter.
     await Bun.$`sh -c ${`cd '${dir}' && find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + && cp -a '${starter}/.' '${dir}/' && rm -f '${dir}/.starter-ok'`}`.quiet();
+  }
+}
+
+/**
+ * UNSAFE: runs the check as a host process with no isolation whatsoever (dev/tests without Docker only).
+ * Student files and trusted files are laid out exactly like the sandbox (files/ and check/) so scripts behave the same.
+ */
+async function runUnsafeOnHost(input: SandboxInput): Promise<SandboxResult> {
+  console.warn("[grading] GRADING_UNSAFE_LOCAL: running a check on the host WITHOUT isolation (dev only)");
+  const root = `${ROOT}/_grading-unsafe/${crypto.randomUUID()}`;
+  try {
+    for (const [dir, files] of [["files", input.files], ["check", input.trusted]] as const) {
+      await Bun.$`mkdir -p ${root}/${dir}`.quiet();
+      for (const f of files) {
+        if (f.path.startsWith("/") || f.path.split("/").includes("..")) continue;
+        await Bun.write(`${root}/${dir}/${f.path}`, f.content);
+      }
+    }
+    const argv = input.argv.map((a) => a.replace(/^\/sandbox\//, `${root}/`));
+    const proc = Bun.spawn(argv, {
+      cwd: `${root}/files`, stdout: "pipe", stderr: "pipe", stdin: "ignore",
+      env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", PORT: "3000", LANG: "C.UTF-8" },
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { proc.kill(9); } catch { /* done */ } }, input.timeoutMs ?? 30_000);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout as ReadableStream).text(),
+      new Response(proc.stderr as ReadableStream).text(),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    const oc = input.limits?.stdoutBytes ?? 64 * 1024;
+    return { exitCode, stdout: stdout.slice(0, oc), stderr: stderr.slice(0, input.limits?.stderrBytes ?? 16 * 1024), timedOut, oomKilled: false, outputTruncated: stdout.length > oc };
+  } finally {
+    await Bun.$`rm -rf ${root}`.quiet().nothrow();
   }
 }

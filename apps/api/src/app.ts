@@ -59,7 +59,8 @@ import {
   takeNotices,
 } from "./teach";
 import { decideCall, getAudit as getAgentAudit, getPending, redact, submitRun } from "./agent";
-import { GRADING_DISABLED_CODE, getGrade, gradingEnabled, getSubmission, gradeSubmission, submitForGrading } from "./grading";
+import { SandboxUnavailableError } from "./drivers/sandbox";
+import { GRADING_DISABLED_CODE, GradingBusyError, getGrade, gradingEnabled, getSubmission, gradeSubmission, submitForGrading } from "./grading";
 import { noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisionStart, renderMetrics } from "./metrics";
 
 /** Slice-1 stub store. Slice 2 replaces with Postgres + quota checks. */
@@ -904,6 +905,11 @@ app.post("/api/playgrounds/:id/grade", async (c) => {
     const grade = await gradeSubmission(sub.id);
     return c.json({ submission: sub, grade }, 201);
   } catch (err) {
+    if (err instanceof SandboxUnavailableError) {
+      console.error("[grading] sandbox unavailable:", err.message);
+      return c.json({ error: "grading is unavailable", code: "grading_sandbox_unavailable" }, 503);
+    }
+    if (err instanceof GradingBusyError) return c.json({ error: err.message, code: "grading_busy" }, 429);
     return c.json({ error: (err as Error).message }, 400);
   }
 });

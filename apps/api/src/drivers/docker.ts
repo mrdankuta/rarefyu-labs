@@ -2,7 +2,8 @@ import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
 import { assertHomeRel, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
-import type { CreateOpts, DriverCapabilities, ExecDriver, Isolation, TerminalHandle, WorkspaceAddress } from "./types";
+import { DockerSandbox } from "./sandbox";
+import type { CreateOpts, DriverCapabilities, ExecDriver, Isolation, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
 const HOME = "/home/student";
 const WORKSPACE = `${HOME}/workspace`;
@@ -279,6 +280,18 @@ export class DockerDriver implements ExecDriver {
       stdin: opts?.stdin,
     });
     return r;
+  }
+
+  /** Grading sandbox: same runtime class as workspaces (runsc for docker-gvisor, runc for the dev "docker" backend). */
+  async runSandboxed(input: SandboxInput): Promise<SandboxResult> {
+    const gvisor = this.backend === "docker-gvisor";
+    const sandbox = new DockerSandbox({
+      bin: this.bin,
+      image: process.env.GRADING_IMAGE ?? this.image,
+      runtime: gvisor ? this.runtime : undefined,
+      requireRuntime: gvisor ? this.runtime : undefined,
+    });
+    return sandbox.run(input);
   }
 
   async archiveZip(sessionId: string, sub = "", opts?: { heavy?: boolean }): Promise<ReadableStream<Uint8Array>> {

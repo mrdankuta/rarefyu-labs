@@ -38,6 +38,29 @@ export interface TerminalHandle {
   kill(): void;
 }
 
+/** One throwaway, network-less, read-only-input run (grading, issue #65). */
+export interface SandboxInput {
+  /** The student's files (workspace-relative). Mounted READ-ONLY at /sandbox/files, which is the working directory. */
+  files: { path: string; content: string }[];
+  /** Trusted files from the track (check script, fail.sh). Mounted READ-ONLY at /sandbox/check. Never student-controlled. */
+  trusted: { path: string; content: string }[];
+  /** Command to run inside, e.g. ["bash", "/sandbox/check/check"]. */
+  argv: string[];
+  timeoutMs?: number;
+  limits?: { memory?: string; cpus?: string; pids?: number; tmpfs?: string; stdoutBytes?: number; stderrBytes?: number };
+}
+
+export interface SandboxResult {
+  exitCode: number;
+  /** Capped at limits.stdoutBytes; the student controls this text. */
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  oomKilled: boolean;
+  /** Output hit the cap and the run was killed. */
+  outputTruncated: boolean;
+}
+
 export interface ExecDriver {
   readonly backend: "docker-gvisor" | "docker" | "local";
   /** What this backend guarantees; callers refuse weak isolation in production. */
@@ -60,6 +83,12 @@ export interface ExecDriver {
     stderr: string;
     exitCode: number;
   }>;
+  /**
+   * Run `argv` in a throwaway sandbox that has nothing to attack (no network, no secrets, read-only input,
+   * resource limits, hard timeout; see sandbox.ts). The ONLY way the API runs lesson checks: never on its own host.
+   * Throws SandboxUnavailableError when no sandbox can be provided (the caller must not fall back to the host).
+   */
+  runSandboxed(input: SandboxInput): Promise<SandboxResult>;
   /**
    * Write private files under the learner's home (paths relative to it, e.g.
    * ".local/share/opencode/auth.json"). Contents never appear in argv; files are
