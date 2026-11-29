@@ -43,9 +43,11 @@ export function fakeUpstream(dir: string, labelsFor: (kind: string, ref: string)
   };
   const server = Bun.listen<S>({
     unix: path,
+    allowHalfOpen: true,
     socket: {
       open(s) { s.data = { buf: new Uint8Array(0), raw: false }; },
       drain(s) { flush(s); },
+      end(s) { if (s.data.raw) { s.write(enc.encode("<eof-seen>")); s.shutdown(); } else s.end(); },
       data(s, d) {
         if (s.data.raw) { echo(s, new Uint8Array(d)); return; } // echo hijacked stream
         s.data.buf = cat(s.data.buf, new Uint8Array(d));

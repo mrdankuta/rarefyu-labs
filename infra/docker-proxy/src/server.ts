@@ -26,7 +26,8 @@ const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 class Out {
   private q: Uint8Array[] = [];
   private ending = false;
-  constructor(private s: { write(d: Uint8Array): number; end(): void; flush?(): void }) {}
+  constructor(private s: { write(d: Uint8Array): number; end(): void; shutdown(): void }) {}
+  private halfClosing = false;
   write(d: Uint8Array) {
     if (this.q.length) { this.q.push(d); return; }
     const n = this.s.write(d);
@@ -40,8 +41,11 @@ class Out {
       this.q.shift();
     }
     if (this.ending) this.s.end();
+    else if (this.halfClosing) this.s.shutdown();
   }
-  /** FIN after the backlog is flushed. */
+  /** Send FIN (after the backlog) but keep reading: a hijacked stream's EOF must not kill the engine's reply. */
+  half() { this.halfClosing = true; if (!this.q.length) this.s.shutdown(); }
+  /** Full close after the backlog is flushed. */
   end() { this.ending = true; if (!this.q.length) this.s.end(); }
 }
 
@@ -240,6 +244,7 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
 
   const server = Bun.listen<Conn>({
     unix: o.listen,
+    allowHalfOpen: true,
     socket: {
       open(s) {
         s.data = { buf: new Uint8Array(0), passBody: 0, raw: false, closing: false, busy: false, out: new Out(s) };
@@ -253,7 +258,7 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
       end(s) {
         const c = s.data;
         // Client half-close: in a tunnel, pass the EOF to the engine and keep reading its output.
-        if (c.raw) c.up?.end(); else close(c);
+        if (c.raw) c.up?.half(); else close(c);
       },
       close(s) { s.data.closing = true; s.data.upSock?.end(); },
       error(s) { s.data.closing = true; s.data.upSock?.end(); },

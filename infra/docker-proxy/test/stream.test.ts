@@ -35,8 +35,9 @@ test("hijacked exec start: 101, then bytes flow both ways, half-close propagates
   pending = n < big.length ? big.subarray(n) : null;
   await Bun.sleep(600);
   expect(got.length).toBeGreaterThan(400_000);
-  s.end(); // client EOF
+  s.shutdown(); // client EOF (half-close): the engine must see it AND we must still be able to read its answer
   await Promise.race([gone, Bun.sleep(2000)]);
+  expect(got).toContain("<eof-seen>");
   s.end();
 });
 

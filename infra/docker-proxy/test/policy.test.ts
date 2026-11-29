@@ -141,6 +141,7 @@ describe("other endpoints the driver uses", () => {
   });
   test("exec only in rfy containers, no root/privileged/env", async () => {
     await allowed("POST", "/containers/rfy-abc123/exec", { User: "", Privileged: false, Tty: false, AttachStdin: true, AttachStderr: true, AttachStdout: true, DetachKeys: "", Env: null, WorkingDir: "/home/student", Cmd: ["cat"] });
+    await allowed("POST", "/containers/rfy-abc123/exec", { User: "", Privileged: false, Tty: true, ConsoleSize: [24, 80], AttachStdin: true, AttachStderr: true, AttachStdout: true, DetachKeys: "", Env: null, WorkingDir: "/home/student/workspace", Cmd: ["tmux", "new-session", "-A", "-s", "t-1"] });
     await denied("POST", "/containers/postgres/exec", { Cmd: ["id"] });
     await denied("POST", `/containers/${"f".repeat(64)}/exec`, { Cmd: ["id"] });
     await denied("POST", "/containers/rfy-abc123/exec", { Cmd: ["id"], Privileged: true });

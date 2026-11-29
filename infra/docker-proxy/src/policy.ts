@@ -144,8 +144,8 @@ function checkContainerCreate(cfg: PolicyConfig, q: URLSearchParams, body: unkno
     Image: (v) => (v === cfg.image ? undefined : "image not allowed"),
     User: (v) => (v === cfg.user ? undefined : `user must be ${cfg.user}`),
     Cmd: (v) => (Array.isArray(v) && v.length === 2 && v[0] === "sleep" && v[1] === "infinity" ? undefined : "command not allowed"),
-    Hostname: (v) => (typeof v === "string" && /^[a-z0-9-]{1,63}$/.test(v) ? undefined : "bad hostname"),
-    Env: (v) => (Array.isArray(v) && v.length <= 16 && v.every((s) => typeof s === "string" && s.length < 512) ? undefined : "bad env"),
+    Hostname: (v) => (typeof v === "string" && /^[a-z0-9-]{0,63}$/.test(v) ? undefined : "bad hostname"),
+    Env: (v) => (v === null || Array.isArray(v) && v.length <= 16 && v.every((s) => typeof s === "string" && s.length < 512) ? undefined : "bad env"),
     Labels: (v) => (isObj(v) && Object.keys(v).length === 1 && v[LABEL] === id ? undefined : `labels must be exactly ${LABEL}=<id>`),
     HostConfig: (v) => (isObj(v) ? checkFields(v, host, "HostConfig") : "bad HostConfig"),
     NetworkingConfig: (v) => {
@@ -165,11 +165,13 @@ function checkExecCreate(body: unknown): Decision {
   if (!isObj(body)) return deny("exec: body must be an object");
   const v: Record<string, Check> = {
     Cmd: (c) => (Array.isArray(c) && c.length > 0 && c.every((s) => typeof s === "string") ? undefined : "Cmd required"),
-    WorkingDir: (c) => (typeof c === "string" && c.startsWith("/") ? undefined : "bad dir"),
+    WorkingDir: (c) => (typeof c === "string" && (c === "" || c.startsWith("/")) ? undefined : "bad dir"),
     Tty: (c) => (typeof c === "boolean" ? undefined : "bad"),
     AttachStdin: (c) => (typeof c === "boolean" ? undefined : "bad"),
     AttachStdout: (c) => (typeof c === "boolean" ? undefined : "bad"),
     AttachStderr: (c) => (typeof c === "boolean" ? undefined : "bad"),
+    // `docker exec -t` sends the initial terminal size.
+    ConsoleSize: (c) => (c === null || (Array.isArray(c) && c.length === 2 && c.every((n) => Number.isInteger(n) && n >= 0 && n <= 10000)) ? undefined : "bad size"),
   };
   // User, Privileged, Env, DetachKeys must be empty.
   if (!("Cmd" in body)) return deny("exec: Cmd required");
