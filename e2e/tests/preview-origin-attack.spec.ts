@@ -80,3 +80,38 @@ test("cookie tossing: a preview page cannot replace or shadow the victim's lab s
   expect(stolen.status(), "the attacker must not read the victim's workspace").toBe(403);
   await attacker.close(); await fresh.close();
 });
+
+test("over TLS, same-site: a hostile preview page cannot reach or read the lab (Sec-Fetch-* in play), and the lab never answers its requests", async ({ browser }) => {
+  test.setTimeout(90_000);
+  const ctx = await browser.newContext();
+  const v = await student(ctx);
+  const page = v.page;
+  const statuses: string[] = [];
+  page.on("response", (r) => { if (r.url().startsWith(LAB) && r.frame() !== page.mainFrame()) void r.request().allHeaders().then((h) => statuses.push(`${r.request().method()} ${new URL(r.url()).pathname} ${r.status()} site=${h["sec-fetch-site"] ?? "-"} mode=${h["sec-fetch-mode"] ?? "-"}`)); });
+  await page.evaluate((src) => {
+    const f = document.createElement("iframe");
+    f.id = "f"; f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-popups allow-modals"); f.style.cssText = "width:800px;height:500px"; f.src = src;
+    document.body.append(f);
+  }, `${v.url}?lab=${encodeURIComponent(LAB)}`);
+  const f = page.frameLocator("#f");
+  await expect(f.locator("#out")).toContainText("ownPost", { timeout: 30_000 });
+  const out = JSON.parse(await f.locator("#out").innerText()) as Record<string, string>;
+  for (const k of ["fetchApi", "xhrApi", "fetchPostApi", "parentDom", "topDom", "wsTerminal", "openerLab", "topNav"]) expect(out[k], k).toMatch(/^blocked:/);
+  expect(out.fetchApiNoCors).toMatch(/^(GOT:opaque:0|blocked:)/); // opaque: unreadable
+  expect(out.cookie, "the lab's cookie is not visible to the preview").not.toContain("rfy_sid");
+  expect(out.localStorage).toBe("GOT:0");
+  // every request that reached the lab from the preview page was a same-site sub-resource request: refused, none answered with 2xx
+  await page.waitForTimeout(500);
+  expect(statuses.length).toBeGreaterThan(0);
+  for (const s of statuses) expect(s, s).toMatch(/ (403|404|405) site=/);
+  expect(new URL(page.url()).origin).toBe(LAB);
+  // the page cannot be tricked by the app into a read of the lab with a classic no-cors embed either (img/script/css): nothing readable
+  const embed = await page.frameLocator("#f").locator("body").evaluate(async (_b, lab) => {
+    const r: Record<string, string> = {};
+    r.img = await new Promise((res) => { const i = new Image(); i.onload = () => res("loaded"); i.onerror = () => res("error"); i.src = lab + "/api/config"; });
+    r.script = await new Promise((res) => { const s = document.createElement("script"); s.onload = () => res("loaded"); s.onerror = () => res("error"); s.src = lab + "/api/config"; document.head.append(s); });
+    return r;
+  }, LAB);
+  expect(embed).toEqual({ img: "error", script: "error" }); // the lab refuses same-site sub-resource requests outright (403), so not even a timing/size oracle
+  await ctx.close();
+});

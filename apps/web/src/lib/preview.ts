@@ -111,8 +111,9 @@ export function previewFrameSrc(base: string, path: unknown): string {
 }
 
 /** iframe sandbox attribute. allow-same-origin is safe only when the page's origin is not the lab's: per-workspace origins only. Never allow-top-navigation. */
-export function previewSandbox(iso: PreviewIsolation | undefined): string {
-  return iso === "origin" ? "allow-scripts allow-same-origin allow-forms allow-popups allow-modals" : "allow-scripts allow-forms allow-popups allow-modals";
+export function previewSandbox(iso: PreviewIsolation | undefined, url = "", labOrigin = ""): string {
+  const own = (() => { try { const u = new URL(url); return (u.protocol === "https:" || u.protocol === "http:") && u.origin !== labOrigin; } catch { return false; } })();
+  return iso === "origin" && own ? "allow-scripts allow-same-origin allow-forms allow-popups allow-modals" : "allow-scripts allow-forms allow-popups allow-modals";
 }
 
 /** postMessage target for the preview frame: the exact origin when it has a real one, "*" for an opaque (sandboxed) page. */

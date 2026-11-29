@@ -80,7 +80,7 @@ describe("preview URLs and sandbox by isolation mode (#66)", () => {
   });
   test("sandbox: opaque-origin default and shared host never get allow-same-origin; a per-workspace origin does, and never top-navigation", () => {
     for (const iso of [undefined, "off", "shared"] as const) expect(previewSandbox(iso)).toBe("allow-scripts allow-forms allow-popups allow-modals");
-    const o = previewSandbox("origin");
+    const o = previewSandbox("origin", "https://p-abc.example.com/preview/t/", "https://ailabs.example.com");
     expect(o).toBe("allow-scripts allow-same-origin allow-forms allow-popups allow-modals");
     expect(o).not.toContain("top-navigation");
   });
@@ -94,5 +94,18 @@ describe("preview URLs and sandbox by isolation mode (#66)", () => {
     expect(previewMessageOk("origin", u, "https://evil.example")).toBe(false);
     expect(previewMessageOk("off", "/preview/tok/", "null")).toBe(true);
     expect(previewMessageOk("shared", u, "null")).toBe(true);
+  });
+});
+
+describe("allow-same-origin only when the frame really is another origin than the lab (#66 review)", () => {
+  const LAB = "https://ailabs.example.com";
+  test("origin mode with a different absolute origin gets it", () => {
+    expect(previewSandbox("origin", "https://p-abc.example.com/preview/t/", LAB)).toContain("allow-same-origin");
+  });
+  test("origin mode but the url is a lab path, the lab origin, unparseable or missing: opaque sandbox, never allow-same-origin", () => {
+    for (const u of ["/preview/t/", `${LAB}/preview/t/`, "", "not a url", "javascript:alert(1)"]) expect(previewSandbox("origin", u, LAB), u).not.toContain("allow-same-origin");
+  });
+  test("a lab origin spelled differently (case, default port) is still the lab", () => {
+    expect(previewSandbox("origin", "HTTPS://AILABS.EXAMPLE.COM:443/preview/t/", LAB)).not.toContain("allow-same-origin");
   });
 });

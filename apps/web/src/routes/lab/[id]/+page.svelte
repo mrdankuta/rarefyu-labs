@@ -1496,7 +1496,7 @@
             <input class="path" aria-label="preview path" value={String(previewTab.params.path ?? "/")} onchange={(e) => setBrowserPath(previewTab!, e.currentTarget.value)} />
           </div>
           {#if bstate[previewTab.id]?.ready}
-            <iframe bind:this={previewFrame} title="preview" src={previewFrameSrc(bstate[previewTab.id].url ?? "", previewTab.params.path)} style="flex:1;border:0;background:#fff" sandbox={previewSandbox(bstate[previewTab.id].iso)}></iframe>
+            <iframe bind:this={previewFrame} title="preview" src={previewFrameSrc(bstate[previewTab.id].url ?? "", previewTab.params.path)} style="flex:1;border:0;background:#fff" sandbox={previewSandbox(bstate[previewTab.id].iso, bstate[previewTab.id].url, location.origin)}></iframe>
           {:else if shell === "chat"}
             <PreviewStatus ui={pv.ui} hint={pv.hint} onretry={() => void previewCtl?.ensure({ retry: true })} />
           {:else}
@@ -1572,7 +1572,7 @@
             <input class="path" aria-label="preview path" value={String(t.params.path ?? "/")} onchange={(e) => setBrowserPath(t, e.currentTarget.value)} />
           </div>
           {#if bstate[t.id]?.ready}
-            <iframe title="{t.title} preview" src={previewFrameSrc(bstate[t.id].url ?? "", t.params.path)} style="flex:1;border:0;background:#fff" sandbox={previewSandbox(bstate[t.id].iso)}></iframe>
+            <iframe title="{t.title} preview" src={previewFrameSrc(bstate[t.id].url ?? "", t.params.path)} style="flex:1;border:0;background:#fff" sandbox={previewSandbox(bstate[t.id].iso, bstate[t.id].url, location.origin)}></iframe>
           {:else}
             <div class="prev">◷ {bstate[t.id]?.hint ?? `waiting for :${t.params.port ?? 3000}`}</div>
           {/if}
