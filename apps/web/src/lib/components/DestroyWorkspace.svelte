@@ -61,7 +61,7 @@
   .destroy { background: none; color: var(--danger); border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
   .destroy:hover { border-color: var(--danger); background: var(--danger-soft); }
   .destroy:focus-visible, dialog button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-  dialog { max-width: min(480px, calc(100vw - 32px)); padding: 20px 22px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); white-space: normal; text-align: left; }
+  dialog { margin: auto; max-width: min(480px, calc(100vw - 32px)); padding: 20px 22px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); white-space: normal; text-align: left; }
   dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
   h3 { font-family: var(--display); font-size: 16px; margin: 0 0 10px; }
   p { margin: 0 0 12px; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }

@@ -88,7 +88,7 @@
   summary:focus-visible, .more:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   .audit[open] summary { border-bottom: 1px solid var(--border); margin-bottom: 10px; }
   .scroll { overflow-x: auto; margin-bottom: 12px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13px; }
   th { text-align: left; padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); border-bottom: 1px solid var(--border); }
   td { padding: 6px 10px; border-top: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
   tbody tr:first-child td { border-top: 0; }
