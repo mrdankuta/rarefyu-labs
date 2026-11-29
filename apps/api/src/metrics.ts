@@ -16,9 +16,9 @@ export function pushBounded(a: number[], v: number, max = BOOT_SAMPLES_MAX) {
   a.push(v);
   if (a.length > max) a.splice(0, a.length - max);
 }
-/** Nearest-rank percentile (p in 0..100) of ANY array; null when there are no samples. */
+/** Nearest-rank percentile (p in 0..100) of ANY array; null when there are no samples or p is not finite. */
 export function percentileOf(values: readonly number[], p: number): number | null {
-  if (!values.length) return null;
+  if (!values.length || !Number.isFinite(p)) return null;
   const s = [...values].sort((a, b) => a - b);
   const rank = Math.ceil((Math.min(100, Math.max(0, p)) / 100) * s.length);
   return s[Math.max(0, rank - 1)];
@@ -43,7 +43,12 @@ export function clearMetrics() {
   kills = 0;
 }
 
+const MAX_PENDING_BOOT_TIMINGS = 1000;
 export function noteProvisionStart(id: string) {
+  if (createdAt.size >= MAX_PENDING_BOOT_TIMINGS && !createdAt.has(id)) {
+    const oldest = createdAt.keys().next().value;
+    if (oldest !== undefined) createdAt.delete(oldest);
+  }
   createdAt.set(id, Date.now());
 }
 

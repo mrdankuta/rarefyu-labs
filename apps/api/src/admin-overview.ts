@@ -4,7 +4,7 @@ import { availableParallelism, loadavg } from "node:os";
 import { hostDisk } from "./disk-quota";
 import { percentileOf, provisionCounts, readyMs, startedAt } from "./metrics";
 import { getAllPlaygroundIds, getLimits, getPlayground, isCreationPaused } from "./playgrounds";
-import { listSeats } from "./seats";
+import { listSeats, seatStatus } from "./seats";
 
 /**
  * GET /api/dash/overview (spec #73): the admin top bar. COUNTS AND NUMBERS ONLY. No seat code, key, owner key, email or
@@ -31,15 +31,20 @@ export interface Overview {
   seats: { total: number; inUse: number; active: number; expired: number; revoked: number } | null;
 }
 
-// --- host (procfs; zeros where it does not exist) ---
-export function readHost(read: (p: string) => string = (p) => readFileSync(p, "utf8")): Pick<Overview["host"], "load" | "cpus" | "memAvailableBytes" | "memTotalBytes"> {
+// --- host (procfs; zeros for unknown load, null for unknown memory) ---
+const finiteOrZero = (n: number) => (Number.isFinite(n) ? n : 0);
+
+export function readHost(
+  read: (p: string) => string = (p) => readFileSync(p, "utf8"),
+  getLoadavg: () => number[] = loadavg,
+): Pick<Overview["host"], "load" | "cpus" | "memAvailableBytes" | "memTotalBytes"> {
   let load: [number, number, number] = [0, 0, 0];
   try {
-    const l = loadavg();
-    load = [l[0] ?? 0, l[1] ?? 0, l[2] ?? 0];
-    if (!l[0] && !l[1] && !l[2]) {
-      const p = read("/proc/loadavg").split(" ").map(Number);
-      load = [p[0] || 0, p[1] || 0, p[2] || 0];
+    const l = getLoadavg();
+    load = [finiteOrZero(l[0] ?? 0), finiteOrZero(l[1] ?? 0), finiteOrZero(l[2] ?? 0)];
+    if (!load[0] && !load[1] && !load[2]) {
+      const p = read("/proc/loadavg").split(/\s+/).map(Number);
+      load = [finiteOrZero(p[0] ?? 0), finiteOrZero(p[1] ?? 0), finiteOrZero(p[2] ?? 0)];
     }
   } catch { /* unknown */ }
   let memAvailableBytes: number | null = null, memTotalBytes: number | null = null;
@@ -71,13 +76,14 @@ export const snapshotDir = () => process.env.SNAPSHOT_DIR ?? "/tmp/labs-snapshot
  */
 async function scanSnapshots(): Promise<Overview["snapshots"]> {
   const dir = snapshotDir();
-  let bytes = 0, files = 0, truncated = false;
+  let bytes = 0, files = 0, entries = 0, truncated = false;
   try {
     const d = await opendir(dir);
     try {
       for await (const e of d) {
-        if (files >= SNAPSHOT_SCAN_MAX) { truncated = true; break; }
-        if (!e.isFile()) continue; // dirent type from readdir: no extra syscall, and a symlink is not a regular file here
+        if (entries >= SNAPSHOT_SCAN_MAX) { truncated = true; break; }
+        entries++; // bound total dirents inspected too, so a flood of symlinks/subdirs cannot stall the pass
+        if (e.isSymbolicLink() || e.isDirectory() || !e.isFile()) continue; // dirent type from readdir: no extra syscall, and symlinks/subdirs are skipped
         try {
           const s = await lstat(`${dir}/${e.name}`);
           if (s.isFile()) { bytes += s.size; files++; }
@@ -95,30 +101,32 @@ export async function snapshotUsage(now = Date.now()): Promise<Overview["snapsho
 }
 
 // --- seats (cached; counts only, ids stay inside this module) ---
-type SeatRow = { id: string; status: "active" | "expired" | "revoked" };
+type SeatRow = { id: string; expiresAt: string; revokedAt?: string };
 let seatCache: { at: number; rows: SeatRow[] } | null = null;
 let seatInflight: Promise<SeatRow[] | null> | null = null;
-let seatFailAt = 0;
+let seatFailAt: number | null = null;
 
 async function seatRows(now = Date.now()): Promise<SeatRow[] | null> {
   if (seatCache && now - seatCache.at < SEATS_TTL_MS) return seatCache.rows;
-  if (now - seatFailAt < SEATS_FAIL_TTL_MS) return seatCache?.rows ?? null; // a down backend is asked once per window, not by every tab's poll
+  if (seatFailAt !== null && now - seatFailAt < SEATS_FAIL_TTL_MS) return null; // a down backend is asked once per window, not by every tab's poll
   seatInflight ??= listSeats()
     .then((l) => {
-      const rows = l.map((s) => ({ id: s.id, status: s.status }));
+      const rows = l.map((s) => ({ id: s.id, expiresAt: s.expiresAt, revokedAt: s.revokedAt }));
       seatCache = { at: now, rows };
+      seatFailAt = null;
       return rows;
     })
     .catch(() => {
+      seatCache = null;
       seatFailAt = now;
-      return seatCache?.rows ?? null; // serve the last known figures rather than blank the bar
+      return null; // honest unavailable ("unavailable" in the bar) rather than stale counts
     })
     .finally(() => { seatInflight = null; });
   return seatInflight;
 }
 
 export function resetOverviewCaches() {
-  snap = null; snapInflight = null; seatCache = null; seatInflight = null; seatFailAt = 0;
+  snap = null; snapInflight = null; seatCache = null; seatInflight = null; seatFailAt = null;
 }
 
 export async function buildOverview(now = Date.now()): Promise<Overview> {
@@ -143,8 +151,9 @@ export async function buildOverview(now = Date.now()): Promise<Overview> {
   if (rows) {
     seats = { total: rows.length, inUse: 0, active: 0, expired: 0, revoked: 0 };
     for (const s of rows) {
-      seats[s.status]++;
-      if (s.status === "active" && liveSeatIds.has(s.id)) seats.inUse++;
+      const st = seatStatus(s, now);
+      seats[st]++;
+      if (st === "active" && liveSeatIds.has(s.id)) seats.inUse++;
     }
   }
   return {

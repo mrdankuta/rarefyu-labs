@@ -444,13 +444,11 @@ app.post("/api/playgrounds", async (c) => {
       await driver.injectCredentials(rec.id, credentialFiles(seat));
       await installSeatKey(driver, rec.id, seat); // OpenCode 2.x credential store (best effort)
     }
-    noteProvisionOk(Date.now() - requestedAt);
-    auditEvent(who.userId ? `user:${who.userId}` : "student", "create", rec.id, rec.mode);
   } catch (err) {
     dropBootTiming(rec.id);
-    if (!rec.endedReason) noteProvisionErr(); // a failure between "create started" and "ready" (driver or seat credentials); a seat revoked mid-build is a class decision, not a fault
     // No orphan records: failed provisioning releases the quota slot.
     const removed = rec.status === "destroyed";
+    if (!rec.endedReason && !removed) noteProvisionErr(); // a failure between "create started" and "ready" (driver or seat credentials); a seat revoked or admin destroy mid-build is not a fault
     destroyPlayground(rec.id);
     // The seat was revoked/expired while this workspace was being built (which tore it down under us): say so.
     if (rec.endedReason) return seatEndedOnClaim(c, rec.endedReason);
@@ -461,15 +459,19 @@ app.post("/api/playgrounds", async (c) => {
     return c.json({ error: `exec provisioning failed: ${(err as Error).message}` }, 500 as 500);
   }
   if (rec.status === "destroyed" && rec.endedReason) {
+    dropBootTiming(rec.id);
     // Revoked/expired right as provisioning finished: the key may have landed after the teardown. Remove it again.
     await driver.destroy(rec.id).catch(() => {});
     return seatEndedOnClaim(c, rec.endedReason);
   }
   if (rec.status === "destroyed") {
+    dropBootTiming(rec.id);
     // An administrator destroyed it while it was being built: the container that just finished must not outlive the record.
     await driver.destroy(rec.id).catch(() => {});
     return c.json({ error: "this workspace was removed by an administrator while it was starting; start a new one", code: "workspace_removed" }, 409);
   }
+  noteProvisionOk(Date.now() - requestedAt);
+  auditEvent(who.userId ? `user:${who.userId}` : "student", "create", rec.id, rec.mode);
   void runLifecycle(); // opportunistic lifecycle pass on each create
   return c.json(publicRec(rec as unknown as Record<string, unknown>), 201);
 });

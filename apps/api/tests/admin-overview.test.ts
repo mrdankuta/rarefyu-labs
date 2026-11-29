@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { app } from "../src/app";
 import { driver } from "../src/drivers";
 import { ADMIN_AUTH } from "./setup";
-import { clearPlaygrounds, getPlayground, setCreationPaused } from "../src/playgrounds";
+import { clearPlaygrounds, getAllPlaygroundIds, getPlayground, setCreationPaused } from "../src/playgrounds";
 import { BOOT_SAMPLES_MAX, clearMetrics, pendingBootTimings, percentileOf, pushBounded, readyMs } from "../src/metrics";
-import { buildOverview, readHost, resetOverviewCaches, SEATS_TTL_MS, SNAPSHOT_SCAN_MAX } from "../src/admin-overview";
+import { buildOverview, readHost, resetOverviewCaches, SEATS_FAIL_TTL_MS, SEATS_TTL_MS, SNAPSHOT_SCAN_MAX } from "../src/admin-overview";
 import { setDiskProbe } from "../src/disk-quota";
+import { endSeatWorkspace, adminDestroyWorkspace } from "../src/lifecycle";
+import { RateLimiter, RATES, resetRateLimits } from "../src/rate-limit";
 import { addSeats, resetSeatsCache, revokeSeat } from "../src/seats";
 
 const ADMIN = { "x-test-user": "adm-1", "x-test-email": "canary-admin@example.com", "x-test-role": "admin" };
@@ -31,7 +33,8 @@ afterEach(() => {
   mock.restore();
   setCreationPaused(false);
   setDiskProbe(null);
-  for (const k of ["SEATS_FILE", "SNAPSHOT_DIR", "MAX_WORKSPACES_GLOBAL", "MAX_WORKSPACES_PER_IP"]) delete process.env[k];
+  for (const k of ["SEATS_FILE", "SNAPSHOT_DIR", "MAX_WORKSPACES_GLOBAL", "MAX_WORKSPACES_PER_IP", "CONVEX_URL", "CONVEX_ADMIN_SECRET", "ADMIN_EMAILS"]) delete process.env[k];
+  resetRateLimits();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -252,7 +255,7 @@ describe("GET /api/dash/overview: review hardening (#73)", () => {
     for (const r of rs) expect((await r.json()).snapshots.files).toBe(1);
   });
 
-  test("a failing seat store is retried at most once per negative-cache window, even with a stale cache", async () => {
+  test("a failing seat store is retried at most once per negative-cache window and returns null (never stale counts)", async () => {
     const seatsMod = await import("../src/seats");
     const spy = spyOn(seatsMod, "listSeats");
     await addSeats([{ label: "a", key: "sk-1" }]);
@@ -260,9 +263,12 @@ describe("GET /api/dash/overview: review hardening (#73)", () => {
     expect((await buildOverview(t0)).seats?.total).toBe(1); // primes the cache
     spy.mockImplementation(async () => { throw new Error("convex down"); });
     spy.mockClear();
-    for (let i = 0; i < 6; i++) await buildOverview(t0 + SEATS_TTL_MS + 1000 + i * 1000); // six tabs' polls over six seconds
+    for (let i = 0; i < 6; i++) {
+      const ov = await buildOverview(t0 + SEATS_TTL_MS + 1000 + i * 1000); // six tabs' polls over six seconds
+      expect(ov.seats).toBeNull();
+    }
     expect(spy.mock.calls.length).toBeLessThanOrEqual(2);
-    expect((await buildOverview(t0 + SEATS_TTL_MS + 7000)).seats?.total).toBe(1); // last known figures, not blank
+    expect((await buildOverview(t0 + SEATS_TTL_MS + 7000)).seats).toBeNull(); // honest unavailable, not stale counts
     spy.mockRestore();
   });
   test("two tabs, one listing per TTL", async () => {
@@ -307,5 +313,208 @@ describe("GET /api/dash/overview: review hardening (#73)", () => {
     (driver as { create: typeof driver.create }).create = async () => { throw new Error("boom"); };
     try { expect((await create("leak")).status).toBe(500); } finally { (driver as { create: typeof driver.create }).create = real; }
     expect(pendingBootTimings()).toBe(0);
+  });
+
+  test("snapshot scan bounds non-files (symlinks/subdirs) at SNAPSHOT_SCAN_MAX to prevent DoS", async () => {
+    const { mkdirSync, symlinkSync } = await import("node:fs");
+    const snaps = process.env.SNAPSHOT_DIR!;
+    mkdirSync(snaps, { recursive: true });
+    for (let i = 0; i < SNAPSHOT_SCAN_MAX + 50; i++) {
+      symlinkSync(join(dir, "missing"), join(snaps, `000-link-${String(i).padStart(5, "0")}`));
+    }
+    writeFileSync(join(snaps, "zzz-real.tar.gz"), "hello");
+    const b = await (await overview()).json();
+    expect(b.snapshots.truncated).toBe(true);
+    expect(b.snapshots.files).toBeLessThanOrEqual(SNAPSHOT_SCAN_MAX);
+  });
+
+  test("Convex seat cache: shared in-flight, 10 s TTL, honest null + 5 s negative cache on outage, recovery, no canary leaks", async () => {
+    process.env.CONVEX_URL = "http://convex.example.invalid";
+    process.env.CONVEX_ADMIN_SECRET = "CANARY-CONVEX-SECRET-999";
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(process.env.SNAPSHOT_DIR!, { recursive: true });
+    writeFileSync(join(process.env.SNAPSHOT_DIR!, "CANARY-SNAP-NAME.tar.gz"), Buffer.alloc(128));
+
+    let calls = 0;
+    let fail = false;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 15));
+      if (fail) throw new Error("convex unreachable");
+      return Response.json({
+        status: "success",
+        value: [
+          { id: "seat-canary-id", code: "CANARY-CODE", label: "CANARY-CONVEX-LABEL", createdAt: new Date(1000).toISOString(), expiresAt: Date.now() + 60_000 },
+          { id: "seat-expired-id", code: "CANARY-EXP", label: "EXP-LBL", createdAt: new Date(1000).toISOString(), expiresAt: 500 },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      // Synthetic small `now` works cleanly too
+      const t0 = 1000;
+      const batch = await Promise.all(Array.from({ length: 6 }, () => buildOverview(t0)));
+      expect(calls).toBe(1);
+      for (const ov of batch) expect(ov.seats).toEqual({ total: 2, inUse: 0, active: 1, expired: 1, revoked: 0 });
+      // Within 10 s TTL: 0 additional Convex calls
+      await buildOverview(t0 + SEATS_TTL_MS - 1);
+      expect(calls).toBe(1);
+
+      // Canary scan across normal, failing seat, failing disk, paused, and disk-low states
+      const states: string[] = [];
+      states.push(await (await overview()).text());
+      fail = true;
+      resetOverviewCaches();
+      setCreationPaused(true);
+      setDiskProbe(() => { throw new Error("no disk"); });
+      states.push(await (await overview()).text());
+      setDiskProbe(() => ({ freeBytes: 10, totalBytes: 1000 }));
+      states.push(await (await overview()).text());
+      for (const raw of states) {
+        for (const canary of ["CANARY-CONVEX-SECRET-999", "CANARY-CODE", "CANARY-CONVEX-LABEL", "CANARY-EXP", "CANARY-SNAP-NAME", process.env.SNAPSHOT_DIR!, process.env.SEATS_FILE!, "seat-canary-id"]) {
+          expect(raw).not.toContain(canary);
+        }
+      }
+
+      // Outage after priming: honest null + 5 s negative cache
+      fail = false;
+      resetOverviewCaches();
+      const t1 = 100_000;
+      expect((await buildOverview(t1)).seats?.total).toBe(2);
+      calls = 0;
+      fail = true;
+      for (let i = 0; i < 6; i++) {
+        const ov = await buildOverview(t1 + SEATS_TTL_MS + i * 800); // 6 polls inside the 5 s negative-cache window
+        expect(ov.seats).toBeNull();
+      }
+      expect(calls).toBe(1); // single negative-cached attempt across the 5 s window
+      // Recovers after negative-cache window expires
+      fail = false;
+      const recovered = await buildOverview(t1 + SEATS_TTL_MS + SEATS_FAIL_TTL_MS + 1);
+      expect(recovered.seats?.total).toBe(2);
+      expect(calls).toBe(2);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("guard matrix extras: encoded path segments, HEAD/OPTIONS, no-store on 429", async () => {
+    for (const p of ["/api/%64ash/overview", "/%61pi/dash/overview"]) {
+      const r = await app.request(p, { headers: {} });
+      expect([401, 403, 404]).toContain(r.status);
+      expect(await r.text()).not.toContain("headroom");
+    }
+    for (const m of ["HEAD", "OPTIONS"]) {
+      const r = await app.request("/api/dash/overview", { method: m, headers: {} });
+      expect([401, 403, 404, 405]).toContain(r.status);
+      expect(r.headers.get("set-cookie")).toBeNull();
+    }
+    // 429 carries Cache-Control: no-store
+    process.env.RATE_DASH_ACCOUNT_BURST = "1";
+    process.env.RATE_DASH_ACCOUNT_PER_MIN = "0";
+    try {
+      expect((await overview()).status).toBe(200);
+      const limited = await overview();
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("cache-control")).toBe("no-store");
+    } finally {
+      delete process.env.RATE_DASH_ACCOUNT_BURST;
+      delete process.env.RATE_DASH_ACCOUNT_PER_MIN;
+    }
+  });
+
+  test("provisioning counters: credential throw counts failed once; mid-build seat revoke & admin destroy count neither ok nor failed and leak no timing", async () => {
+    const realInject = driver.injectCredentials.bind(driver);
+    const seats = await addSeats([{ label: "a", key: "sk-1" }, { label: "b", key: "sk-2" }]);
+
+    // 1. Credential error counts failed once
+    (driver as { injectCredentials: typeof driver.injectCredentials }).injectCredentials = async () => { throw new Error("cred boom"); };
+    try {
+      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-session-key": "k-cred" }, body: JSON.stringify({ seatCode: seats[0].code }) });
+      expect(r.status).toBe(500);
+    } finally {
+      (driver as { injectCredentials: typeof driver.injectCredentials }).injectCredentials = realInject;
+    }
+    expect((await (await overview()).json()).provisioning).toMatchObject({ ok: 0, failed: 1, bootSamples: 0 });
+    expect(pendingBootTimings()).toBe(0);
+
+    // 2. Seat revoked mid-build (both throw and resolve paths)
+    const realCreate = driver.create.bind(driver);
+    (driver as { create: typeof driver.create }).create = async (id) => {
+      await endSeatWorkspace(id, "revoked");
+      throw new Error("container aborted");
+    };
+    try {
+      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-session-key": "k-rev1" }, body: JSON.stringify({ seatCode: seats[0].code }) });
+      expect(r.status).toBe(403);
+    } finally {
+      (driver as { create: typeof driver.create }).create = realCreate;
+    }
+    (driver as { create: typeof driver.create }).create = async (id) => {
+      await endSeatWorkspace(id, "revoked");
+    };
+    try {
+      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-session-key": "k-rev2" }, body: JSON.stringify({ seatCode: seats[1].code }) });
+      expect(r.status).toBe(403);
+    } finally {
+      (driver as { create: typeof driver.create }).create = realCreate;
+    }
+    expect((await (await overview()).json()).provisioning).toMatchObject({ ok: 0, failed: 1, bootSamples: 0 });
+    expect(pendingBootTimings()).toBe(0);
+
+    // 3. Admin destroy mid-build (both throw and resolve paths)
+    (driver as { create: typeof driver.create }).create = async (id) => {
+      await adminDestroyWorkspace(id);
+      throw new Error("destroyed mid-build");
+    };
+    try {
+      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-session-key": "k-adm1" }, body: "{}" });
+      expect(r.status).toBe(409);
+    } finally {
+      (driver as { create: typeof driver.create }).create = realCreate;
+    }
+    (driver as { create: typeof driver.create }).create = async (id) => {
+      await adminDestroyWorkspace(id);
+    };
+    try {
+      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-session-key": "k-adm2" }, body: "{}" });
+      expect(r.status).toBe(409);
+    } finally {
+      (driver as { create: typeof driver.create }).create = realCreate;
+    }
+    expect((await (await overview()).json()).provisioning).toMatchObject({ ok: 0, failed: 1, bootSamples: 0 });
+    expect(pendingBootTimings()).toBe(0);
+    expect(getAllPlaygroundIds().filter((id) => getPlayground(id)?.status !== "destroyed")).toHaveLength(0);
+  });
+
+  test("percentileOf(NaN) returns null and readHost rejects malformed /proc/loadavg without NaN", () => {
+    expect(percentileOf([1, 2, 3], Number.NaN)).toBeNull();
+    const h = readHost(
+      (p) => (p.endsWith("loadavg") ? "abc def NaN 1/1 1" : "MemTotal: bad\n"),
+      () => [0, 0, 0],
+    );
+    expect(h.load).toEqual([0, 0, 0]);
+    for (const n of h.load) expect(Number.isFinite(n)).toBe(true);
+    expect(h.memTotalBytes).toBeNull();
+    expect(h.memAvailableBytes).toBeNull();
+  });
+
+  test("rate limit budget survives 6 admin tabs polling overview + workspaces every 5 s for 2 minutes (288 requests)", () => {
+    const rl = new RateLimiter();
+    const ipCfg = RATES.dashIp();
+    const acctCfg = RATES.dashAccount();
+    let limited = 0;
+    // 6 tabs * 2 endpoints * 24 ticks (120 s / 5 s) = 288 calls; staggered 2.5 s per tab
+    for (let tick = 0; tick < 24; tick++) {
+      const baseMs = 1_000_000 + tick * 5_000;
+      for (let tab = 0; tab < 6; tab++) {
+        for (const offset of [0, 2500]) {
+          const now = baseMs + offset + tab * 100;
+          if (!rl.take("dash-ip:1.2.3.4", ipCfg, now).ok || !rl.take("dash-acct:adm-1", acctCfg, now).ok) limited++;
+        }
+      }
+    }
+    expect(limited).toBe(0);
   });
 });
