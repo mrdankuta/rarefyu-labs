@@ -347,6 +347,50 @@ if [ "$HTTP" = 1 ] && have "$CURL"; then
   case "$c" in 401|403|503) say PASS http-admin "admin route without a token -> $c" ;; *) say FAIL http-admin "admin route without a token -> ${c:-000}" "admin routes must refuse anonymous calls" ;; esac
 else say INFO http "HTTP checks skipped"; fi
 
+# ---- 12b. admin dashboard (#74) --------------------------------------------------------------------------------
+section "admin dashboard (#70/#74)"
+# BETTER_AUTH_SECRET: present and not a placeholder is checked under "secrets" above (FAIL there); here only the length floor for session signing.
+bas=$(envval BETTER_AUTH_SECRET)
+if is_placeholder "$bas"; then say FAIL admin-auth-secret "BETTER_AUTH_SECRET unset or placeholder: sign-in cannot work safely (length ${#bas})" "openssl rand -hex 32 into .env; docker compose up -d api"
+elif [ "${#bas}" -lt 32 ]; then say WARN admin-auth-secret "BETTER_AUTH_SECRET is short (length ${#bas}, want >= 32)" "openssl rand -hex 32 (rotating it signs everyone out)"
+else say PASS admin-auth-secret "BETTER_AUTH_SECRET set, length ${#bas}"; fi
+ae=$(envval ADMIN_EMAILS)
+if [ -n "$ae" ]; then
+  n=$(printf '%s' "$ae" | tr ',' '\n' | grep -cE '^[[:space:]]*[^[:space:]@*]+@[^[:space:]@*]+[[:space:]]*$')
+  [ "$n" -ge 1 ] && say PASS admin-emails "ADMIN_EMAILS lists $n valid address(es) (honoured only once the account's email is marked verified)" \
+    || say WARN admin-emails "ADMIN_EMAILS is set but has no valid plain address (wildcards and domains are ignored)" "comma list of full emails"
+else say WARN admin-emails "ADMIN_EMAILS is empty: only accounts with role=admin can open /admin" "create one: infra/RUNBOOK.md 'Admin dashboard', docs/labs-platform/admin-dashboard.md"; fi
+if [ "$(envval ENABLE_SIGNUP)" = 1 ]; then say WARN admin-signup "ENABLE_SIGNUP=1: public account sign-up is OPEN (anyone can mint accounts and probe sign-in)" "leave ENABLE_SIGNUP empty in production; docker compose up -d api"
+else say PASS admin-signup "sign-up is closed (ENABLE_SIGNUP not 1)"; fi
+if [ "$DOCKER_OK" = 1 ]; then
+  pc=$(cid postgres)
+  if [ -n "$pc" ]; then
+    # read-only catalogue query: the auth tables and the two columns the admin gate reads
+    sql="select (select count(*) from information_schema.tables where table_schema='public' and table_name in ('user','session','account','verification','organization','member','invitation')), (select count(*) from information_schema.columns where table_schema='public' and table_name='user' and column_name in ('role','emailVerified'))"
+    got=$($DOCKER exec "$pc" psql -U "$(envval POSTGRES_USER labs)" -d "$(envval POSTGRES_DB labs)" -tA -c "$sql" 2>/dev/null | tr -d '[:space:]')
+    case "$got" in
+      7\|2) say PASS admin-migration "auth tables present (7/7) with user.role and user.emailVerified" ;;
+      [0-9]*\|[0-9]*) say FAIL admin-migration "auth migration NOT fully applied (tables|columns = $got, want 7|2)" "docker compose --env-file .env -f infra/compose.yaml exec api bun packages/auth/src/migrate.ts" ;;
+      *) say WARN admin-migration "could not query postgres for the auth tables" "docker compose exec postgres psql -U labs -c '\\dt'" ;;
+    esac
+  else say WARN admin-migration "no postgres container: cannot check the auth migration" "docker compose up -d postgres"; fi
+fi
+if [ "$HTTP" = 1 ] && have "$CURL"; then
+  hh() { $CURL -s -o /dev/null -D - -m 8 "${ropt[@]}" "$@" 2>/dev/null | tr -d '\r'; }
+  status_of() { printf '%s\n' "$1" | awk 'toupper($1) ~ /^HTTP/ {c=$2} END{print c}'; }
+  for p in /admin /admin/__data.json /api/dash/me /api/admin/workspaces; do
+    h=$(hh "$base$p"); st=$(status_of "$h")
+    if [ -z "$st" ]; then say FAIL "admin-nostore" "GET $p: no response through Caddy" "docker compose logs caddy web api"; continue; fi
+    ccs=$(printf '%s\n' "$h" | grep -i '^cache-control:' | cut -d: -f2- | tr -d ' ' | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')
+    if [ "${ccs% }" = "no-store" ]; then say PASS "nostore$p" "GET $p -> $st with Cache-Control: no-store"
+    else say FAIL "nostore$p" "GET $p -> $st with Cache-Control '${ccs:-none}', want exactly no-store (Cloudflare could cache it)" "the Caddy container is stale or the Caddyfile lost the @adminedge block: force-recreate caddy"; fi
+  done
+  st=$(status_of "$(hh "$base/api/dash/me")")
+  [ "$st" = 401 ] && say PASS admin-dash-401 "/api/dash/me without a session -> 401" || say FAIL admin-dash-401 "/api/dash/me without a session -> ${st:-000}, want 401" "the dashboard API must refuse anonymous calls: redeploy api"
+  st=$(status_of "$(hh "$base/admin")")
+  case "$st" in 301|302|303|307|308|401|403) say PASS admin-page-gated "/admin without a session -> $st (not rendered)" ;; *) say FAIL admin-page-gated "/admin without a session -> ${st:-000}, want a redirect to /sign-in" "the admin gate is not working: redeploy web and api" ;; esac
+else say INFO admin-http "admin HTTP checks skipped"; fi
+
 # ---- 13. preview origin ----------------------------------------------------------------------------------------
 section "preview origin"
 pot=$(envval PREVIEW_ORIGIN_TEMPLATE)

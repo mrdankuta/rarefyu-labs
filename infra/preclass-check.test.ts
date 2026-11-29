@@ -46,6 +46,7 @@ case "$a" in
   "exec c-caddy cat /etc/caddy/Caddyfile") if has stale; then echo "# old"; else cat "${REPO}/infra/Caddyfile"; fi ;;
   "exec c-caddy cat /etc/caddy/cloudflare-ips.caddy") cat "${REPO}/infra/cloudflare-ips.caddy" ;;
   "exec c-postgres cat /var/lib/postgresql/data/PG_VERSION") echo 16 ;;
+  "exec c-postgres psql "*) if has nomigrate; then echo "3|0"; elif has pgdown; then :; else echo "7|2"; fi ;;
   "image inspect "*) exit 0 ;;
   "network create "*) exit 0 ;;
   "network inspect -f {{(index .IPAM.Config 0).Gateway}} "*) echo 10.200.0.1 ;;
@@ -73,8 +74,17 @@ case "$*" in
 esac`);
 const ip = stub("ip", `echo "1.1.1.1 via 10.0.0.1 dev eth0 src 203.0.113.7 uid 0"`);
 const curl = stub("curl", `
-FB=",\${FAKE:-},"; url=""; method=GET; origin=""
-while [ $# -gt 0 ]; do case "$1" in -X) method=$2; shift ;; -H) case "$2" in Origin:*) origin=\${2#Origin: } ;; esac; shift ;; http*) url=$1 ;; esac; shift; done
+FB=",\${FAKE:-},"; url=""; method=GET; origin=""; dump=0
+while [ $# -gt 0 ]; do case "$1" in -D) dump=1; shift ;; -X) method=$2; shift ;; -H) case "$2" in Origin:*) origin=\${2#Origin: } ;; esac; shift ;; http*) url=$1 ;; esac; shift; done
+if [ "$dump" = 1 ]; then
+  cc="no-store"; if [[ "$FB" == *",cacheable,"* ]]; then cc="public, max-age=60"; fi
+  case "$url" in
+    */admin) code=303; if [[ "$FB" == *",adminopen,"* ]]; then code=200; fi ;;
+    */api/dash/me) code=401; if [[ "$FB" == *",dashopen,"* ]]; then code=200; fi ;;
+    *) code=401 ;;
+  esac
+  printf 'HTTP/1.1 %s X\\r\\ncache-control: %s\\r\\n\\r\\n' "$code" "$cc"; exit 0
+fi
 case "$url" in
   http://203.0.113.7:3000/*) if [[ "$FB" == *",apipublic,"* ]]; then printf 200; else printf 000; fi ;;
   */healthz) printf 200 ;;
@@ -215,6 +225,63 @@ describe("preclass-check.sh FAIL and WARN paths", () => {
     writeFileSync(join(root, ".env"), Object.entries(GOOD_ENV).map(([k, v]) => `${k}=${v}`).join("\n"));
     const p = Bun.spawnSync(["bash", SCRIPT, "--no-http"], { env: { PATH: process.env.PATH!, REPO_DIR: REPO, ENV_FILE: join(root, ".env"), DOCKER_CMD: docker, COMPOSE_CMD: compose, IPTABLES_CMD: iptables, SS_CMD: ss, IP_CMD: ip, CURL_CMD: curl, SYSTEMCTL_CMD: systemctl, UFW_CMD: ufw, DF_CMD: df, STAT_CMD: statS, NPROC_CMD: nproc, MEMINFO: meminfo, DAEMON_JSON: bad, DOCKER_ROOT: join(root, "droot") } });
     expect(p.stdout.toString()).toMatch(/^FAIL daemon-runtimes/m);
+  });
+});
+
+describe("admin dashboard checks (#74)", () => {
+  const ok = run();
+  test("a healthy box passes every admin check and prints no secret", () => {
+    for (const id of ["admin-auth-secret", "admin-signup", "admin-migration", "nostore/admin", "nostore/admin/__data.json", "nostore/api/dash/me", "nostore/api/admin/workspaces", "admin-dash-401", "admin-page-gated"]) expect(line(ok.out, "PASS", id)).toBe(true);
+    expect(ok.out).not.toContain("b".repeat(64));
+  });
+  test("BETTER_AUTH_SECRET placeholder fails, short warns, neither echoed", () => {
+    const ph = run({ BETTER_AUTH_SECRET: "replace-with-32-plus-random-chars" });
+    expect(line(ph.out, "FAIL", "admin-auth-secret")).toBe(true);
+    expect(ph.code).toBe(1);
+    const short = run({ BETTER_AUTH_SECRET: "shortsecret-0123456789" });
+    expect(line(short.out, "WARN", "admin-auth-secret")).toBe(true);
+    expect(short.out).not.toContain("shortsecret-0123456789");
+  });
+  test("ADMIN_EMAILS: unset reminds, valid counts (addresses not printed), wildcard-only warns", () => {
+    expect(line(run().out, "WARN", "admin-emails")).toBe(true);
+    const good = run({ ADMIN_EMAILS: "boss@example.com, second@example.com" });
+    expect(line(good.out, "PASS", "admin-emails")).toBe(true);
+    expect(good.out).toContain("2 valid address");
+    expect(good.out).not.toContain("boss@example.com");
+    expect(line(run({ ADMIN_EMAILS: "*@example.com" }).out, "WARN", "admin-emails")).toBe(true);
+  });
+  test("open sign-up warns, closed passes", () => {
+    expect(line(run({ ENABLE_SIGNUP: "1" }).out, "WARN", "admin-signup")).toBe(true);
+    expect(line(run({ ENABLE_SIGNUP: "" }).out, "PASS", "admin-signup")).toBe(true);
+  });
+  test("a cacheable admin response fails", () => {
+    const r = run({}, "cacheable");
+    expect(line(r.out, "FAIL", "nostore/admin")).toBe(true);
+    expect(line(r.out, "FAIL", "nostore/api/dash/me")).toBe(true);
+    expect(r.out).toContain("public,max-age=60");
+    expect(r.code).toBe(1);
+  });
+  test("an admin API or page that answers 200 without a session fails", () => {
+    expect(line(run({}, "dashopen").out, "FAIL", "admin-dash-401")).toBe(true);
+    expect(line(run({}, "adminopen").out, "FAIL", "admin-page-gated")).toBe(true);
+  });
+  test("unapplied auth migration fails with the migrate command; postgres query failure only warns", () => {
+    const r = run({}, "nomigrate");
+    expect(line(r.out, "FAIL", "admin-migration")).toBe(true);
+    expect(r.out).toContain("packages/auth/src/migrate.ts");
+    expect(line(run({}, "pgdown").out, "WARN", "admin-migration")).toBe(true);
+  });
+  test("the migration probe is a read-only SELECT", () => {
+    writeFileSync(LOG, "");
+    run();
+    const q = readFileSync(LOG, "utf8").split("\n").filter((l) => l.includes("psql"));
+    expect(q.length).toBeGreaterThan(0);
+    for (const l of q) { expect(l).toMatch(/-c select /); expect(l).not.toMatch(/insert|update|delete|drop|alter|create/i); }
+  });
+  test("--no-http skips the HTTP admin checks but keeps the config ones", () => {
+    const r = run({}, "", ["--no-http"]);
+    expect(line(r.out, "PASS", "admin-migration")).toBe(true);
+    expect(r.out).not.toContain("nostore/admin");
   });
 });
 
