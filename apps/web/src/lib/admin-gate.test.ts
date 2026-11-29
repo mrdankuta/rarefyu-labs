@@ -1,0 +1,49 @@
+import { describe, expect, test } from "bun:test";
+import { gateOutcome, safeNext, signInUrl } from "./admin-gate";
+
+describe("safeNext: where to go after sign-in", () => {
+  test("keeps same-site paths", () => {
+    expect(safeNext("/admin")).toBe("/admin");
+    expect(safeNext("/lab/abc?x=1#y")).toBe("/lab/abc?x=1#y");
+  });
+  test.each([
+    ["absolute url", "https://evil.example/admin"],
+    ["protocol-relative", "//evil.example"],
+    ["backslash trick", "/\\evil.example"],
+    ["javascript scheme", "javascript:alert(1)"],
+    ["no leading slash", "admin"],
+    ["empty", ""],
+    ["encoded double slash", "/%2F%2Fevil.example"],
+    ["control chars", "/admin\r\nx"],
+  ])("rejects %s", (_n, v) => expect(safeNext(v)).toBe("/admin"));
+  test("null and undefined fall back", () => {
+    expect(safeNext(null)).toBe("/admin");
+    expect(safeNext(undefined, "/")).toBe("/");
+  });
+});
+
+describe("signInUrl", () => {
+  test("returns the visitor to the page they asked for", () => {
+    expect(signInUrl("/admin")).toBe("/sign-in?next=%2Fadmin");
+  });
+});
+
+describe("gateOutcome: what the admin page does with the API's answer", () => {
+  test("401 -> redirect to sign-in with a way back", () => {
+    expect(gateOutcome(401, {}, "/admin")).toEqual({ kind: "redirect", to: "/sign-in?next=%2Fadmin" });
+  });
+  test("403 -> forbidden, carrying nothing from the body", () => {
+    expect(gateOutcome(403, { email: "leak@x.co", code: "admin_required" }, "/admin")).toEqual({ kind: "forbidden" });
+  });
+  test("200 -> allow, only the identity fields the shell shows", () => {
+    expect(gateOutcome(200, { id: "u1", email: "a@x.co", role: "admin", via: "role", secret: "nope" }, "/admin")).toEqual({
+      kind: "allow", me: { id: "u1", email: "a@x.co", role: "admin", via: "role" },
+    });
+  });
+  test("a 200 with a malformed body is not trusted", () => {
+    expect(gateOutcome(200, { nope: 1 }, "/admin").kind).toBe("unavailable");
+  });
+  test("anything else (API down, 5xx, 429) is unavailable, never allow", () => {
+    for (const s of [0, 404, 429, 500, 502, 503]) expect(gateOutcome(s, { id: "u", email: "a", role: "admin", via: "role" }, "/admin").kind).toBe("unavailable");
+  });
+});

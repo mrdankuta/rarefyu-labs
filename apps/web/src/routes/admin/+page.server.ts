@@ -1,0 +1,32 @@
+import { env } from "$env/dynamic/private";
+import { error, redirect } from "@sveltejs/kit";
+import { gateOutcome } from "$lib/admin-gate";
+import type { PageServerLoad } from "./$types";
+
+/**
+ * The admin gate, server-side: nothing in this page (or its data) is built for a visitor the API has not confirmed as an
+ * admin. The browser's cookie is forwarded to the API's session-only dashboard route (/api/dash/me). The legacy admin
+ * token is never involved here.
+ */
+const apiOrigin = () => env.API_ORIGIN || `http://127.0.0.1:${env.API_PORT || "3000"}`;
+
+export const load: PageServerLoad = async ({ request, url }) => {
+  let status = 0;
+  let body: unknown = null;
+  try {
+    const res = await fetch(`${apiOrigin()}/api/dash/me`, {
+      headers: { cookie: request.headers.get("cookie") ?? "", accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
+    });
+    status = res.status;
+    body = status === 200 ? await res.json().catch(() => null) : null;
+  } catch {
+    status = 0;
+  }
+  const out = gateOutcome(status, body, url.pathname);
+  if (out.kind === "redirect") redirect(303, out.to);
+  if (out.kind === "forbidden") error(403, "This page is for administrators.");
+  if (out.kind === "unavailable") error(503, "The admin page is unavailable right now. Try again in a moment.");
+  return { me: out.me };
+};
