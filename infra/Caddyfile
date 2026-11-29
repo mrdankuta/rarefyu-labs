@@ -43,6 +43,26 @@
     }
   }
 
+  # Admin surfaces (#74): the admin page (+ SvelteKit's /admin/__data.json and friends), sign-in, and the admin/dashboard/auth/teach
+  # APIs are NEVER cached: not by the browser, not by Cloudflare (it caches by path/extension, and honours CDN-Cache-Control
+  # and Cloudflare-CDN-Cache-Control above Cache-Control), not by any shared cache. `>` DEFERS the edit until after
+  # reverse_proxy has copied the upstream headers, then REPLACES the header, so nothing the upstream sends (or a future
+  # route forgets) can weaken it; a plain `header Cache-Control ...` runs first and the upstream value would be ADDED beside it.
+  # Set-Cookie passes through untouched. Path matching is case-insensitive in Caddy, so /ADMIN is covered too.
+  # Rate limiting does NOT live here: stock Caddy ships no rate_limit module (and we run the stock image), so the limits for
+  # these routes are the API's token buckets (apps/api/src/rate-limit.ts, docs/labs-platform/admin-dashboard.md), verified
+  # THROUGH this proxy by infra/check-caddy-admin.sh. The body cap below is a size limit, not a rate limit.
+  @adminedge path /admin /admin/* /sign-in /sign-in/* /api/dash /api/dash/* /api/admin /api/admin/* /api/auth /api/auth/* /api/teach /api/teach/*
+  header @adminedge {
+    >Cache-Control "no-store"
+    >Pragma "no-cache"
+    >CDN-Cache-Control "no-store"
+    >Cloudflare-CDN-Cache-Control "no-store"
+  }
+  request_body @adminedge {
+    max_size 1MB
+  }
+
   reverse_proxy /api/* 127.0.0.1:3000
   reverse_proxy /ws/* 127.0.0.1:3000
   reverse_proxy /preview/* 127.0.0.1:3000
