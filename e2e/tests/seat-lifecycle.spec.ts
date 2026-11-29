@@ -1,10 +1,9 @@
-import { expect, test, type APIRequestContext } from "@playwright/test";
+import { expect, test } from "@playwright/test";
+import { admin, base, newSeat, openWithCode, token } from "./fixtures/seats";
 
 // Seat lifecycle UX (#63): reclaim on a second device moves the seat, expiry and revocation end it, each with a clear
 // page and a way back in. Needs a running web + API with SEATS_REQUIRED=1 and the operator token:
 //   E2E_BASE_URL=http://localhost:5173 E2E_ADMIN_TOKEN=... (API started with the same ADMIN_TOKEN)
-const base = process.env.E2E_BASE_URL;
-const token = process.env.E2E_ADMIN_TOKEN;
 test.skip(!base || !token, "set E2E_BASE_URL and E2E_ADMIN_TOKEN to a running web+api with SEATS_REQUIRED=1");
 
 // Claiming a seat installs the model key into the workspace (a real opencode import takes seconds, longer under load).
@@ -15,20 +14,6 @@ test.beforeAll(async ({ request }) => {
   const cfg = await request.get(`${base}/api/config`).then((r) => r.json()).catch(() => ({}));
   test.skip(!cfg.seatsRequired, "API must run with SEATS_REQUIRED=1");
 });
-
-const admin = { authorization: `Bearer ${token}` };
-async function newSeat(request: APIRequestContext, label: string) {
-  const res = await request.post(`${base}/api/admin/seats`, { headers: admin, data: { seats: [{ label, key: "sk-e2e-lifecycle-key-0001" }] } });
-  expect(res.status()).toBe(201);
-  return (await res.json()).seats[0] as { id: string; code: string };
-}
-async function openWithCode(page: import("@playwright/test").Page, code: string) {
-  await page.goto(`${base}/`);
-  await page.getByLabel("Class code").fill(code);
-  await page.getByRole("button", { name: "Open workspace" }).click();
-  await page.waitForURL(/\/lab\/[\w-]+$/, { timeout: 60_000 });
-  return page.url().split("/").pop()!;
-}
 
 test("opening the seat on a second device moves it: the first sees a clear message and can come back", async ({ browser, request }) => {
   const seat = await newSeat(request, "two-devices");
