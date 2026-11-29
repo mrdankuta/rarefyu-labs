@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import DestroyWorkspace from "./DestroyWorkspace.svelte";
+  import ExtendWorkspace from "./ExtendWorkspace.svelte";
   import { ADMIN_CHANGED } from "$lib/admin-actions";
   import { fmtDuration, fmtExpiry, ownerLabel, type AdminRow } from "$lib/admin-table";
   import { cpuMeter, createPoller, detailDelay, fetchDetail, fmtAgo, fmtBytes, fmtPercent, meter, submissionLabel, type AdminDetail } from "$lib/admin-detail";
@@ -158,11 +159,12 @@
       {/if}
     </section>
 
-    <!-- ACTIONS SLOT (#75/#77): drawer actions live here. #77 adds extend / pause / reconcile next to Destroy. -->
+    <!-- ACTIONS SLOT (#75/#77): drawer actions live here. Extend sits next to Destroy (#77); pause and reconcile are host-wide, so they live in the page's Host actions card. -->
     <section class="actions" aria-labelledby="wd-actions" data-testid="admin-drawer-actions">
       <h4 id="wd-actions">Actions</h4>
       <div class="action-row">
         {#if !ended}
+          <ExtendWorkspace id={w.id} owner={ownerLabel(w.owner)} />
           <DestroyWorkspace id={w.id} owner={ownerLabel(w.owner)} lesson={w.lessonId} />
         {:else}
           <p class="muted">This workspace has ended; no actions are available.</p>

@@ -90,6 +90,26 @@ test("an admin extends a workspace, pauses and resumes creation, and reconciles 
       await expect(row(page, ws)).toBeVisible();
     });
 
+    await test.step("the detail drawer's actions slot extends too, and the drawer's Expires refreshes", async () => {
+      await row(page, ws).locator("td").first().click();
+      const drawer = page.getByTestId("admin-drawer");
+      await expect(drawer).toBeVisible();
+      const fields = page.getByTestId("admin-drawer-fields");
+      const beforeText = await fields.innerText();
+      await drawer.getByRole("button", { name: `Extend workspace ${ws}` }).click();
+      const dlg = drawer.getByTestId("admin-extend-dialog");
+      await expect(dlg).toBeVisible();
+      await expect(dlg.getByTestId("admin-extend-minutes")).toBeFocused();
+      await dlg.getByTestId("admin-extend-quick-120").click();
+      await dlg.getByTestId("admin-extend-confirm").click();
+      await expect(dlg.getByTestId("admin-extend-done")).toBeVisible();
+      await expect.poll(async () => fields.innerText(), { timeout: 15_000 }).not.toBe(beforeText);
+      await page.keyboard.press("Escape"); // closes the dialog
+      await expect(dlg).toBeHidden();
+      await page.keyboard.press("Escape"); // closes the drawer
+      await expect(drawer).toBeHidden();
+    });
+
     await test.step("pause asks for confirmation; while paused a NEW creation is refused and the running workspace is fine", async () => {
       const toggle = page.getByTestId("admin-pause-toggle");
       await expect(page.getByTestId("admin-creation-state")).toContainText("Open");

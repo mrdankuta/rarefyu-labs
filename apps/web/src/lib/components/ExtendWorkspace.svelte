@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  let instances = 0; // the row and the drawer both render one per workspace: DOM ids must stay unique for label/aria wiring
+</script>
+
 <script lang="ts">
   import { EXTEND_DEFAULT, EXTEND_MAX, EXTEND_MIN, EXTEND_QUICK, expiryLabel, extendWorkspace, parseMinutes } from "$lib/admin-controls";
   import { notifyAdminChanged } from "$lib/admin-actions";
@@ -16,6 +20,7 @@
   let signedOut = $state(false);
   let done = $state<{ expiresAt: string; clamped: boolean } | null>(null);
   const short = $derived(id.slice(0, 8));
+  const uid = `${id.slice(0, 8)}-${++instances}`;
   const parsed = $derived(parseMinutes(raw));
   const fieldError = $derived(touched && !parsed.ok ? parsed.message : null);
 
@@ -47,18 +52,18 @@
 
 <button type="button" class="extend" onclick={open} aria-label={`Extend workspace ${id}`} aria-haspopup="dialog" data-testid="admin-ws-extend">Extend</button>
 
-<dialog bind:this={dlg} aria-labelledby={`ex-t-${short}`} onclose={() => { error = null; signedOut = false; }} oncancel={(e) => { if (busy) e.preventDefault(); }} data-testid="admin-extend-dialog">
+<dialog bind:this={dlg} aria-labelledby={`ex-t-${uid}`} onclose={() => { error = null; signedOut = false; }} oncancel={(e) => { if (busy) e.preventDefault(); }} data-testid="admin-extend-dialog">
   <form onsubmit={submit} novalidate>
-    <h3 id={`ex-t-${short}`}>Extend workspace {short}</h3>
+    <h3 id={`ex-t-${uid}`}>Extend workspace {short}</h3>
     <p class="sub">{#if owner}Owned by <strong>{owner}</strong>. {/if}Adds time to its expiry. Recorded in the audit log under your name.</p>
     <div class="row">
-      <label for={`ex-m-${short}`}>Minutes ({EXTEND_MIN}–{EXTEND_MAX})</label>
-      <input id={`ex-m-${short}`} bind:this={input} bind:value={raw} inputmode="numeric" autocomplete="off" aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `ex-e-${short}` : undefined} disabled={busy} data-testid="admin-extend-minutes" />
+      <label for={`ex-m-${uid}`}>Minutes ({EXTEND_MIN}–{EXTEND_MAX})</label>
+      <input id={`ex-m-${uid}`} bind:this={input} bind:value={raw} inputmode="numeric" autocomplete="off" aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `ex-e-${uid}` : undefined} disabled={busy} data-testid="admin-extend-minutes" />
     </div>
     <div class="quick" role="group" aria-label="Quick amounts">
       {#each EXTEND_QUICK as n (n)}<button type="button" onclick={() => quick(n)} disabled={busy} data-testid={`admin-extend-quick-${n}`}>+{n} min</button>{/each}
     </div>
-    {#if fieldError}<p class="err" id={`ex-e-${short}`} role="alert" data-testid="admin-extend-field-error">{fieldError}</p>{/if}
+    {#if fieldError}<p class="err" id={`ex-e-${uid}`} role="alert" data-testid="admin-extend-field-error">{fieldError}</p>{/if}
     {#if error}
       <p class="err" role="alert" data-testid="admin-extend-error">{error}{#if signedOut}<a href="/sign-in?next=%2Fadmin">Sign in</a>{/if}</p>
     {/if}
