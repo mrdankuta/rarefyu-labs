@@ -12,7 +12,8 @@ import { startServer } from "../src/server";
 // Workspaces are created ONLY by POST /api/playgrounds. Every other route and the terminal websocket
 // are resume-only: unknown / destroyed / paused / revoked => not found, and nothing is created.
 
-const TOKEN = "test-admin-token";
+import { TEST_ADMIN_TOKEN } from "./setup";
+const TOKEN = TEST_ADMIN_TOKEN;
 let dir: string;
 const api = startServer(0);
 const json = { "content-type": "application/json" };
@@ -48,7 +49,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   delete process.env.SEATS_FILE;
-  delete process.env.ADMIN_TOKEN;
+  process.env.ADMIN_TOKEN = TOKEN;
   delete process.env.MAX_WORKSPACES_GLOBAL;
   delete process.env.MAX_WORKSPACES_PER_IP;
   setCreationPaused(false);

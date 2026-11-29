@@ -2,6 +2,7 @@ import { describe, expect, test, beforeEach } from "bun:test";
 import { app } from "../src/app";
 import { clearPlaygrounds } from "../src/playgrounds";
 import { clearMetrics } from "../src/metrics";
+import { ADMIN_AUTH } from "./setup";
 
 const S = (k: string) => ({ "content-type": "application/json", "x-session-key": k });
 
@@ -23,7 +24,7 @@ describe("hardening + observability", () => {
       expect(r.status).toBe(201);
     }
     const t0 = Date.now();
-    const nuke = await app.request("/api/playgrounds", { method: "DELETE" });
+    const nuke = await app.request("/api/playgrounds", { method: "DELETE", headers: ADMIN_AUTH });
     const elapsed = Date.now() - t0;
     expect(nuke.status).toBe(200);
     expect((await nuke.json()).destroyed).toBe(50);

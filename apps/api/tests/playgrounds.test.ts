@@ -1,5 +1,6 @@
 import { describe, expect, test, beforeEach } from "bun:test";
 import { app } from "../src/app";
+import { ADMIN_AUTH } from "./setup";
 import { clearPlaygrounds, sweepPlaygrounds } from "../src/playgrounds";
 
 const H = { "content-type": "application/json", "x-session-key": "k1" };
@@ -90,7 +91,7 @@ describe("anonymous playground loop", () => {
       headers: { "content-type": "application/json", "x-session-key": "k2" },
       body: JSON.stringify({}),
     });
-    const nuke = await app.request("/api/playgrounds", { method: "DELETE" });
+    const nuke = await app.request("/api/playgrounds", { method: "DELETE", headers: ADMIN_AUTH });
     expect(nuke.status).toBe(200);
     const body = await nuke.json();
     expect(body.destroyed).toBe(2);

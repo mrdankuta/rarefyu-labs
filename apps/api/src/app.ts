@@ -23,6 +23,7 @@ import {
 } from "./playgrounds";
 import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, seatIsValid, type Seat } from "./seats";
 import { driver } from "./drivers";
+import { adminDenied } from "./admin";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
 import { lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
@@ -890,10 +891,9 @@ app.get("/api/playgrounds/:id/notices", (c) => {
   return c.json({ notices: takeNotices(c.req.param("id")) });
 });
 
-// --- Operator controls (kill switch, pause, reconcile). If ADMIN_TOKEN is set, a bearer token is required. ---
-function adminOk(c: { req: { header: (h: string) => string | undefined } }) {
-  const t = process.env.ADMIN_TOKEN;
-  return !t || c.req.header("authorization") === `Bearer ${t}`;
+// --- Operator controls (kill switch, pause, reconcile). A strong ADMIN_TOKEN is required; without one these routes are disabled (503). ---
+function adminDeny(c: { req: { header: (h: string) => string | undefined } }) {
+  return adminDenied((h) => c.req.header(h));
 }
 
 function seatTtlMin() {
@@ -901,14 +901,10 @@ function seatTtlMin() {
   return Number.isFinite(n) && n >= 1 ? n : 480;
 }
 
-// --- Class seats (admin only; ADMIN_TOKEN is mandatory because these hold model keys) ---
-function seatAdmin(c: { req: { header: (h: string) => string | undefined } }): { status: 401 | 503; error: string } | null {
-  if (!process.env.ADMIN_TOKEN) return { status: 503, error: "set ADMIN_TOKEN to manage class seats" };
-  return adminOk(c) ? null : { status: 401, error: "operator token required" };
-}
+// --- Class seats (admin only; these hold model keys) ---
 app.post("/api/admin/seats", async (c) => {
-  const deny = seatAdmin(c);
-  if (deny) return c.json({ error: deny.error }, deny.status);
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
   const body = await c.req.json().catch(() => ({}));
   const items = Array.isArray(body.seats) ? body.seats : [];
   if (!items.length || items.length > 500) return c.json({ error: "send {seats:[{label,key}]} with 1-500 entries" }, 400);
@@ -919,15 +915,15 @@ app.post("/api/admin/seats", async (c) => {
   return c.json({ seats: made.map(({ id, code, label }) => ({ id, code, label })) }, 201);
 });
 app.get("/api/admin/seats", async (c) => {
-  const deny = seatAdmin(c);
-  if (deny) return c.json({ error: deny.error }, deny.status);
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
   return c.json({
     seats: (await listSeats()).map(({ id, code, label, createdAt }) => ({ id, code, label, createdAt, workspaceId: liveSessionForSeat(id)?.id ?? null })),
   });
 });
 app.delete("/api/admin/seats/:id", async (c) => {
-  const deny = seatAdmin(c);
-  if (deny) return c.json({ error: deny.error }, deny.status);
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
   const id = c.req.param("id");
   if (!(await removeSeat(id))) return c.json({ error: "no such seat" }, 404);
   // Revoking a seat also removes its workspace: the key lives in that workspace's home.
@@ -942,7 +938,8 @@ app.delete("/api/admin/seats/:id", async (c) => {
 
 // Kill switch: one-button nuke of every workspace; ?pause=1 also stops new creation.
 app.delete("/api/playgrounds", async (c) => {
-  if (!adminOk(c)) return c.json({ error: "operator token required" }, 401);
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
   if (c.req.query("pause") === "1") setCreationPaused(true);
   const result = nukePlaygrounds();
   // Destroy everything the backend holds (not just known records), in parallel.
@@ -954,7 +951,8 @@ app.delete("/api/playgrounds", async (c) => {
 });
 
 app.post("/api/admin/creation", async (c) => {
-  if (!adminOk(c)) return c.json({ error: "operator token required" }, 401);
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
   const body = await c.req.json().catch(() => ({}));
   if (typeof body.paused !== "boolean") return c.json({ error: "need {paused: boolean}" }, 400);
   setCreationPaused(body.paused);
@@ -963,6 +961,7 @@ app.post("/api/admin/creation", async (c) => {
 });
 
 app.post("/api/admin/reconcile", async (c) => {
-  if (!adminOk(c)) return c.json({ error: "operator token required" }, 401);
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
   return c.json(await reconcile());
 });

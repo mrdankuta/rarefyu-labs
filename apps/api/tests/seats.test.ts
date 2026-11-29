@@ -7,7 +7,8 @@ import { clearPlaygrounds } from "../src/playgrounds";
 import { addSeats, credentialFiles, findSeatByCode, listSeats, resetSeatsCache } from "../src/seats";
 import { driver } from "../src/drivers";
 
-const TOKEN = "test-admin-token";
+import { TEST_ADMIN_TOKEN } from "./setup";
+const TOKEN = TEST_ADMIN_TOKEN;
 const KEY = "sk-live-SECRET-KEY-123456";
 let dir: string;
 
@@ -28,7 +29,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   delete process.env.SEATS_FILE;
-  delete process.env.ADMIN_TOKEN;
+  process.env.ADMIN_TOKEN = TOKEN;
   rmSync(dir, { recursive: true, force: true });
 });
 

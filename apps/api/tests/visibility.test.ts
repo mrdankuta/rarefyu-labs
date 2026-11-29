@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { app } from "../src/app";
+import { ADMIN_AUTH } from "./setup";
 import { driver } from "../src/drivers";
 import { runLifecycle } from "../src/lifecycle";
 import { clearPlaygrounds } from "../src/playgrounds";
@@ -45,8 +46,8 @@ describe("ops visibility", () => {
 
   test("operator actions are audited", async () => {
     await create();
-    await app.request("/api/playgrounds?pause=1", { method: "DELETE" });
-    await app.request("/api/admin/creation", { method: "POST", headers: { "content-type": "application/json" }, body: '{"paused":false}' });
+    await app.request("/api/playgrounds?pause=1", { method: "DELETE", headers: ADMIN_AUTH });
+    await app.request("/api/admin/creation", { method: "POST", headers: { "content-type": "application/json", ...ADMIN_AUTH }, body: '{"paused":false}' });
     const ops = getAudit().filter((a) => a.actor === "operator").map((a) => a.action);
     expect(ops).toEqual(["kill-switch", "resume-creation"]);
   });

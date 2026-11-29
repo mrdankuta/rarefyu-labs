@@ -3,6 +3,8 @@ import { runLifecycle } from "./lifecycle";
 import { reconcile } from "./reconcile";
 import { loadSessions, startSessionPersistence } from "./session-store";
 
+import { adminStartupWarning } from "./admin";
+
 const port = Number(process.env.API_PORT ?? 3000);
 
 // Opportunistic expiry sweep every 60s (a worker owns this in production).
@@ -17,6 +19,9 @@ startSessionPersistence();
 // Reconcile backend state with the session store on boot and every 5 minutes.
 void reconcile().catch((e) => console.error("reconcile failed", e));
 setInterval(() => void reconcile().catch((e) => console.error("reconcile failed", e)), 5 * 60_000);
+
+const adminWarn = adminStartupWarning();
+if (adminWarn) console.warn(adminWarn);
 
 const server = startServer(port);
 
