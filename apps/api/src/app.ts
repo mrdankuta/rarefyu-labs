@@ -12,6 +12,8 @@ import {
   heartbeat,
   identityKey,
   liveSessionForSeat,
+  retimeSeatWorkspace,
+  rotateSeatOwner,
   CAPACITY_RETRY_SEC,
   liveSessionFor,
   nukePlaygrounds,
@@ -22,14 +24,35 @@ import {
   sweepPlaygrounds,
   takeWoke,
 } from "./playgrounds";
-import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, seatIsValid, type Seat } from "./seats";
+import {
+  MAX_SEAT_CODE_TTL_MIN,
+  SeatBackendError,
+  SeatThrottled,
+  addSeats,
+  credentialFiles,
+  getSeat,
+  installSeatKey,
+  listSeats,
+  redeemSeatCode,
+  revokeAllSeats,
+  revokeBatch,
+  revokeSeat,
+  seatState,
+  setSeatExpiry,
+  type Seat,
+} from "./seats";
+import { dropConns } from "./conns";
 import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
+import { clientIp } from "./client-ip";
+import { DISK_LOW_RETRY_SEC, diskLowBody, diskQuotaBody, diskView, hostDisk, isOverQuota, listUsage, quotaConfig } from "./disk-quota";
+import { RATES, limiter, rateLimitedBody, takeAll } from "./rate-limit";
+import { createHash } from "node:crypto";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
-import { lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
+import { endSeatWorkspace, enforceSeatLifecycle, lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
 import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
 import { ensurePreview } from "./preview-start";
@@ -120,9 +143,6 @@ app.delete("/api/sessions/:id", (c) => {
   return c.json({ ok: true });
 });
 
-function clientIp(c: { req: { header: (h: string) => string | undefined } }) {
-  return c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1";
-}
 
 /**
  * Anonymous identity: the server-issued rfy_sid cookie. The x-session-key header is a dev/test convenience and is
@@ -170,11 +190,19 @@ export const agentServers = new AgentServers(driver);
 
 export type GateResult =
   | { ok: true; rec: PlaygroundRecord }
-  | { ok: false; status: 403 | 404 | 503; error: string };
+  | { ok: false; status: 403 | 404 | 503; error: string; code?: "seat_moved" | "seat_expired" | "seat_revoked" };
+
+const SEAT_ENDED = {
+  expired: { status: 404 as const, error: "this class has ended", code: "seat_expired" as const },
+  revoked: { status: 404 as const, error: "this class seat was ended by the instructor", code: "seat_revoked" as const },
+};
 
 /**
  * The one door to an existing workspace. RESUME-ONLY: the record must exist, not be destroyed, belong to the
- * caller, and (for class workspaces) its seat must still be valid; nothing here ever creates a workspace.
+ * caller, and (for class workspaces) its seat must still be active (not revoked, not expired); nothing here ever
+ * creates a workspace. A seat that stopped being active ends its workspace right here, on the request, without waiting
+ * for the sweep. A caller whose session was rotated away (the seat was reclaimed elsewhere) is told so with code
+ * `seat_moved`; anyone else who is not the owner just gets 403.
  * `resume` is for anything that starts or reattaches a process (terminal, agent, preview): it also honours
  * the admin pause, but only for a hibernated ("sleeping") workspace: pausing stops new work starting, it never
  * cuts off a student who is already running. `lenient` skips the destroyed/seat/pause checks for reading the record, its snapshot and
@@ -187,21 +215,28 @@ export async function workspaceGate(
 ): Promise<GateResult> {
   const rec = getPlayground(id);
   if (!rec) return { ok: false, status: 404, error: "playground not found" };
-  if (!(await canAccess(headers, rec))) return { ok: false, status: 403, error: "not your workspace" };
+  if (!(await canAccess(headers, rec))) {
+    const sid = cookieOf({ req: { header: (n: string) => headers.get(n) ?? undefined } });
+    if (sid && rec.movedSids?.includes(sid)) return { ok: false, status: 403, error: "this seat was opened on another device", code: "seat_moved" };
+    return { ok: false, status: 403, error: "not your workspace" };
+  }
   if (opts.lenient) return { ok: true, rec };
-  if (rec.status === "destroyed") return { ok: false, status: 404, error: "playground not found" };
+  if (rec.status === "destroyed") {
+    const ended = rec.endedReason && SEAT_ENDED[rec.endedReason];
+    return ended ? { ok: false, ...ended } : { ok: false, status: 404, error: "playground not found" };
+  }
   if (rec.seatId) {
-    let valid: boolean;
+    let state: Awaited<ReturnType<typeof seatState>>;
     try {
-      valid = await seatIsValid(rec.seatId);
+      state = await seatState(rec.seatId);
     } catch {
       return { ok: false, status: 503, error: "the class service is unreachable right now — try again in a moment" };
     }
-    if (!valid) {
-      // Seat revoked behind our back (e.g. in the seat backend): end the workspace, its key lives in it.
-      destroyPlayground(rec.id);
-      void driver.destroy(rec.id).catch(() => {});
-      return { ok: false, status: 404, error: "playground not found" };
+    if (state !== "active") {
+      // Seat revoked or expired: end the workspace now (its key lives in it) and close what is still connected.
+      const reason = state === "expired" ? "expired" : "revoked";
+      void endSeatWorkspace(rec.id, reason);
+      return { ok: false, ...SEAT_ENDED[reason] };
     }
   }
   if (opts.resume && isCreationPaused() && rec.status === "sleeping") return { ok: false, status: 503, error: "workspaces are paused right now" };
@@ -225,7 +260,7 @@ async function authz(c: any, next: () => Promise<void>) {
   const path = c.req.path as string;
   const lenient = LENIENT.test(path) && (c.req.method === "GET" || c.req.method === "DELETE");
   const g = await workspaceGate(c.req.raw.headers, c.req.param("id"), { lenient, resume: RESUMING.test(path) });
-  if (!g.ok) return c.json({ error: g.error }, g.status);
+  if (!g.ok) return c.json({ error: g.error, ...(g.code ? { code: g.code } : {}) }, g.status);
   await next();
 }
 app.use("/api/playgrounds/:id", authz);
@@ -234,12 +269,23 @@ app.use("/api/playgrounds/:id/*", authz);
 // Anonymous playground loop — no auth (workspace-spec §5).
 // ownerKey never leaves the server: public() strips it from responses.
 function publicRec(rec: Record<string, unknown>) {
-  const { ownerKey: _dropped, seatId: _seat, ...pub } = rec;
-  return pub;
+  const { ownerKey: _dropped, seatId: _seat, movedSids: _moved, gen: _gen, ...pub } = rec;
+  const disk = diskView(String(pub.id));
+  return disk ? { ...pub, disk } : pub;
 }
 app.post("/api/playgrounds", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const who = await callerOf(c);
+  // Rate limit by real client IP (+ session/user where there is one). The operator's admin token is exempt.
+  if (adminDenied((h) => c.req.header(h)) !== null) {
+    const ip = clientIp(c);
+    const session = who.userId ? `user:${who.userId}` : who.cookie ? `sid:${who.cookie}` : "";
+    const hit = takeAll([
+      [`create-ip:${ip}`, RATES.createIp(), "create"],
+      ...(session ? [[`create-session:${session}`, RATES.createSession(), "create"] as [string, ReturnType<typeof RATES.createSession>, string]] : []),
+    ]);
+    if (hit) return rateLimited(c, hit);
+  }
   const mode = body.mode === "guided" ? "guided" : "playground";
   if (mode === "guided" && !who.userId)
     return c.json({ error: "sign in to start a guided lab", remedy: "log in, then retry with your session token" }, 401);
@@ -256,22 +302,48 @@ app.post("/api/playgrounds", async (c) => {
   let seat: Seat | undefined;
   if (body.seatCode !== undefined && body.seatCode !== "") {
     const ip = clientIp(c);
-    if (seatGuessBlocked(ip, false)) return c.json({ error: "too many wrong codes — wait a minute and try again" }, 429);
+    // Class-code attempts: a high per-IP ceiling (a whole class shares one NAT), a per-(IP, code) cap, and a separate
+    // budget for WRONG codes per IP so guessing is slow. See rate-limit.ts for the numbers.
+    const codeKey = createHash("sha256").update(String(body.seatCode).toUpperCase().replace(/[^A-Z0-9]/g, "")).digest("hex").slice(0, 16);
+    const claimHit = takeAll([
+      [`claim-ip:${ip}`, RATES.claimIp(), "claim"],
+      [`claim-code:${ip}:${codeKey}`, RATES.claimCode(), "claim"],
+    ]);
+    if (claimHit) return rateLimited(c, claimHit);
+    // Reserve a wrong-guess token BEFORE the (async) lookup so a parallel burst cannot all pass a peek; it is handed back
+    // below unless the code turned out to be unknown.
+    const missCfg = RATES.claimMiss(), missKey = `claim-miss:${ip}`;
+    const missHit = limiter.take(missKey, missCfg);
+    if (!missHit.ok) return rateLimited(c, { retryAfterSec: missHit.retryAfterSec, scope: "claim" });
+    let redeemed: Awaited<ReturnType<typeof redeemSeatCode>>;
     try {
-      seat = await findSeatByCode(String(body.seatCode));
+      redeemed = await redeemSeatCode(String(body.seatCode));
     } catch (e) {
-      if (e instanceof SeatThrottled) return c.json({ error: "too many wrong codes — wait a minute and try again" }, 429);
+      limiter.refund(missKey, missCfg);
+      if (e instanceof SeatThrottled) return rateLimited(c, { retryAfterSec: 60, scope: "claim" });
       if (e instanceof SeatBackendError) return c.json({ error: "the class service is unreachable right now — try again in a moment" }, 503);
       throw e;
     }
-    if (!seat) {
-      seatGuessBlocked(ip, true);
+    if (redeemed.ok || redeemed.reason !== "unknown") limiter.refund(missKey, missCfg); // a real code is not a guess
+    if (!redeemed.ok) {
+      if (redeemed.reason === "expired") return c.json({ error: "this class code has expired — ask your instructor for a new one", code: "seat_expired" }, 403);
+      if (redeemed.reason === "revoked") return c.json({ error: "this class code is no longer valid — ask your instructor", code: "seat_revoked" }, 403);
       return c.json({ error: "unknown class code — check it and try again" }, 403);
     }
+    seat = redeemed.seat;
     const live = liveSessionForSeat(seat.id);
     if (live) {
-      // Reclaim: bind this browser to the seat's existing workspace (works from a new device too).
-      setCookie(c, "rfy_sid", cookieOfKey(live.ownerKey), { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 86_400, secure: c.req.header("x-forwarded-proto") === "https" });
+      // Reclaim. The same browser (it already holds this workspace's cookie: a second tab) just resumes. Any other
+      // browser or device takes the seat over: a fresh session id replaces the old one, so the previous device's
+      // cookie, sockets and preview links stop working. Same workspace, same files.
+      let sid = cookieOfKey(live.ownerKey);
+      if (!who.cookie || who.cookie !== sid) {
+        sid = crypto.randomUUID();
+        rotateSeatOwner(live, sid);
+        dropConns(live.id, sid);
+        auditEvent("student", "seat-rotate", live.id, `seat=${seat.id}`);
+      }
+      setCookie(c, "rfy_sid", sid, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 86_400, secure: c.req.header("x-forwarded-proto") === "https" });
       return c.json({ ...publicRec(live as unknown as Record<string, unknown>), resumed: true }, 200);
     }
   } else if (process.env.SEATS_REQUIRED === "1" && !who.userId) {
@@ -294,6 +366,10 @@ app.post("/api/playgrounds", async (c) => {
     });
     ownerKey = identityKey(clientIp(c), sid);
   }
+  if (hostDisk().low) {
+    c.header("Retry-After", String(DISK_LOW_RETRY_SEC));
+    return c.json(diskLowBody(), 503);
+  }
   let rec;
   try {
     rec = createPlayground({
@@ -304,8 +380,9 @@ app.post("/api/playgrounds", async (c) => {
       mode,
       labId: body.labId ? String(body.labId) : undefined,
       // Class seats live for a class day (SEAT_TTL_MIN, default 8h) instead of the 2h playground default.
+      // Never past the seat's own expiry.
       ...(seat
-        ? { ttlMin: seatTtlMin(), maxTtlMin: seatTtlMin() }
+        ? { ttlMin: seatWorkspaceTtlMin(seat), maxTtlMin: seatTtlMin() }
         : { ttlMin: body.ttlMin ? Number(body.ttlMin) : undefined }),
     });
     if (layout) rec.layout = layout;
@@ -343,7 +420,14 @@ app.post("/api/playgrounds", async (c) => {
   } catch (err) {
     // No orphan records: failed provisioning releases the quota slot.
     destroyPlayground(rec.id);
+    // The seat was revoked/expired while this workspace was being built (which tore it down under us): say so.
+    if (rec.endedReason) return seatEndedOnClaim(c, rec.endedReason);
     return c.json({ error: `exec provisioning failed: ${(err as Error).message}` }, 500 as 500);
+  }
+  if (rec.status === "destroyed" && rec.endedReason) {
+    // Revoked/expired right as provisioning finished: the key may have landed after the teardown. Remove it again.
+    await driver.destroy(rec.id).catch(() => {});
+    return seatEndedOnClaim(c, rec.endedReason);
   }
   void runLifecycle(); // opportunistic lifecycle pass on each create
   return c.json(publicRec(rec as unknown as Record<string, unknown>), 201);
@@ -400,7 +484,7 @@ app.get("/metrics", (c) =>
 app.get("/api/playgrounds/:id/snapshot", (c) => {
   const rec = getPlayground(c.req.param("id"));
   if (!rec) return c.json({ error: "playground not found" }, 404);
-  if (!rec.snapshotAt)
+  if (!rec.snapshotAt || rec.endedReason === "revoked")
     return c.json({ error: "no snapshot yet — taken on expiry" }, 404);
   // Metadata; bytes stream from /snapshot.tar (workspace-t tarball).
   return c.json({
@@ -501,6 +585,7 @@ app.get("/api/playgrounds/:id/download", async (c) => {
 app.post("/api/playgrounds/:id/upload", async (c) => {
   const rec = getPlayground(c.req.param("id"));
   if (!rec || rec.status === "destroyed") return c.json({ error: "playground not found" }, 404);
+  if (isOverQuota(rec.id)) return c.json(diskQuotaBody(rec.id), 413);
   const len = Number(c.req.header("content-length") ?? 0);
   if (len > UPLOAD_MAX_BYTES + 1024 * 1024)
     return c.json({ error: `upload is larger than ${UPLOAD_MAX_BYTES / (1024 * 1024)} MB — leave out node_modules and build folders` }, 413);
@@ -567,6 +652,7 @@ app.get("/api/playgrounds/:id/files/content", async (c) => {
 
 app.put("/api/playgrounds/:id/files/content", async (c) => {
   if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
+  if (isOverQuota(c.req.param("id"))) return c.json(diskQuotaBody(c.req.param("id")), 413);
   const body = await c.req.json().catch(() => ({}));
   if (!body.path || typeof body.content !== "string")
     return c.json({ error: "need {path, content}" }, 400);
@@ -648,7 +734,7 @@ app.get("/api/playgrounds/:id/preview", async (c) => {
     ready = false;
   }
   if (!ready) return c.json({ ready: false, port, hint: `waiting for :${port} — start your app, this pane goes live` });
-  const token = signPreview(rec.id, port);
+  const token = signPreview(rec.id, port, undefined, rec.gen ?? 0);
   return c.json({ ready: true, port, url: `/preview/${token}/`, expiresInSec: PREVIEW_TTL_SEC });
 });
 
@@ -661,7 +747,7 @@ app.post("/api/playgrounds/:id/preview/ensure", async (c) => {
   try {
     const st = await ensurePreview(rec.id, { retry: body.retry === true });
     if (st.state !== "ready") return c.json(st);
-    const token = signPreview(rec.id, st.port);
+    const token = signPreview(rec.id, st.port, undefined, rec.gen ?? 0);
     return c.json({ ...st, url: `/preview/${token}/`, expiresInSec: PREVIEW_TTL_SEC });
   } catch (err) {
     return c.json({ error: `could not check the preview: ${(err as Error).message}` }, 502);
@@ -715,6 +801,11 @@ app.get("/api/tracks/:slug", async (c) => {
 
 app.post("/api/playgrounds/:id/check", async (c) => {
   if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
+  const gradeHit = takeAll([
+    [`grade-ip:${clientIp(c)}`, RATES.gradeIp(), "grade"],
+    [`grade-ws:${c.req.param("id")}`, RATES.gradeWs(), "grade"],
+  ]);
+  if (gradeHit) return rateLimited(c, gradeHit);
   const body = await c.req.json().catch(() => ({}));
   if (!body.track || !body.step) return c.json({ error: "need {track, step}" }, 400);
   try {
@@ -755,6 +846,13 @@ app.post("/api/guided-sessions", async (c) => {
   const userId = await resolveUser(c);
   const gate = requireGuidedAuth(userId);
   if (!gate.ok) return c.json({ error: gate.error, remedy: gate.remedy }, 401);
+  if (adminDenied((h) => c.req.header(h)) !== null) {
+    const hit = takeAll([
+      [`create-ip:${clientIp(c)}`, RATES.createIp(), "create"],
+      [`create-session:user:${gate.userId}`, RATES.createSession(), "create"],
+    ]);
+    if (hit) return rateLimited(c, hit);
+  }
   const body = await c.req.json().catch(() => ({}));
   if (!body.track) return c.json({ error: "need {track}" }, 400);
   const q = checkQuota(
@@ -766,6 +864,10 @@ app.post("/api/guided-sessions", async (c) => {
       { error: q.error, remedy: q.remedy, retryAfterSec: q.retryAfterSec },
       429,
     );
+  if (hostDisk().low) {
+    c.header("Retry-After", String(DISK_LOW_RETRY_SEC));
+    return c.json(diskLowBody(), 503);
+  }
   // Same pause + global/per-IP caps as the main creation route (guided sessions hold a container too).
   try {
     assertCapacity(`${clientIp(c)}::guided`, countGuided());
@@ -898,6 +1000,11 @@ app.post("/api/playgrounds/:id/grade", async (c) => {
   if (!gradingEnabled())
     return c.json({ error: "grading is unavailable", code: GRADING_DISABLED_CODE }, 503);
   if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
+  const gradeHit = takeAll([
+    [`grade-ip:${clientIp(c)}`, RATES.gradeIp(), "grade"],
+    [`grade-ws:${c.req.param("id")}`, RATES.gradeWs(), "grade"],
+  ]);
+  if (gradeHit) return rateLimited(c, gradeHit);
   const body = await c.req.json().catch(() => ({}));
   if (!body.track || !body.step) return c.json({ error: "need {track, step}" }, 400);
   try {
@@ -929,8 +1036,23 @@ app.get("/api/playgrounds/:id/notices", (c) => {
 });
 
 // --- Operator controls (kill switch, pause, reconcile). A strong ADMIN_TOKEN is required; without one these routes are disabled (503). ---
-function adminDeny(c: { req: { header: (h: string) => string | undefined } }) {
-  return adminDenied((h) => c.req.header(h));
+function adminDeny(c: Parameters<typeof clientIp>[0]) {
+  const ip = clientIp(c);
+    const d = adminDenied((h) => c.req.header(h));
+  if (d?.status !== 401) return d; // correct token (null) or admin disabled (503): never counted, never throttled
+  // Wrong token: counted per real IP; over budget answers 429. The correct token is checked FIRST, so a classmate on the
+  // same NAT IP spraying wrong tokens can never lock the operator out of the kill switch.
+  const hit = limiter.take(`admin:${ip}`, RATES.adminFail());
+  if (!hit.ok) return { status: 429 as const, body: rateLimitedBody(hit.retryAfterSec, "admin"), retryAfterSec: hit.retryAfterSec };
+  return d;
+}
+function denied(c: any, d: NonNullable<ReturnType<typeof adminDeny>>) {
+  if ("retryAfterSec" in d) c.header("Retry-After", String(d.retryAfterSec));
+  return c.json(d.body, d.status);
+}
+function rateLimited(c: any, hit: { retryAfterSec: number; scope: string }) {
+  c.header("Retry-After", String(hit.retryAfterSec));
+  return c.json(rateLimitedBody(hit.retryAfterSec, hit.scope), 429);
 }
 
 function seatTtlMin() {
@@ -938,45 +1060,117 @@ function seatTtlMin() {
   return Number.isFinite(n) && n >= 1 ? n : 480;
 }
 
+function seatEndedOnClaim(c: { json: (b: unknown, s: 403) => Response }, reason: "expired" | "revoked") {
+  return reason === "expired"
+    ? c.json({ error: "this class code has expired — ask your instructor for a new one", code: "seat_expired" }, 403)
+    : c.json({ error: "this class code is no longer valid — ask your instructor", code: "seat_revoked" }, 403);
+}
+
+function seatWorkspaceTtlMin(seat: Seat) {
+  const left = Math.floor((Date.parse(seat.expiresAt) - Date.now()) / 60_000);
+  return Math.max(1, Math.min(seatTtlMin(), left));
+}
+
+/** Masked for listings: a class code is a bearer secret, shown in full only when it is issued. */
+const maskCode = (code: string) => `${code.slice(0, 2)}••-••••`;
+
 // --- Class seats (admin only; these hold model keys) ---
+// Operator view of capacity: host free disk, the per-workspace quota and every live workspace's measured usage (no owner/seat data).
+app.get("/api/admin/workspaces", (c) => {
+  const deny = adminDeny(c);
+  if (deny) return denied(c, deny);
+  const q = quotaConfig();
+  return c.json({
+    disk: hostDisk(),
+    quota: { softMb: Math.round(q.softBytes / 1048576), hardMb: Math.round(q.hardBytes / 1048576), intervalSec: q.intervalSec },
+    workspaces: listUsage(),
+  });
+});
+
 app.post("/api/admin/seats", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   const body = await c.req.json().catch(() => ({}));
   const items = Array.isArray(body.seats) ? body.seats : [];
   if (!items.length || items.length > 500) return c.json({ error: "send {seats:[{label,key}]} with 1-500 entries" }, 400);
   if (items.some((s: any) => typeof s?.key !== "string" || s.key.length < 8 || typeof s?.label !== "string" || !s.label.trim()))
     return c.json({ error: "every seat needs a label and a key" }, 400);
-  const made = await addSeats(items.map((s: any) => ({ label: s.label.trim(), key: s.key.trim() })));
+  if (body.expiresInMin !== undefined && !(Number.isInteger(body.expiresInMin) && body.expiresInMin >= 1 && body.expiresInMin <= MAX_SEAT_CODE_TTL_MIN))
+    return c.json({ error: `expiresInMin must be a whole number of minutes, 1-${MAX_SEAT_CODE_TTL_MIN}` }, 400);
+  const made = await addSeats(items.map((s: any) => ({ label: s.label.trim(), key: s.key.trim() })), { expiresInMin: body.expiresInMin });
   auditEvent("operator", "seats-add", "-", String(made.length));
-  return c.json({ seats: made.map(({ id, code, label }) => ({ id, code, label })) }, 201);
+  return c.json({ seats: made.map(({ id, code, label, expiresAt, batch }) => ({ id, code, label, expiresAt, batch })) }, 201);
 });
 app.get("/api/admin/seats", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   return c.json({
-    seats: (await listSeats()).map(({ id, code, label, createdAt }) => ({ id, code, label, createdAt, workspaceId: liveSessionForSeat(id)?.id ?? null })),
+    seats: (await listSeats()).map(({ id, code, label, createdAt, expiresAt, revokedAt, status, batch }) => ({
+      id, code: maskCode(code), label, createdAt, expiresAt, revokedAt, status, batch, workspaceId: liveSessionForSeat(id)?.id ?? null,
+    })),
   });
 });
+
+/** End the live workspace of each revoked seat and say so in the audit trail (ids and workspace ids only: no code, no key). */
+async function endRevoked(seatIds: string[]) {
+  for (const id of seatIds) {
+    const live = liveSessionForSeat(id);
+    if (live) await endSeatWorkspace(live.id, "revoked");
+    auditEvent("operator", "seat-revoke", live?.id, `seat=${id}`);
+    console.log(`[audit] operator seat-revoke seat=${id} workspace=${live?.id ?? "-"}`);
+  }
+}
+
+// Revoke one seat: immediate (cache dropped, sockets closed, workspace destroyed), idempotent, record kept as "revoked".
 app.delete("/api/admin/seats/:id", async (c) => {
+  const deny = adminDeny(c);
+  if (deny) return denied(c, deny);
+  const id = c.req.param("id");
+  const r = await revokeSeat(id);
+  if (r === "unknown") return c.json({ error: "no such seat" }, 404);
+  if (r === "revoked") await endRevoked([id]);
+  else if (liveSessionForSeat(id)) await endRevoked([id]); // retry a half-finished revoke
+  return c.json({ ok: true, already: r === "already" });
+});
+
+// Revoke a whole batch (what one add call issued) or every seat.
+app.post("/api/admin/seats/revoke", async (c) => {
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
+  const body = await c.req.json().catch(() => ({}));
+  let ids: string[];
+  if (typeof body.batch === "string" && body.batch) ids = await revokeBatch(body.batch);
+  else if (body.all === true) ids = await revokeAllSeats();
+  else return c.json({ error: "send {batch} or {all:true}" }, 400);
+  await endRevoked(ids);
+  return c.json({ ok: true, revoked: ids.length });
+});
+
+// End a class early or extend it: sets the seat's absolute expiry to now + expiresInMin (0 = expire now).
+app.post("/api/admin/seats/:id/expiry", async (c) => {
   const deny = adminDeny(c);
   if (deny) return c.json(deny.body, deny.status);
   const id = c.req.param("id");
-  if (!(await removeSeat(id))) return c.json({ error: "no such seat" }, 404);
-  // Revoking a seat also removes its workspace: the key lives in that workspace's home.
+  const body = await c.req.json().catch(() => ({}));
+  const m = body.expiresInMin;
+  if (!(Number.isInteger(m) && m >= 0 && m <= MAX_SEAT_CODE_TTL_MIN)) return c.json({ error: `expiresInMin must be a whole number of minutes, 0-${MAX_SEAT_CODE_TTL_MIN}` }, 400);
+  const seat = await getSeat(id);
+  if (!seat) return c.json({ error: "no such seat" }, 404);
+  if (seat.revokedAt) return c.json({ error: "seat is revoked" }, 409);
+  const at = Date.now() + m * 60_000;
+  await setSeatExpiry(id, at);
+  // The live workspace follows: it never outlives the code, and an extension lifts a workspace that was clamped to the old expiry.
   const live = liveSessionForSeat(id);
-  if (live) {
-    destroyPlayground(live.id);
-    await driver.destroy(live.id).catch(() => {});
-  }
-  auditEvent("operator", "seat-revoke", live?.id ?? "-");
-  return c.json({ ok: true });
+  if (live) retimeSeatWorkspace(live, at, seatTtlMin());
+  auditEvent("operator", "seat-expiry", live?.id, `seat=${id} in=${m}m`);
+  await enforceSeatLifecycle();
+  return c.json({ ok: true, expiresAt: new Date(at).toISOString() });
 });
 
 // Kill switch: one-button nuke of every workspace; ?pause=1 also stops new creation.
 app.delete("/api/playgrounds", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   if (c.req.query("pause") === "1") setCreationPaused(true);
   const result = nukePlaygrounds();
   // Destroy everything the backend holds (not just known records), in parallel.
@@ -989,7 +1183,7 @@ app.delete("/api/playgrounds", async (c) => {
 
 app.post("/api/admin/creation", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   const body = await c.req.json().catch(() => ({}));
   if (typeof body.paused !== "boolean") return c.json({ error: "need {paused: boolean}" }, 400);
   setCreationPaused(body.paused);
@@ -999,6 +1193,6 @@ app.post("/api/admin/creation", async (c) => {
 
 app.post("/api/admin/reconcile", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   return c.json(await reconcile());
 });

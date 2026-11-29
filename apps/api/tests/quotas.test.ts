@@ -13,7 +13,7 @@ afterEach(() => {
 const create = (ip: string, key: string) =>
   app.request("/api/playgrounds", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-forwarded-for": ip, "x-session-key": key },
+    headers: { "content-type": "application/json", "x-real-client-ip": ip, "x-session-key": key },
     body: "{}",
   });
 const cleanup = async (res: Response[]) => {

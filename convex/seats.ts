@@ -18,10 +18,18 @@ function requireAdmin(secret: string) {
 }
 
 const show = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
+const LEGACY_TTL_MS = 24 * 3_600_000;
+/** Expiry of a seat row; rows from before expiry existed count as created + 24h. */
+const expiry = (s: { expiresAt?: number; _creationTime: number }) => s.expiresAt ?? s._creationTime + LEGACY_TTL_MS;
 
 export const add = mutation({
-  args: { secret: v.string(), seats: v.array(v.object({ label: v.string(), key: v.string() })) },
-  handler: async (ctx, { secret, seats }) => {
+  args: {
+    secret: v.string(),
+    seats: v.array(v.object({ label: v.string(), key: v.string() })),
+    expiresAt: v.number(),
+    batch: v.string(),
+  },
+  handler: async (ctx, { secret, seats, expiresAt, batch }) => {
     requireAdmin(secret);
     if (seats.length < 1 || seats.length > 500) throw new Error("1-500 seats per call");
     const made = [];
@@ -33,7 +41,7 @@ export const add = mutation({
         const clash = await ctx.db.query("seats").withIndex("by_code", (q) => q.eq("code", code)).first();
         if (!clash) break;
       }
-      const id = await ctx.db.insert("seats", { label: s.label, code, key: s.key });
+      const id = await ctx.db.insert("seats", { label: s.label, code, key: s.key, expiresAt, batch });
       made.push({ id, code: show(code), label: s.label });
     }
     return made;
@@ -54,7 +62,10 @@ export const redeem = mutation({
       await ctx.db.insert("misses", { at: now });
       return { ok: false as const, reason: "unknown" as const };
     }
-    return { ok: true as const, id: seat._id as string, label: seat.label, key: seat.key };
+    // Known code but not usable: say why (the holder already has the code, so this reveals nothing new).
+    if (seat.revokedAt) return { ok: false as const, reason: "revoked" as const };
+    if (expiry(seat) <= now) return { ok: false as const, reason: "expired" as const };
+    return { ok: true as const, id: seat._id as string, label: seat.label, key: seat.key, expiresAt: expiry(seat) };
   },
 });
 
@@ -64,7 +75,9 @@ export const get = query({
     requireAdmin(secret);
     const nid = ctx.db.normalizeId("seats", id);
     const s = nid ? await ctx.db.get(nid) : null;
-    return s ? { id: s._id as string, code: show(s.code), label: s.label, key: s.key } : null;
+    return s
+      ? { id: s._id as string, code: show(s.code), label: s.label, key: s.key, expiresAt: expiry(s), revokedAt: s.revokedAt, batch: s.batch }
+      : null;
   },
 });
 
@@ -73,7 +86,15 @@ export const list = query({
   handler: async (ctx, { secret }) => {
     requireAdmin(secret);
     const all = await ctx.db.query("seats").collect();
-    return all.map((s) => ({ id: s._id as string, code: show(s.code), label: s.label, createdAt: new Date(s._creationTime).toISOString() }));
+    return all.map((s) => ({
+      id: s._id as string,
+      code: show(s.code),
+      label: s.label,
+      createdAt: new Date(s._creationTime).toISOString(),
+      expiresAt: expiry(s),
+      revokedAt: s.revokedAt,
+      batch: s.batch,
+    }));
   },
 });
 
@@ -84,6 +105,49 @@ export const remove = mutation({
     const nid = ctx.db.normalizeId("seats", id);
     if (!nid || !(await ctx.db.get(nid))) return false;
     await ctx.db.delete(nid);
+    return true;
+  },
+});
+
+/**
+ * Revoke seats by id, by batch, or all. Idempotent (already-revoked rows are skipped) and the key is wiped from the row.
+ * Returns the ids revoked now.
+ */
+export const revoke = mutation({
+  args: { secret: v.string(), ids: v.optional(v.array(v.string())), batch: v.optional(v.string()), all: v.optional(v.boolean()) },
+  handler: async (ctx, { secret, ids, batch, all }) => {
+    requireAdmin(secret);
+    const now = Date.now();
+    let rows;
+    if (all) rows = await ctx.db.query("seats").collect();
+    else if (batch) rows = await ctx.db.query("seats").withIndex("by_batch", (q) => q.eq("batch", batch)).collect();
+    else {
+      rows = [];
+      for (const id of ids ?? []) {
+        const nid = ctx.db.normalizeId("seats", id);
+        const row = nid ? await ctx.db.get(nid) : null;
+        if (row) rows.push(row);
+      }
+    }
+    const done: string[] = [];
+    for (const row of rows) {
+      if (row.revokedAt) continue;
+      await ctx.db.patch(row._id, { revokedAt: now, key: "" });
+      done.push(row._id as string);
+    }
+    return done;
+  },
+});
+
+/** Move a seat's absolute expiry (epoch ms). A revoked seat stays revoked. */
+export const setExpiry = mutation({
+  args: { secret: v.string(), id: v.string(), expiresAt: v.number() },
+  handler: async (ctx, { secret, id, expiresAt }) => {
+    requireAdmin(secret);
+    const nid = ctx.db.normalizeId("seats", id);
+    const row = nid ? await ctx.db.get(nid) : null;
+    if (!nid || !row || row.revokedAt) return false;
+    await ctx.db.patch(nid, { expiresAt });
     return true;
   },
 });

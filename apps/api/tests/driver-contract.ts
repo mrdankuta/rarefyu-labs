@@ -42,6 +42,14 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
       expect(typeof caps.hibernate).toBe("boolean");
     });
 
+    t("diskUsageBytes sees what the workspace wrote", async () => {
+      const id = sid("disk");
+      await d.create(id);
+      const before = await d.diskUsageBytes(id);
+      await d.writeFile(id, "big.bin", "x".repeat(400_000));
+      expect(await d.diskUsageBytes(id)).toBeGreaterThan(before + 300_000);
+    });
+
     t("create is idempotent and seeds a workspace", async () => {
       const id = sid("create");
       await d.create(id);

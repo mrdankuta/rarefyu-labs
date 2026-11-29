@@ -1,6 +1,7 @@
 <script lang="ts">
   import "../app.css";
   import { onMount } from "svelte";
+  import { creationRefusal } from "$lib/rate-limit";
   import { currentTheme, toggleTheme, type Theme } from "$lib/theme";
   let theme = $state<Theme>("dark");
 
@@ -47,10 +48,7 @@
         body: JSON.stringify({ ...(track ? { track } : {}), ...(classCode.trim() ? { seatCode: classCode.trim() } : {}) }),
       });
       if (r.status === 503) {
-        const b = await r.json().catch(() => ({}));
-        if (b.code === "paused") { error = "New workspaces are paused right now. Please check back soon."; return; }
-        const msg = (b.error ?? "we're at capacity right now") as string;
-        error = `Sorry, ${msg}. Please try again in about ${b.retryAfterSec ?? 30} seconds.`;
+        error = creationRefusal(503, await r.json().catch(() => ({})), r.headers.get("retry-after")).message;
         return;
       }
       if (r.status === 403 && classCode.trim()) {
@@ -58,9 +56,9 @@
         return;
       }
       if (r.status === 429) {
-        const b = await r.json().catch(() => ({}));
-        existingId = b.existingId ?? null;
-        error = b.code === "quota_ip" ? "Too many workspaces are running from your network. Close one and try again." : "You already have a live workspace.";
+        const refusal = creationRefusal(429, await r.json().catch(() => ({})), r.headers.get("retry-after"));
+        existingId = refusal.existingId;
+        error = refusal.message;
         return;
       }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);

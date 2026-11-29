@@ -11,7 +11,7 @@ afterEach(() => { process.env.ADMIN_TOKEN = TEST_ADMIN_TOKEN; });
 const create = (key: string, ip = "192.0.2.50") =>
   app.request("/api/playgrounds", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-session-key": key, "x-forwarded-for": ip },
+    headers: { "content-type": "application/json", "x-session-key": key, "x-real-client-ip": ip },
     body: "{}",
   });
 

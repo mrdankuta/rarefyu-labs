@@ -3,6 +3,7 @@ import { runLifecycle } from "./lifecycle";
 import { reconcile } from "./reconcile";
 import { driver } from "./drivers";
 import { sweepGradeDirs } from "./grading";
+import { startDiskReaper } from "./disk-quota";
 import { loadSessions, startSessionPersistence } from "./session-store";
 
 import { adminStartupWarning } from "./admin";
@@ -26,6 +27,7 @@ setInterval(() => void reconcile().catch((e) => console.error("reconcile failed"
 const reapGrading = (minAgeMs: number) => { void driver.reapSandboxes(minAgeMs).catch(() => {}); void sweepGradeDirs(); };
 reapGrading(30_000);
 setInterval(() => reapGrading(10 * 60_000), 5 * 60_000);
+startDiskReaper(); // per-workspace soft quota + host free-disk guard (disk-quota.ts)
 
 const adminWarn = adminStartupWarning();
 if (adminWarn) console.warn(adminWarn);

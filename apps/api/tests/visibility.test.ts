@@ -7,7 +7,7 @@ import { clearPlaygrounds } from "../src/playgrounds";
 import { clearTeach, getAudit, getPresence } from "../src/teach";
 
 beforeEach(() => { clearPlaygrounds(); clearTeach(); });
-const H = { "content-type": "application/json", "x-session-key": "vis", "x-forwarded-for": "192.0.2.200" };
+const H = { "content-type": "application/json", "x-session-key": "vis", "x-real-client-ip": "192.0.2.200" };
 const create = () => app.request("/api/playgrounds", { method: "POST", headers: H, body: "{}" });
 const metric = (text: string, name: string) => Number(new RegExp(`^${name.replace(/[{}"=]/g, (c) => `\\${c}`)} (\\S+)$`, "m").exec(text)?.[1] ?? NaN);
 
@@ -38,7 +38,7 @@ describe("ops visibility", () => {
     const actions = getAudit().filter((a) => a.sessionId === id).map((a) => `${a.actor}:${a.action}`);
     expect(actions).toEqual(["student:create", "system:hibernate", "student:wake", "system:hibernate", "system:expire"]);
     for (const a of getAudit()) expect(Date.parse(a.at)).not.toBeNaN();
-    const stopId = (await (await app.request("/api/playgrounds", { method: "POST", headers: { ...H, "x-session-key": "vis2", "x-forwarded-for": "192.0.2.201" }, body: "{}" })).json()).id;
+    const stopId = (await (await app.request("/api/playgrounds", { method: "POST", headers: { ...H, "x-session-key": "vis2", "x-real-client-ip": "192.0.2.201" }, body: "{}" })).json()).id;
     await app.request(`/api/playgrounds/${stopId}`, { method: "DELETE" });
     expect(getAudit().some((a) => a.sessionId === stopId && a.action === "stop")).toBe(true);
     await driver.destroy(id);
@@ -54,7 +54,7 @@ describe("ops visibility", () => {
 
   test("instructor presence distinguishes hibernated from active students", async () => {
     const a = (await (await create()).json()).id;
-    const b = (await (await app.request("/api/playgrounds", { method: "POST", headers: { ...H, "x-session-key": "vis3", "x-forwarded-for": "192.0.2.202" }, body: "{}" })).json()).id;
+    const b = (await (await app.request("/api/playgrounds", { method: "POST", headers: { ...H, "x-session-key": "vis3", "x-real-client-ip": "192.0.2.202" }, body: "{}" })).json()).id;
     await runLifecycle(Date.now() + 21 * 60_000);
     await app.request(`/api/playgrounds/${b}/heartbeat`, { method: "POST" }); // b comes back
     const p = Object.fromEntries(getPresence().map((x) => [x.sessionId, x.state]));

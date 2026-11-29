@@ -16,7 +16,7 @@ const cookieFrom = (res: Response) => /rfy_sid=([\w-]+)/.exec(res.headers.get("s
 
 describe("anonymous ownership (server-issued cookie)", () => {
   test("first visit gets an httpOnly identity cookie that owns the workspace", async () => {
-    const res = await create({ "x-forwarded-for": "198.51.100.5" });
+    const res = await create({ "x-real-client-ip": "198.51.100.5" });
     expect(res.status).toBe(201);
     const sc = res.headers.get("set-cookie") ?? "";
     expect(sc).toMatch(/rfy_sid=/);
@@ -34,8 +34,8 @@ describe("anonymous ownership (server-issued cookie)", () => {
   });
 
   test("two students behind the same IP each get their own workspace", async () => {
-    const a = await create({ "x-forwarded-for": "203.0.113.50" });
-    const b = await create({ "x-forwarded-for": "203.0.113.50" });
+    const a = await create({ "x-real-client-ip": "203.0.113.50" });
+    const b = await create({ "x-real-client-ip": "203.0.113.50" });
     expect([a.status, b.status]).toEqual([201, 201]);
     expect(cookieFrom(a)).not.toBe(cookieFrom(b));
     await driver.destroy((await a.json()).id);
@@ -87,7 +87,7 @@ describe("guided labs need login; user-owned workspaces", () => {
     expect(rec.mode).toBe("guided");
     expect(res.headers.get("set-cookie")).toBeNull();
     // alice from another device (no cookie, other IP) still has access
-    const phone = await app.request(`/api/playgrounds/${rec.id}`, { headers: { "x-test-user": "alice", "x-forwarded-for": "10.1.1.1" } });
+    const phone = await app.request(`/api/playgrounds/${rec.id}`, { headers: { "x-test-user": "alice", "x-real-client-ip": "10.1.1.1" } });
     expect(phone.status).toBe(200);
     const bob = await app.request(`/api/playgrounds/${rec.id}`, { headers: { "x-test-user": "bob" } });
     expect(bob.status).toBe(403);
@@ -124,7 +124,7 @@ describe("reattach", () => {
   test("a signed-in user is found by user id on any device", async () => {
     const res = await create({ "x-test-user": "dana" }, { mode: "guided" });
     const id = (await res.json()).id;
-    const cur = await app.request("/api/workspaces/current", { headers: { "x-test-user": "dana", "x-forwarded-for": "10.9.9.9" } });
+    const cur = await app.request("/api/workspaces/current", { headers: { "x-test-user": "dana", "x-real-client-ip": "10.9.9.9" } });
     expect((await cur.json()).id).toBe(id);
     await driver.destroy(id);
   });
@@ -132,13 +132,13 @@ describe("reattach", () => {
 
 describe("IPv6 clients (e.g. a reverse proxy on ::1)", () => {
   test("ownership and per-IP counting work when the client address contains '::'", async () => {
-    const res = await create({ "x-forwarded-for": "::1" });
+    const res = await create({ "x-real-client-ip": "::1" });
     expect(res.status).toBe(201);
     const id = (await res.json()).id;
     const sid = cookieFrom(res)!;
     expect((await app.request(`/api/playgrounds/${id}/layout`, { headers: { cookie: `rfy_sid=${sid}` } })).status).toBe(200);
     expect((await app.request(`/api/playgrounds/${id}/layout`, { headers: { cookie: "rfy_sid=other" } })).status).toBe(403);
-    const v6 = await create({ "x-forwarded-for": "2001:db8::7" });
+    const v6 = await create({ "x-real-client-ip": "2001:db8::7" });
     expect(v6.status).toBe(201);
     const id2 = (await v6.json()).id;
     expect((await app.request(`/api/playgrounds/${id2}/layout`, { headers: { cookie: `rfy_sid=${cookieFrom(v6)}` } })).status).toBe(200);

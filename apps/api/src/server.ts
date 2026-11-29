@@ -4,9 +4,11 @@ import { driver } from "./drivers";
 import { BAD_ORIGIN, requestOriginAllowed } from "./origin";
 import { resolvePreviewTarget } from "./preview-proxy";
 import { previewRequestAllowed, previewRequestHeadersOf } from "./preview-guard";
+import { trackConn } from "./conns";
 
-type Relay = { target: string; authorization?: string; upstream?: WebSocket; queue: (string | ArrayBuffer | Uint8Array)[] };
-type WsData = { kind: "terminal"; session: string; term: string } | ({ kind: "preview" } & Relay) | ({ kind: "agent" } & Relay);
+type Track = { wid: string; sid: string; untrack?: () => void };
+type Relay = Track & { target: string; authorization?: string; upstream?: WebSocket; queue: (string | ArrayBuffer | Uint8Array)[] };
+type WsData = ({ kind: "terminal"; session: string; term: string } & Track) | ({ kind: "preview" } & Relay) | ({ kind: "agent" } & Relay);
 
 /**
  * HTTP + WebSocket server.
@@ -19,6 +21,9 @@ type WsData = { kind: "terminal"; session: string; term: string } | ({ kind: "pr
 export function bindHost(env: Record<string, string | undefined> = process.env): string {
   return env.API_HOST?.trim() || "127.0.0.1";
 }
+
+/** The rfy_sid session cookie of a request, for tying an open socket to the session that opened it. */
+const sidOf = (h: Headers) => /(?:^|;\s*)rfy_sid=([\w-]+)/.exec(h.get("cookie") ?? "")?.[1] ?? "";
 
 export function startServer(port: number, hostname: string = bindHost()) {
   return Bun.serve({
@@ -46,7 +51,7 @@ export function startServer(port: number, hostname: string = bindHost()) {
         const t = await agentServers.target(id);
         if (path === null) return new Response("not found", { status: 404 });
         if (!t) return new Response("agent server is not running", { status: 503 });
-        const data: WsData = { kind: "agent", target: `ws://${t.host}:${t.port}${path}${url.search}`, authorization: t.authorization, queue: [] };
+        const data: WsData = { kind: "agent", target: `ws://${t.host}:${t.port}${path}${url.search}`, authorization: t.authorization, queue: [], wid: id, sid: sidOf(req.headers) };
         if (server.upgrade(req, { data })) return undefined as unknown as Response;
         return new Response("websocket upgrade failed", { status: 426 });
       }
@@ -56,7 +61,7 @@ export function startServer(port: number, hostname: string = bindHost()) {
         // Resume-only: unknown, destroyed, revoked or paused workspaces are refused here and nothing is created.
         const g = await workspaceGate(req.headers, session, { resume: true });
         if (!g.ok) return new Response(g.error, { status: g.status });
-        const data: WsData = { kind: "terminal", session, term };
+        const data: WsData = { kind: "terminal", session, term, wid: session, sid: sidOf(req.headers) };
         if (server.upgrade(req, { data })) return undefined as unknown as Response;
         return new Response("websocket upgrade failed", { status: 426 });
       }
@@ -68,15 +73,20 @@ export function startServer(port: number, hostname: string = bindHost()) {
           kind: "preview",
           target: `ws://${t.host}:${t.port}/${rest.join("/")}${url.search}`,
           queue: [],
+          wid: t.sessionId,
+          sid: "", // preview links are bound to the seat's rotation generation, not to a cookie: any rotation drops them
         };
         if (server.upgrade(req, { data })) return undefined as unknown as Response;
         return new Response("websocket upgrade failed", { status: 426 });
       }
-      return app.fetch(req);
+      // The TCP peer decides whether X-Real-Client-IP can be believed (client-ip.ts).
+      return app.fetch(req, { peer: server.requestIP(req)?.address ?? "unknown" });
     },
     websocket: {
       async open(ws: any) {
         const data = ws.data as WsData;
+        // Revocation, expiry and "opened on another device" close this socket from outside (conns.ts).
+        data.untrack = trackConn(data.wid, () => ws.close(4403, "seat ended or moved"), data.sid);
         if (data.kind === "preview" || data.kind === "agent") {
           const up = data.authorization
             ? new WebSocket(data.target, { headers: { authorization: data.authorization } } as any)
@@ -135,6 +145,7 @@ export function startServer(port: number, hostname: string = bindHost()) {
       },
       close(ws: any) {
         const data = ws.data as WsData;
+        data.untrack?.();
         if (data.kind === "preview" || data.kind === "agent") {
           try { data.upstream?.close(); } catch { /* gone */ }
           return;

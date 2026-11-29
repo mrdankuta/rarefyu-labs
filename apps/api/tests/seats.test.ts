@@ -145,9 +145,11 @@ describe("redeeming a class code", () => {
   });
 
   test("wrong code is rejected and throttled after repeated misses", async () => {
-    const h = { "x-forwarded-for": "198.51.100.7" };
-    for (let i = 0; i < 10; i++) expect((await post("/api/playgrounds", { seatCode: "AAAA-AAAA" }, h)).status).toBe(403);
-    expect((await post("/api/playgrounds", { seatCode: "AAAA-AAAA" }, h)).status).toBe(429);
+    process.env.RATE_CLAIM_MISS_BURST = "10"; // production default is 120 (a whole class behind one NAT)
+    const h = { "x-real-client-ip": "198.51.100.7" };
+    for (let i = 0; i < 10; i++) expect((await post("/api/playgrounds", { seatCode: `AAAA-AAA${i}` }, h)).status).toBe(403);
+    expect((await post("/api/playgrounds", { seatCode: "BBBB-BBBB" }, h)).status).toBe(429);
+    delete process.env.RATE_CLAIM_MISS_BURST;
   });
 
   test("redeeming again resumes the same workspace (even from a new browser)", async () => {
@@ -189,7 +191,7 @@ describe("redeeming a class code", () => {
     const made = await (await post("/api/admin/seats", { seats: Array.from({ length: 5 }, (_, i) => ({ label: `s${i}`, key: `sk-class-key-${i}` })) }, admin)).json();
     const ids: string[] = [];
     for (const s of made.seats) {
-      const res = await post("/api/playgrounds", { seatCode: s.code }, { "x-forwarded-for": "203.0.113.5" });
+      const res = await post("/api/playgrounds", { seatCode: s.code }, { "x-real-client-ip": "203.0.113.5" });
       expect(res.status).toBe(201);
       ids.push((await res.json()).id);
     }

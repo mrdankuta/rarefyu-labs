@@ -157,7 +157,7 @@ async function execTool(
       return { ok: r.exitCode === 0, output: (r.stdout + r.stderr).slice(-2000) };
     }
     case "preview.open": {
-      const token = signPreview(sessionId, Number(args.port ?? 3000));
+      const token = signPreview(sessionId, Number(args.port ?? 3000), undefined, getPlayground(sessionId)?.gen ?? 0);
       return { ok: true, output: `/preview/${token}/` };
     }
     case "checks.run": {

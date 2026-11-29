@@ -179,6 +179,16 @@ Bump deliberately and re-test. Before `up -d` on the VPS: `docker inspect` the r
 
 No migration and no operator step is needed. What was resolved before the bump was better-auth 1.7.5 + drizzle-orm 0.36.4 (the lockfile, not the `^1.1` / `^0.36` floor); after: 1.7.29 + 0.45.4. Tested against one Postgres 16 container, old and new code on the same database: both expect the identical table set (`user, session, account, verification, organization, member, invitation`), report the identical schema mismatch, and create/alter nothing. Nothing in the repo creates these tables (no migration, no `auth generate`), and `packages/auth/src/schema.ts` lacks columns better-auth needs (`user.emailVerified/image/updatedAt`, `session.token`, the `account` and `verification` tables), so `auth.api.getSession` fails with "Drizzle schema mismatch" on old and new alike. `resolveUser` (`apps/api/src/guided.ts`) catches that and returns no user, so the guided-session route answers 401 exactly as before. Real student sign-in is the class code (seats, JSON file or Convex), which never touches Postgres, so the deploy cannot affect sign-in, sessions or workspace creation. If better-auth sign-in is ever turned on, generate the schema first (`npx auth generate`, additive) and add a migration step then.
 
+## Capacity: client IP, rate limits, disk, address pools (security hardening #56/#64)
+
+Full detail: `docs/labs-platform/capacity.md`. Summary:
+
+- **Real client IP.** Cloudflare -> Caddy -> API (127.0.0.1). Caddy trusts forwarded headers only from the Cloudflare ranges in `infra/cloudflare-ips.caddy`, reads `CF-Connecting-IP` from them, and sets `X-Real-Client-IP`; the API trusts only that header, only from a loopback peer. Refresh the ranges with `infra/refresh-cloudflare-ips.sh` (`--check` to compare), review the diff, then `docker compose --env-file .env -f infra/compose.yaml up -d caddy`. Proof: `infra/check-client-ip.sh`. Per-IP caps now count the real student IP.
+- **Rate limits** (token buckets, env `RATE_<NAME>_BURST` / `_PER_MIN`, 429 `rate_limited` + `Retry-After`): create 150 burst / 90 per min per IP and 6 / 6 per session; claims 300 / 200 per IP, 15 / 15 per (IP, code), wrong codes 120 / 30 per IP; admin failures 20 / 10 per IP. Sized so 60 students behind ONE school NAT can all claim in the same minute (one POST each, ~2.5x retry headroom) while a guesser is held to 30 wrong codes a minute.
+- **Disk.** Soft, API-enforced: `WORKSPACE_DISK_SOFT_MB` (2048) flags a workspace (uploads/saves refused, notice), soft x `WORKSPACE_DISK_HARD_FACTOR` (2) stops it. Host guard: new workspaces get 503 `disk_low` under `DISK_MIN_FREE_GB` (5) / `DISK_MIN_FREE_PCT` (8) free on `DISK_FREE_PATH` (set to a bind-mounted host path, e.g. `/data/snapshots`; the default is `SNAPSHOT_DIR` then `/`); under `DISK_CRITICAL_FREE_GB` (2) the biggest workspace is stopped. `GET /api/admin/workspaces` lists it. Not a filesystem quota (ext4 + overlay2): xfs `pquota` is the later hard option.
+- **Address pools.** `infra/docker-daemon.json` (10.200.0.0/15, /24 each = 512 networks), applied by `infra/setup-docker-address-pools.sh` (idempotent; the first restart restarts containers, so do it outside class; sets `live-restore`). Check: `infra/check-address-pools.sh 120`. The #61 firewall matches only `rfyws+` bridges, so no firewall change is needed.
+- **Suggested class-day values** (set in the VPS `.env`, ticket #68): `MAX_WORKSPACES_GLOBAL` = 80% of the last passing load-test stage (about 60 for 60 students on a right-sized box), `MAX_WORKSPACES_PER_IP=80` (the class shares one NAT IP), `WORKSPACE_MEMORY=2g` unless the load test says otherwise (60 x 2 GB needs a box with >= 128 GB; otherwise lower it to 1g and re-test). The 20 / 3 defaults are smoke-test values.
+
 ## Docker socket proxy (security hardening #56/#67)
 
 The `api` container no longer mounts `/var/run/docker.sock`. A new compose service, `docker-proxy`, is the only holder of the socket and serves a filtered Docker API on a unix socket in the shared volume `docker-proxy-sock` (`/run/docker-proxy/docker.sock`). The api reaches it through `DOCKER_HOST=unix:///run/docker-proxy/docker.sock`; the driver still shells out to the `docker` CLI and is unchanged. A compromised API process can therefore only ask for what the Docker driver legitimately needs.
@@ -244,3 +254,16 @@ If workspaces cannot be created after the deploy, restore the old wiring in `inf
 - A compromised API can still fill the proxy's connection cap with long-lived hijacked terminals on its own workspaces (they are exempt from idle timeouts). That is lab-availability only, not a boundary breach; restart `docker-proxy` to clear it.
 - The proxy trusts the engine's `101` to mean "hijacked"; that is Docker's documented behaviour for exec start.
 - The proxy buffers rather than back-pressures a slow reader on very large streams (zip/tar downloads); acceptable at class scale.
+
+
+## Seat lifecycle (#56/#63)
+
+- New env: `SEAT_CODE_TTL_MIN` (default 1440): how long a class code lives after issue, absolute. Not `SEAT_TTL_MIN` (workspace
+  lifetime). Seats already in `seats.json` without an expiry get created + `SEAT_CODE_TTL_MIN` on first load (Convex rows: created + 24 h), so a seat issued more than a day ago is expired right after the deploy: re-issue or extend it first.
+- With Convex, deploy the updated functions first (`bunx convex deploy`), then the API: it calls `seats:add` with new args and
+  `seats:revoke` / `seats:setExpiry`.
+- Admin: `DELETE /api/admin/seats/:id` now revokes (record kept, key wiped, workspace destroyed, idempotent) instead of deleting;
+  `POST /api/admin/seats/revoke {batch|all}`; `POST /api/admin/seats/:id/expiry`. The listing shows `status`/`expiresAt`/`revokedAt`
+  and masks codes (`AB••-••••`): save the codes printed when you issue them. Details in class-deploy.md.
+- Reclaiming a code on another device logs out the previous one (HTTP, sockets, previews). Expect "opened on another device" if a
+  student shares a code: that is intended.

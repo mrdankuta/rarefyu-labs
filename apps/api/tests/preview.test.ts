@@ -5,8 +5,8 @@ import { clearPlaygrounds } from "../src/playgrounds";
 import { signPreview } from "../src/preview";
 import { startServer } from "../src/server";
 
-const OWNER = { "x-session-key": "pv-owner", "x-forwarded-for": "192.0.2.77" };
-const OTHER = { "x-session-key": "pv-other", "x-forwarded-for": "192.0.2.78" };
+const OWNER = { "x-session-key": "pv-owner", "x-real-client-ip": "192.0.2.77" };
+const OTHER = { "x-session-key": "pv-other", "x-real-client-ip": "192.0.2.78" };
 beforeEach(() => clearPlaygrounds());
 
 async function newPg() {
@@ -80,7 +80,7 @@ describe("preview proxy", () => {
     process.env.ENFORCE_OWNERSHIP = "1";
     try {
       // enforced mode identifies by the server-issued cookie, not the x-session-key tool header
-      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": OWNER["x-forwarded-for"] }, body: "{}" });
+      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-real-client-ip": OWNER["x-real-client-ip"] }, body: "{}" });
       const id = (await r.json()).id;
       const mine = { cookie: `rfy_sid=${/rfy_sid=([\w-]+)/.exec(r.headers.get("set-cookie") ?? "")![1]}` };
       expect((await preview(id, PORT, { cookie: "rfy_sid=pv-other" } as never)).status).toBe(403);

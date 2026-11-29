@@ -363,6 +363,14 @@ export class LocalDriver implements ExecDriver {
     return r.exitCode === 0 ? r.stdout.toString().split("\n").map((l: string) => l.trim()).filter(Boolean) : [];
   }
 
+  async diskUsageBytes(sessionId: string): Promise<number> {
+    await this.mustExist(sessionId);
+    const r = await Bun.$`du -sk ${ROOT}/${sessionId}`.quiet().nothrow();
+    const kb = Number(/^(\d+)/.exec(r.stdout.toString().trim())?.[1]);
+    if (!Number.isFinite(kb)) throw new Error("cannot measure workspace disk usage");
+    return kb * 1024;
+  }
+
   async destroy(sessionId: string): Promise<void> {
     await this.stopAgentServer(sessionId);
     for (const [key, shell] of this.shells) {

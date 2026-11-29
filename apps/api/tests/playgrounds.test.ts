@@ -54,7 +54,7 @@ describe("anonymous playground loop", () => {
     expect(first.status).toBe(201);
     const other = await app.request("/api/playgrounds", {
       method: "POST",
-      headers: { ...H, "x-forwarded-for": "203.0.113.99" },
+      headers: { ...H, "x-real-client-ip": "203.0.113.99" },
       body: JSON.stringify({}),
     });
     expect(other.status).toBe(201);

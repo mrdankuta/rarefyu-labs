@@ -22,6 +22,7 @@ services:
       SITE_ADDRESS: ${SITE_ADDRESS:-:80}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./cloudflare-ips.caddy:/etc/caddy/cloudflare-ips.caddy:ro
       - caddy-data:/data
     depends_on: [web, api]
 
@@ -84,6 +85,7 @@ services:
       DATA_DIR: /data/seats
       SEATS_REQUIRED: ${SEATS_REQUIRED:-0}     # 1 = workspaces need a class code
       SEAT_TTL_MIN: ${SEAT_TTL_MIN:-480}       # class-seat workspace lifetime (minutes)
+      SEAT_CODE_TTL_MIN: ${SEAT_CODE_TTL_MIN:-1440}  # class code validity after issue (minutes, absolute)
       SEAT_DEFAULT_MODEL: ${SEAT_DEFAULT_MODEL:-opencode-go/muse-spark-1.3-contributor}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env (protects kill switch / reconcile)}
       PREVIEW_SECRET: ${PREVIEW_SECRET:?set PREVIEW_SECRET in .env}
@@ -91,6 +93,30 @@ services:
       GRADING_ENABLED: ${GRADING_ENABLED:-0}   # default OFF. On = checks run ONLY in a throwaway runsc sandbox (no network). Also needs the Caddyfile @grade block removed (vps-deploy-notes.md). Never set GRADING_UNSAFE_LOCAL here.
       MAX_WORKSPACES_GLOBAL: ${MAX_WORKSPACES_GLOBAL:-20}
       MAX_WORKSPACES_PER_IP: ${MAX_WORKSPACES_PER_IP:-3}
+      # Optional rate-limit and disk overrides (see .env.example / capacity.md); empty = the built-in default.
+      RATE_CREATE_IP_BURST: ${RATE_CREATE_IP_BURST:-}
+      RATE_CREATE_IP_PER_MIN: ${RATE_CREATE_IP_PER_MIN:-}
+      RATE_CREATE_SESSION_BURST: ${RATE_CREATE_SESSION_BURST:-}
+      RATE_CREATE_SESSION_PER_MIN: ${RATE_CREATE_SESSION_PER_MIN:-}
+      RATE_CLAIM_IP_BURST: ${RATE_CLAIM_IP_BURST:-}
+      RATE_CLAIM_IP_PER_MIN: ${RATE_CLAIM_IP_PER_MIN:-}
+      RATE_CLAIM_CODE_BURST: ${RATE_CLAIM_CODE_BURST:-}
+      RATE_CLAIM_CODE_PER_MIN: ${RATE_CLAIM_CODE_PER_MIN:-}
+      RATE_CLAIM_MISS_BURST: ${RATE_CLAIM_MISS_BURST:-}
+      RATE_CLAIM_MISS_PER_MIN: ${RATE_CLAIM_MISS_PER_MIN:-}
+      RATE_ADMIN_FAIL_BURST: ${RATE_ADMIN_FAIL_BURST:-}
+      RATE_ADMIN_FAIL_PER_MIN: ${RATE_ADMIN_FAIL_PER_MIN:-}
+      RATE_GRADE_IP_BURST: ${RATE_GRADE_IP_BURST:-}
+      RATE_GRADE_IP_PER_MIN: ${RATE_GRADE_IP_PER_MIN:-}
+      RATE_GRADE_WS_BURST: ${RATE_GRADE_WS_BURST:-}
+      RATE_GRADE_WS_PER_MIN: ${RATE_GRADE_WS_PER_MIN:-}
+      WORKSPACE_DISK_SOFT_MB: ${WORKSPACE_DISK_SOFT_MB:-}
+      WORKSPACE_DISK_HARD_FACTOR: ${WORKSPACE_DISK_HARD_FACTOR:-}
+      DISK_CHECK_INTERVAL_SEC: ${DISK_CHECK_INTERVAL_SEC:-}
+      DISK_MIN_FREE_GB: ${DISK_MIN_FREE_GB:-}
+      DISK_MIN_FREE_PCT: ${DISK_MIN_FREE_PCT:-}
+      DISK_CRITICAL_FREE_GB: ${DISK_CRITICAL_FREE_GB:-}
+      DISK_FREE_PATH: ${DISK_FREE_PATH:-}
       WORKSPACE_RESOLV_CONF: ${WORKSPACE_RESOLV_CONF:-}  # HOST path; required under gVisor (see vps-deploy-notes.md)
       WORKSPACE_CPUS: ${WORKSPACE_CPUS:-1}
       WORKSPACE_MEMORY: ${WORKSPACE_MEMORY:-2g}

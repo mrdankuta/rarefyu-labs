@@ -22,7 +22,7 @@ async function fresh() {
   await release();
   // Own client IP each time: per-IP quotas are shared with every other suite in the process.
   const ip = `198.51.100.${1 + Math.floor(Math.random() * 250)}`;
-  const res = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": ip }, body: "{}" });
+  const res = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-real-client-ip": ip }, body: "{}" });
   expect(res.status).toBe(201);
   id = (await res.json()).id;
   cookie = `rfy_sid=${/rfy_sid=([\w-]+)/.exec(res.headers.get("set-cookie") ?? "")![1]}`;
