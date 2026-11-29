@@ -192,15 +192,15 @@ describe("pause and seat revocation reach the websocket", () => {
 describe("caps hold on every creation path", () => {
   test("creation route: global and per-IP caps", async () => {
     process.env.MAX_WORKSPACES_GLOBAL = "1";
-    const a = await create({ "x-forwarded-for": "198.51.100.9", "x-session-key": "a" });
-    const b = await create({ "x-forwarded-for": "198.51.100.10", "x-session-key": "b" });
+    const a = await create({ "x-real-client-ip": "198.51.100.9", "x-session-key": "a" });
+    const b = await create({ "x-real-client-ip": "198.51.100.10", "x-session-key": "b" });
     expect([a.status, b.status]).toEqual([201, 503]);
     await driver.destroy((await a.json()).id);
   });
 
   test("guided route: pause, global cap and per-IP cap apply too", async () => {
     const g = (user: string, ip = "198.51.100.20") =>
-      app.request("/api/guided-sessions", { method: "POST", headers: { ...json, "x-test-user": user, "x-forwarded-for": ip }, body: JSON.stringify({ track: "demo-agent" }) });
+      app.request("/api/guided-sessions", { method: "POST", headers: { ...json, "x-test-user": user, "x-real-client-ip": ip }, body: JSON.stringify({ track: "demo-agent" }) });
     setCreationPaused(true);
     expect((await g("g1")).status).toBe(503);
     setCreationPaused(false);

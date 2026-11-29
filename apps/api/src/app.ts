@@ -26,6 +26,7 @@ import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByC
 import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
+import { clientIp } from "./client-ip";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
@@ -119,9 +120,6 @@ app.delete("/api/sessions/:id", (c) => {
   return c.json({ ok: true });
 });
 
-function clientIp(c: { req: { header: (h: string) => string | undefined } }) {
-  return c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1";
-}
 
 /**
  * Anonymous identity: the server-issued rfy_sid cookie. The x-session-key header is a dev/test convenience and is

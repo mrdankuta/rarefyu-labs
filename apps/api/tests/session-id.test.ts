@@ -17,7 +17,7 @@ const sidOf = (res: Response) => /rfy_sid=([\w-]+)/.exec(res.headers.get("set-co
 describe("session ids are minted by the server", () => {
   test("a client-chosen rfy_sid is ignored: a different id is minted and the chosen one owns nothing", async () => {
     const chosen = "attacker-chosen-id-1234";
-    const res = await create({ cookie: `rfy_sid=${chosen}`, "x-forwarded-for": "198.51.100.20" });
+    const res = await create({ cookie: `rfy_sid=${chosen}`, "x-real-client-ip": "198.51.100.20" });
     expect(res.status).toBe(201);
     const minted = sidOf(res);
     expect(minted).toBeTruthy();
@@ -29,22 +29,22 @@ describe("session ids are minted by the server", () => {
   });
 
   test("a returning client presenting its minted id keeps its workspace (no new cookie, same owner)", async () => {
-    const first = await create({ "x-forwarded-for": "198.51.100.21" });
+    const first = await create({ "x-real-client-ip": "198.51.100.21" });
     const sid = sidOf(first)!;
     const id = (await first.json()).id;
-    const again = await create({ cookie: `rfy_sid=${sid}`, "x-forwarded-for": "198.51.100.21" });
+    const again = await create({ cookie: `rfy_sid=${sid}`, "x-real-client-ip": "198.51.100.21" });
     expect(again.status).toBe(429); // per-owner cap reached: it was recognised as the same owner
     await driver.destroy(id);
   });
 
   test("x-session-key cannot choose or impersonate a session while ownership is enforced", async () => {
-    const victim = await create({ "x-forwarded-for": "198.51.100.22" });
+    const victim = await create({ "x-real-client-ip": "198.51.100.22" });
     const vsid = sidOf(victim)!;
     const vid = (await victim.json()).id;
     // attacker presents the victim's id in the tool header
     expect((await app.request(`/api/playgrounds/${vid}/files`, { headers: { "x-session-key": vsid } })).status).toBe(403);
     // and creating with a chosen header key gets a server-minted cookie, not the chosen identity
-    const mine = await create({ "x-session-key": "chosen-key", "x-forwarded-for": "198.51.100.23" });
+    const mine = await create({ "x-session-key": "chosen-key", "x-real-client-ip": "198.51.100.23" });
     expect(mine.status).toBe(201);
     expect(sidOf(mine)).toBeTruthy();
     expect(sidOf(mine)).not.toBe("chosen-key");

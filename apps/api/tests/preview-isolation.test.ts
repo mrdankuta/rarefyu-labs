@@ -6,7 +6,7 @@ import { signPreview } from "../src/preview";
 import { startServer } from "../src/server";
 
 // Preview isolation stopgap (#60): a student's preview must not be able to act as the lab or the viewer.
-const OWNER = { "x-session-key": "pi-owner", "x-forwarded-for": "192.0.2.90" };
+const OWNER = { "x-session-key": "pi-owner", "x-real-client-ip": "192.0.2.90" };
 beforeEach(() => clearPlaygrounds());
 
 async function newPg() {

@@ -72,7 +72,8 @@ export function startServer(port: number, hostname: string = bindHost()) {
         if (server.upgrade(req, { data })) return undefined as unknown as Response;
         return new Response("websocket upgrade failed", { status: 426 });
       }
-      return app.fetch(req);
+      // The TCP peer decides whether X-Real-Client-IP can be believed (client-ip.ts).
+      return app.fetch(req, { peer: server.requestIP(req)?.address ?? "unknown" });
     },
     websocket: {
       async open(ws: any) {
