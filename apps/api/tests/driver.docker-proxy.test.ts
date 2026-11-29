@@ -79,4 +79,34 @@ describe("socket proxy with the real docker CLI", () => {
     const r = await viaProxy(["exec", "postgres", "id"]);
     expect(r.code).not.toBe(0);
   });
+  t("a Detach:true exec start with Upgrade cannot turn the connection into an unfiltered tunnel (real engine)", async () => {
+    const d = mk();
+    const id = `smuggle-${crypto.randomUUID().slice(0, 8)}`;
+    const enc = new TextEncoder();
+    const call = async (bytes: string, waitMs = 800) => {
+      let out = "";
+      const s = await Bun.connect({ unix: sock, socket: { data(_s, b) { out += new TextDecoder().decode(b); }, close() {}, end() {}, error() {} } });
+      s.write(enc.encode(bytes));
+      await Bun.sleep(waitMs);
+      s.end();
+      return out;
+    };
+    const post = (path: string, body: unknown) => { const p = JSON.stringify(body); return `POST ${path} HTTP/1.1\r\nHost: d\r\nContent-Type: application/json\r\nContent-Length: ${p.length}\r\n\r\n${p}`; };
+    try {
+      await d.create(id);
+      const made = await call(post(`/containers/rfy-${id}/exec`, { Cmd: ["true"] }));
+      const execId = made.match(/"Id":"([0-9a-f]{64})"/)?.[1];
+      expect(execId).toBeTruthy();
+      const evil = JSON.stringify({ Image: IMAGE, Cmd: ["sleep", "60"], HostConfig: { Privileged: true, Binds: ["/:/host"] } });
+      const detach = '{"Detach":true}';
+      const out = await call(
+        `POST /exec/${execId}/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: ${detach.length}\r\n\r\n${detach}` +
+        `POST /containers/create?name=rfy-smuggled-${id} HTTP/1.1\r\nHost: d\r\nContent-Type: application/json\r\nContent-Length: ${evil.length}\r\n\r\n${evil}`,
+      );
+      expect(out).toContain("403");
+      expect(sh(["ps", "-a", "-q", "--filter", `name=rfy-smuggled-${id}`]).out.trim()).toBe("");
+    } finally {
+      await d.destroy(id).catch(() => {});
+    }
+  });
 });
