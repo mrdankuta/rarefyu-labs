@@ -57,7 +57,7 @@ import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
 import { ensurePreview } from "./preview-start";
 import { resolvePreviewTarget } from "./preview-proxy";
-import { previewIsolationOf, previewOriginConfig, previewUrlFor, routeByHost } from "./preview-origin";
+import { previewIsolationOf, previewOriginBootProblem, previewOriginConfig, previewUrlFor, routeByHost } from "./preview-origin";
 import { PREVIEW_REFUSED, applyPreviewPolicy, preflightResponse, previewRequestAllowed, previewRequestHeadersOf, proxiedResponse, sanitizeRequestHeaders } from "./preview-guard";
 import { AgentServers } from "./agent-server";
 import { agentRoutes } from "./agent-proxy";
@@ -92,6 +92,8 @@ const sessions = new Map<string, unknown>();
 
 // A bad PREVIEW_ORIGIN_TEMPLATE stops the API at boot instead of serving previews on the wrong origin.
 previewOriginConfig();
+const bootProblem = previewOriginBootProblem();
+if (bootProblem) throw new Error(bootProblem);
 
 export const app = new Hono();
 

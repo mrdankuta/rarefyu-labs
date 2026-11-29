@@ -120,3 +120,9 @@ export function labFrameAncestors(env: string | undefined = process.env.PUBLIC_O
   const o = publicOrigins(env);
   return o.length ? o.join(" ") : "'none'";
 }
+
+/** A reason the API must not start with this environment, or null. Previews can only be framed by PUBLIC_ORIGINS, so a template without them would serve blank panes. */
+export function previewOriginBootProblem(env: Record<string, string | undefined> = process.env): string | null {
+  if (!previewOriginConfig(env)) return null;
+  return publicOrigins(env.PUBLIC_ORIGINS ?? "").length ? null : "PREVIEW_ORIGIN_TEMPLATE is set but PUBLIC_ORIGINS is empty or invalid: set PUBLIC_ORIGINS to the lab's origin (e.g. https://ailabs.example.com), otherwise no page may frame the preview";
+}

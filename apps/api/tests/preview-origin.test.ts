@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { app } from "../src/app";
 import { clearPlaygrounds } from "../src/playgrounds";
 import { signPreview } from "../src/preview";
-import { previewOriginConfig, workspaceLabel } from "../src/preview-origin";
+import { previewOriginBootProblem, previewOriginConfig, workspaceLabel } from "../src/preview-origin";
 import { startServer } from "../src/server";
 
 // Separate preview origin (#66): previews get their own host; the lab host never serves them and the preview host never serves the lab.
@@ -59,6 +59,15 @@ describe("config", () => {
   });
 });
 
+describe("boot check (review)", () => {
+  test("a template without PUBLIC_ORIGINS is refused: frame-ancestors would be 'none' and every preview would be blank", () => {
+    expect(previewOriginBootProblem({})).toBeNull();
+    expect(previewOriginBootProblem({ PREVIEW_ORIGIN_TEMPLATE: PER })).toMatch(/PUBLIC_ORIGINS/);
+    expect(previewOriginBootProblem({ PREVIEW_ORIGIN_TEMPLATE: PER, PUBLIC_ORIGINS: "not-an-origin" })).toMatch(/PUBLIC_ORIGINS/);
+    expect(previewOriginBootProblem({ PREVIEW_ORIGIN_TEMPLATE: PER, PUBLIC_ORIGINS: LAB })).toBeNull();
+  });
+});
+
 describe("mode off (default): same-origin sandboxed previews keep working", () => {
   test("/preview on the lab host works, url is a plain path, CSP sandbox", async () => {
     const id = await newPg();
@@ -94,6 +103,7 @@ describe("per-workspace separate origin", () => {
     expect(r.headers.get("x-content-type-options")).toBe("nosniff");
     expect(r.headers.get("referrer-policy")).toBe("no-referrer");
     expect(r.headers.get("access-control-allow-origin")).toBeNull();
+    expect(r.headers.get("cdn-cache-control")).toBe("no-store"); // a CDN in front (Cloudflare caches *.js by extension) must not serve a student's stale dev files
   });
 
   test("the in-memory storage stand-in is not injected, the reload hook still is", async () => {

@@ -59,6 +59,7 @@ export function applyPreviewPolicy(h: Headers, cfg: PreviewOriginConfig | null =
     // a different origin, so it is not sent). Per-workspace origins drop the CSP sandbox so the app gets real storage; the
     // shared origin keeps it (all students share that origin, so it must stay opaque) and keeps the permissive CORS.
     h.delete("x-frame-options");
+    h.set("cdn-cache-control", "no-store"); // Cloudflare caches static extensions by default: never keep a student's dev files at the edge
     if (cfg.mode === "per-workspace") { h.set("content-security-policy", `frame-ancestors ${labFrameAncestors()}`); h.delete("access-control-allow-origin"); return; }
     h.set("content-security-policy", `${PREVIEW_SANDBOX}; frame-ancestors ${labFrameAncestors()}`);
     h.set("access-control-allow-origin", "*");
