@@ -16,12 +16,12 @@ export function originCheckApplies(method: string, pathname: string): boolean {
  * It cannot see the scheme (an http:// Origin for the same host passes here), which is what the built-in check adds.
  */
 export function formOriginAllowed(h: { origin?: string | null; host?: string | null; secFetchSite?: string | null }): boolean {
-  if (h.secFetchSite?.toLowerCase() === "cross-site") return false;
+  if (h.secFetchSite?.trim().toLowerCase() === "cross-site") return false;
   if (h.origin === undefined || h.origin === null || h.origin === "") return true;
   let u: URL;
   try { u = new URL(h.origin); } catch { return false; }
-  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.origin !== h.origin.trim().toLowerCase()) return false;
-  const host = (h.host ?? "").toLowerCase();
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.origin !== h.origin.trim().toLowerCase() || u.hostname.endsWith(".")) return false;
+  const host = (h.host ?? "").trim().toLowerCase();
   if (host && u.host.toLowerCase() === host) return true;
   const loop = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
   return loop.test(u.hostname) && loop.test(host.replace(/:\d+$/, ""));
