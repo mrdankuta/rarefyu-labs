@@ -7,6 +7,7 @@ student. No KVM or nested virtualization needed. Spec: issue #30.
 Sizing guess: 8-16 vCPU, 32 GB RAM, 200 GB disk serves ~15-30 concurrent
 students (each workspace limited to 1 CPU / 2 GB; idle workspaces hibernate).
 Validate with the load test before a live cohort.
+**Class day: `sudo infra/preclass-check.sh` (read-only checklist) and the ordered procedure in `docs/labs-platform/class-deploy.md` section 9; finding status in `docs/labs-platform/security-status.md`.**
 
 ## 1. First deploy
 
@@ -96,8 +97,8 @@ ADMIN_TOKEN=... API=https://labs.example.com bun scripts/seats.ts --list        
 
 ## 6. Security notes
 
-- The api container mounts the Docker socket. That is root-equivalent on the host: keep the api image trusted and the host patched.
-- Workspaces: non-root, all capabilities dropped, `no-new-privileges`, read-only root, CPU/memory/PID limits, own private network, gVisor syscall filtering. Outbound traffic is open; rate-limit it at the host or provider firewall for public playgrounds.
+- Only `docker-proxy` mounts the Docker socket; the api reaches Docker through its filtering proxy (#67) and never holds the socket.
+- Workspaces: non-root, all capabilities dropped, `no-new-privileges`, read-only root, CPU/memory/PID limits, own private network, gVisor syscall filtering. Workspace egress is limited to the public internet by `infra/egress-lockdown.sh` (#61).
 - Apps previewed through `/preview/<token>/` must use relative asset paths (no per-preview subdomain in v1).
 - `ADMIN_TOKEN` guards the kill switch, pause, reconcile and seat endpoints. It must be a real secret: unset, under 24 characters or the `.env.example` placeholder leaves those routes **disabled** (503 `admin_disabled`, with a startup warning), never open. Compare is constant-time. Generate with `openssl rand -hex 32`. To check an existing token's length without printing it, see "Checking the existing `ADMIN_TOKEN`" in `docs/labs-platform/vps-deploy-notes.md`.
 
