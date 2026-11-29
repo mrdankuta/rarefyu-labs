@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import DestroyWorkspace from "./DestroyWorkspace.svelte";
   import WorkspaceDrawer from "./WorkspaceDrawer.svelte";
+  import ExtendWorkspace from "./ExtendWorkspace.svelte";
   import { ADMIN_CHANGED } from "$lib/admin-actions";
   import { signInUrl } from "$lib/admin-gate";
   import { outcomeFromStatus, startPoller, type PollOutcome } from "$lib/poller";
@@ -210,7 +211,7 @@
                 <span class="dot" class:on={w.previewActive} title={w.previewActive ? "Preview seen starting or ready in the last 5 minutes" : "No preview seen recently"} aria-label={w.previewActive ? "Preview seen recently" : "No preview seen recently"}>P</span>
                 <span class="dot" class:on={w.agentActive} title={w.agentActive ? "An agent server was started for this workspace" : "No agent server started"} aria-label={w.agentActive ? "Agent server started" : "No agent server started"}>A</span>
               </td>
-              <td class="c-act">{#if !w.endedAt && w.status !== "destroyed"}<DestroyWorkspace id={w.id} owner={ownerLabel(w.owner)} lesson={w.lessonId} />{/if}</td>
+              <td class="c-act">{#if !w.endedAt && w.status !== "destroyed"}<ExtendWorkspace id={w.id} owner={ownerLabel(w.owner)} /><DestroyWorkspace id={w.id} owner={ownerLabel(w.owner)} lesson={w.lessonId} />{/if}</td>
             </tr>
           {/each}
         {/if}

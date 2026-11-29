@@ -3,6 +3,7 @@
   import HostOverview from "$lib/components/HostOverview.svelte";
   import WorkspaceTable from "$lib/components/WorkspaceTable.svelte";
   import AuditLog from "$lib/components/AuditLog.svelte";
+  import AdminActions from "$lib/components/AdminActions.svelte";
   let { data } = $props();
   async function signOut() {
     window.dispatchEvent(new Event("admin:signing-out")); // quiet the pollers: a 401 mid-sign-out must not redirect first
@@ -22,6 +23,7 @@
 <main>
   <!-- #73 host overview bar -->
   <HostOverview />
+  <AdminActions />
   <section id="admin-workspaces" data-testid="admin-workspaces">
     <WorkspaceTable />
   </section>
