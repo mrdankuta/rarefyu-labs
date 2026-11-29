@@ -55,6 +55,11 @@ export function noteProvisionOk(elapsedMs?: number) {
 
 export const provisionCounts = () => ({ ok: provisionsOk, failed: provisionsErr });
 
+export const pendingBootTimings = () => createdAt.size;
+
+/** A create that will never heartbeat (failed, or torn down mid-build): its pending boot timing must not sit in the map forever. */
+export const dropBootTiming = (id: string) => { createdAt.delete(id); };
+
 export function noteProvisionErr() {
   provisionsErr++;
 }

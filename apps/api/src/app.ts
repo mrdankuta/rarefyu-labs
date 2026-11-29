@@ -90,7 +90,7 @@ import { decideCall, getAudit as getAgentAudit, getPending, redact, submitRun } 
 import { SandboxInputError, SandboxUnavailableError } from "./drivers/sandbox";
 import { GRADING_DISABLED_CODE, GradingBusyError, GradingCancelledError, GradingInProgressError, getGrade, gradingEnabled, getSubmission, gradeWorkspace } from "./grading";
 import { buildOverview } from "./admin-overview";
-import { noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisionStart, renderMetrics } from "./metrics";
+import { dropBootTiming, noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisionStart, renderMetrics } from "./metrics";
 import { adminWorkspaceDetail } from "./admin-workspace-detail";
 
 /** Slice-1 stub store. Slice 2 replaces with Postgres + quota checks. */
@@ -447,6 +447,7 @@ app.post("/api/playgrounds", async (c) => {
     noteProvisionOk(Date.now() - requestedAt);
     auditEvent(who.userId ? `user:${who.userId}` : "student", "create", rec.id, rec.mode);
   } catch (err) {
+    dropBootTiming(rec.id);
     if (!rec.endedReason) noteProvisionErr(); // a failure between "create started" and "ready" (driver or seat credentials); a seat revoked mid-build is a class decision, not a fault
     // No orphan records: failed provisioning releases the quota slot.
     const removed = rec.status === "destroyed";

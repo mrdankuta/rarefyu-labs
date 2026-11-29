@@ -15,6 +15,7 @@
 
   onMount(() => {
     const poller = startPoller({
+      phaseMs: 2500, // the workspace table polls on the same 5 s beat: interleave, do not burst
       run: async (signal): Promise<PollOutcome> => {
         const res = await fetch("/api/dash/overview", { signal, cache: "no-store", headers: { accept: "application/json" }, redirect: "manual" });
         const out = outcomeFromStatus(res.status, res.headers.get("retry-after"));
@@ -51,7 +52,7 @@
   const stamp = $derived(updatedLabel(updatedAt));
 </script>
 
-<section class="ov" aria-label="Host overview" data-testid="host-overview" data-state={ov ? "ready" : "loading"}>
+<section class="ov" class:stale={problem !== "" && ov !== null} aria-label="Host overview" data-testid="host-overview" data-state={ov ? (problem ? "stale" : "ready") : "loading"}>
   <div class="head">
     <h2>Host</h2>
     <span class="badges">
@@ -82,7 +83,7 @@
     <div class="tile {cls(mmLevel)}" data-testid="tile-memory">
       <dt>Memory available</dt>
       <dd class="val">{h ? formatBytes(h.memAvailableBytes) : "–"} {#if word(mmLevel)}<span class="lvl">{word(mmLevel)}</span>{/if}</dd>
-      <dd class="sub">{h ? `of ${formatBytes(h.memTotalBytes)}` : " "}</dd>
+      <dd class="sub">{h ? (h.memTotalBytes === null ? "not reported by this host" : `of ${formatBytes(h.memTotalBytes)}`) : " "}</dd>
     </div>
     <div class="tile" data-testid="tile-disk">
       <dt>Snapshots</dt>
@@ -109,6 +110,7 @@
 
 <style>
   .ov { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 20px; }
+  .ov.stale .grid { opacity: .6; }
   .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
   h2 { font-family: var(--display); font-size: 15px; margin: 0; }
   .badges { display: flex; flex-wrap: wrap; gap: 6px; }

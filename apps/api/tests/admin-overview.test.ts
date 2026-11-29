@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,8 +6,8 @@ import { app } from "../src/app";
 import { driver } from "../src/drivers";
 import { ADMIN_AUTH } from "./setup";
 import { clearPlaygrounds, getPlayground, setCreationPaused } from "../src/playgrounds";
-import { BOOT_SAMPLES_MAX, clearMetrics, percentileOf, pushBounded, readyMs } from "../src/metrics";
-import { readHost, resetOverviewCaches, SEATS_TTL_MS } from "../src/admin-overview";
+import { BOOT_SAMPLES_MAX, clearMetrics, pendingBootTimings, percentileOf, pushBounded, readyMs } from "../src/metrics";
+import { buildOverview, readHost, resetOverviewCaches, SEATS_TTL_MS, SNAPSHOT_SCAN_MAX } from "../src/admin-overview";
 import { setDiskProbe } from "../src/disk-quota";
 import { addSeats, resetSeatsCache, revokeSeat } from "../src/seats";
 
@@ -28,6 +28,7 @@ beforeEach(() => {
   resetOverviewCaches();
 });
 afterEach(() => {
+  mock.restore();
   setCreationPaused(false);
   setDiskProbe(null);
   for (const k of ["SEATS_FILE", "SNAPSHOT_DIR", "MAX_WORKSPACES_GLOBAL", "MAX_WORKSPACES_PER_IP"]) delete process.env[k];
@@ -82,6 +83,7 @@ describe("GET /api/dash/overview: guard", () => {
 
 describe("GET /api/dash/overview: figures", () => {
   test("shape on an empty host: every figure present, numbers only", async () => {
+    setDiskProbe(() => ({ freeBytes: 50 * 1024 ** 3, totalBytes: 100 * 1024 ** 3 }));
     const b = await (await overview()).json();
     expect(b.workspaces).toMatchObject({ creating: 0, active: 0, sleeping: 0, running: 0, cap: 10, headroom: 10, headroomPct: 100 });
     expect(b.creation).toEqual({ paused: false, diskLow: false });
@@ -117,10 +119,10 @@ describe("GET /api/dash/overview: figures", () => {
     expect((await (await overview()).json()).snapshots).toMatchObject({ bytes: 2000, files: 2 });
   });
 
-  test("missing host stats (non-Linux) degrade to zeros, never an error", () => {
+  test("missing host stats (non-Linux) degrade to null, never an error", () => {
     const h = readHost(() => { throw new Error("ENOENT"); });
-    expect(h.memAvailableBytes).toBe(0);
-    expect(h.memTotalBytes).toBe(0);
+    expect(h.memAvailableBytes).toBeNull();
+    expect(h.memTotalBytes).toBeNull();
     expect(h.load).toHaveLength(3);
     const parsed = readHost((p) => (p.endsWith("meminfo") ? "MemTotal: 2048 kB\nMemAvailable: 1024 kB\n" : "0 0 0 1/1 1"));
     expect(parsed.memTotalBytes).toBe(2048 * 1024);
@@ -194,5 +196,116 @@ describe("GET /api/dash/overview: no leaks", () => {
     expect(Object.keys(b.seats).sort()).toEqual(["active", "expired", "inUse", "revoked", "total"]);
     expect(Object.keys(b.provisioning).sort()).toEqual(["bootP50Ms", "bootP95Ms", "bootSamples", "failed", "ok", "since"]);
     expect(Object.keys(b.host).sort()).toEqual(["cpus", "freeDiskBytes", "load", "memAvailableBytes", "memTotalBytes", "totalDiskBytes"]);
+  });
+});
+
+describe("GET /api/dash/overview: review hardening (#73)", () => {
+  test("unknown host figures are null, never a fake 0 (non-Linux dev machine, restricted container)", () => {
+    const h = readHost(() => { throw new Error("ENOENT"); });
+    expect(h.memAvailableBytes).toBeNull();
+    expect(h.memTotalBytes).toBeNull();
+    const noAvail = readHost((p) => (p.endsWith("meminfo") ? "MemTotal: 2048 kB\nMemFree: 1024 kB\n" : "0 0 0 1/1 1"));
+    expect(noAvail.memTotalBytes).toBe(2048 * 1024);
+    expect(noAvail.memAvailableBytes).toBeNull(); // MemFree is not "available": never substitute it
+  });
+  test("an unprobeable disk is null in the response", async () => {
+    setDiskProbe(() => { throw new Error("no statfs"); });
+    const b = await (await overview()).json();
+    expect(b.host.freeDiskBytes).toBeNull();
+    expect(b.host.totalDiskBytes).toBeNull();
+  });
+  test("MemAvailable is used, not MemFree", () => {
+    const h = readHost((p) => (p.endsWith("meminfo") ? "MemTotal: 4096 kB\nMemFree: 100 kB\nMemAvailable: 3000 kB\n" : "0 0 0 1/1 1"));
+    expect(h.memAvailableBytes).toBe(3000 * 1024);
+  });
+
+  test("snapshot scan: symlinks (even to huge files or loops) and subdirectories are not followed or counted", async () => {
+    const { mkdirSync, symlinkSync } = await import("node:fs");
+    const snaps = process.env.SNAPSHOT_DIR!;
+    mkdirSync(join(snaps, "sub"), { recursive: true });
+    writeFileSync(join(snaps, "sub", "inner.tar.gz"), Buffer.alloc(9999));
+    writeFileSync(join(snaps, "a.tar.gz"), Buffer.alloc(100));
+    const outside = join(dir, "outside.bin");
+    writeFileSync(outside, Buffer.alloc(777777));
+    symlinkSync(outside, join(snaps, "link.tar.gz"));
+    symlinkSync(snaps, join(snaps, "loop"));
+    expect((await (await overview()).json()).snapshots).toEqual({ bytes: 100, files: 1, truncated: false });
+  });
+  test("snapshot scan: a huge directory is capped, and a missing/non-directory path is just empty", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const snaps = process.env.SNAPSHOT_DIR!;
+    mkdirSync(snaps, { recursive: true });
+    for (let i = 0; i < SNAPSHOT_SCAN_MAX + 40; i++) writeFileSync(join(snaps, `f${i}.t`), "x");
+    const t0 = performance.now();
+    const b = await (await overview()).json();
+    expect(b.snapshots).toEqual({ bytes: SNAPSHOT_SCAN_MAX, files: SNAPSHOT_SCAN_MAX, truncated: true });
+    expect(performance.now() - t0).toBeLessThan(3000);
+    resetOverviewCaches();
+    process.env.SNAPSHOT_DIR = join(snaps, "f1.t"); // a file, not a directory
+    expect((await (await overview()).json()).snapshots).toEqual({ bytes: 0, files: 0, truncated: false });
+  });
+  test("snapshot scan runs once for concurrent polls (shared in flight, then cached)", async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(process.env.SNAPSHOT_DIR!, { recursive: true });
+    writeFileSync(join(process.env.SNAPSHOT_DIR!, "a"), "x");
+    const rs = await Promise.all(Array.from({ length: 6 }, () => overview()));
+    for (const r of rs) expect((await r.json()).snapshots.files).toBe(1);
+  });
+
+  test("a failing seat store is retried at most once per negative-cache window, even with a stale cache", async () => {
+    const seatsMod = await import("../src/seats");
+    const spy = spyOn(seatsMod, "listSeats");
+    await addSeats([{ label: "a", key: "sk-1" }]);
+    const t0 = Date.now();
+    expect((await buildOverview(t0)).seats?.total).toBe(1); // primes the cache
+    spy.mockImplementation(async () => { throw new Error("convex down"); });
+    spy.mockClear();
+    for (let i = 0; i < 6; i++) await buildOverview(t0 + SEATS_TTL_MS + 1000 + i * 1000); // six tabs' polls over six seconds
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect((await buildOverview(t0 + SEATS_TTL_MS + 7000)).seats?.total).toBe(1); // last known figures, not blank
+    spy.mockRestore();
+  });
+  test("two tabs, one listing per TTL", async () => {
+    const seatsMod = await import("../src/seats");
+    const spy = spyOn(seatsMod, "listSeats");
+    await addSeats([{ label: "a", key: "sk-1" }]);
+    spy.mockClear();
+    const t0 = Date.now();
+    await Promise.all([buildOverview(t0), buildOverview(t0), buildOverview(t0)]);
+    await buildOverview(t0 + 4000);
+    await buildOverview(t0 + 9000);
+    expect(spy.mock.calls.length).toBe(1);
+    spy.mockRestore();
+  });
+
+  test("guard matrix: odd spellings never reach the handler without an admin; methods; cookies", async () => {
+    for (const p of ["//api/dash/overview", "/api/dash/overview/", "/api/dash/OVERVIEW", "/API/dash/overview", "/api/dash/%6fverview", "/api/dash/overview%2f", "/api/dash/./overview", "/api/dash/overview?x=1"]) {
+      const r = await app.request(p, { headers: {} });
+      expect([401, 404, 403, 308, 301]).toContain(r.status);
+      const t = await r.text();
+      expect(t).not.toContain("workspaces");
+      expect(t).not.toContain("headroom");
+    }
+    for (const m of ["POST", "PUT", "DELETE", "PATCH"]) {
+      const r = await app.request("/api/dash/overview", { method: m, headers: ADMIN });
+      expect(r.status).not.toBe(200);
+      expect(await r.text()).not.toContain("headroom");
+    }
+    const ok = await overview();
+    expect(ok.headers.get("set-cookie")).toBeNull();
+    const bearer = await app.request("/api/dash/overview", { headers: { authorization: "Bearer anything", ...ADMIN_AUTH } });
+    expect(bearer.status).toBe(401);
+  });
+  test("the pinned field list also covers workspaces, creation and snapshots (a new field must be added on purpose)", async () => {
+    const b = await (await overview()).json();
+    expect(Object.keys(b.workspaces).sort()).toEqual(["active", "cap", "creating", "headroom", "headroomPct", "running", "sleeping"]);
+    expect(Object.keys(b.creation).sort()).toEqual(["diskLow", "paused"]);
+    expect(Object.keys(b.snapshots).sort()).toEqual(["bytes", "files", "truncated"]);
+  });
+  test("a failed create leaves no per-id timing entry behind", async () => {
+    const real = driver.create.bind(driver);
+    (driver as { create: typeof driver.create }).create = async () => { throw new Error("boom"); };
+    try { expect((await create("leak")).status).toBe(500); } finally { (driver as { create: typeof driver.create }).create = real; }
+    expect(pendingBootTimings()).toBe(0);
   });
 });

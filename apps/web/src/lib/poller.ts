@@ -43,6 +43,8 @@ export interface PollerOptions {
   run: (signal: AbortSignal) => Promise<PollOutcome>;
   onOutcome?: (o: PollOutcome, failures: number) => void;
   baseMs?: number;
+  /** Extra wait after the FIRST ok result only: offsets this poller from a sibling on the same page (so two do not burst on one tick). */
+  phaseMs?: number;
   /** Seams for tests. */
   isHidden?: () => boolean;
   doc?: Pick<Document, "addEventListener" | "removeEventListener">;
@@ -61,6 +63,7 @@ export function startPoller(opts: PollerOptions): { stop: () => void; pollNow: (
   let failures = 0;
   let stopped = false;
   let running = false;
+  let phase = opts.phaseMs ?? 0;
 
   const schedule = (ms: number) => {
     if (stopped) return;
@@ -82,7 +85,8 @@ export function startPoller(opts: PollerOptions): { stop: () => void; pollNow: (
     opts.onOutcome?.(outcome, failures);
     const d = nextDelayMs(outcome, failures, baseMs);
     if (d === null) { stopped = true; cleanup(); return; }
-    schedule(d);
+    schedule(outcome.kind === "ok" ? d + phase : d);
+    if (outcome.kind === "ok") phase = 0;
   }
 
   const onVis = () => {

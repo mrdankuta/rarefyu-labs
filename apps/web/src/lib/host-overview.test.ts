@@ -57,3 +57,12 @@ describe("parseOverview", () => {
     expect(parseOverview({ workspaces: {} })).toBeNull();
   });
 });
+
+describe("unknown host figures show a dash, never 0 or NaN", () => {
+  test("null memory and disk", () => {
+    expect(formatBytes(null)).toBe("–");
+    expect(formatBytes(Number.NaN)).toBe("–");
+    expect(memLevel(null, null)).toBe("unknown");
+    expect(memLevel(null, 1000 * MB)).toBe("unknown");
+  });
+});

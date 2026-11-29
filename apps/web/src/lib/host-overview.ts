@@ -4,7 +4,7 @@ export interface Overview {
   generatedAt: string;
   workspaces: { creating: number; active: number; sleeping: number; running: number; cap: number; headroom: number; headroomPct: number };
   creation: { paused: boolean; diskLow: boolean };
-  host: { load: [number, number, number]; cpus: number; memAvailableBytes: number; memTotalBytes: number; freeDiskBytes: number; totalDiskBytes: number };
+  host: { load: [number, number, number]; cpus: number; memAvailableBytes: number | null; memTotalBytes: number | null; freeDiskBytes: number | null; totalDiskBytes: number | null };
   snapshots: { bytes: number; files: number; truncated: boolean };
   provisioning: { ok: number; failed: number; bootP50Ms: number | null; bootP95Ms: number | null; bootSamples: number; since: string };
   seats: { total: number; inUse: number; active: number; expired: number; revoked: number } | null;
@@ -49,8 +49,8 @@ export function loadLevel(load1: number, cpus: number): Level {
   const per = load1 / cpus;
   return per >= 1.5 ? "crit" : per >= 1 ? "warn" : "ok";
 }
-export function memLevel(available: number, total: number): Level {
-  if (!(total > 0)) return "unknown";
+export function memLevel(available: number | null, total: number | null): Level {
+  if (available === null || total === null || !(total > 0)) return "unknown";
   const pct = (available / total) * 100;
   return pct < 10 ? "crit" : pct < 20 ? "warn" : "ok";
 }

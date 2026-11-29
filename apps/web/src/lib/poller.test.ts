@@ -82,3 +82,19 @@ describe("startPoller", () => {
     expect(r.timers).toHaveLength(0);
   });
 });
+
+describe("startPoller: phase offset (two pollers on one page must not burst together)", () => {
+  test("the first ok result waits base + phase once, then the plain base", async () => {
+    const timers: number[] = [];
+    const fns: (() => void)[] = [];
+    const p = startPoller({
+      run: async () => ({ kind: "ok" }), phaseMs: 2500, isHidden: () => false, doc: { addEventListener() {}, removeEventListener() {} },
+      setTimer: (fn, ms) => { timers.push(ms); fns.push(fn); return timers.length; }, clearTimer: () => {},
+    });
+    await flush();
+    expect(timers).toEqual([7500]);
+    fns[0](); await flush();
+    expect(timers).toEqual([7500, 5000]);
+    p.stop();
+  });
+});

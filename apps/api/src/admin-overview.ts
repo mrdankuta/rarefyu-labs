@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { lstat, opendir } from "node:fs/promises";
 import { availableParallelism, loadavg } from "node:os";
 import { hostDisk } from "./disk-quota";
 import { percentileOf, provisionCounts, readyMs, startedAt } from "./metrics";
@@ -18,12 +18,13 @@ import { listSeats } from "./seats";
 export const SNAPSHOT_TTL_MS = 30_000;
 export const SEATS_TTL_MS = 10_000;
 export const SNAPSHOT_SCAN_MAX = 5000;
+export const SEATS_FAIL_TTL_MS = 5_000;
 
 export interface Overview {
   generatedAt: string;
   workspaces: { creating: number; active: number; sleeping: number; running: number; cap: number; headroom: number; headroomPct: number };
   creation: { paused: boolean; diskLow: boolean };
-  host: { load: [number, number, number]; cpus: number; memAvailableBytes: number; memTotalBytes: number; freeDiskBytes: number; totalDiskBytes: number };
+  host: { load: [number, number, number]; cpus: number; memAvailableBytes: number | null; memTotalBytes: number | null; freeDiskBytes: number | null; totalDiskBytes: number | null };
   snapshots: { bytes: number; files: number; truncated: boolean };
   provisioning: { ok: number; failed: number; bootP50Ms: number | null; bootP95Ms: number | null; bootSamples: number; since: string };
   /** null when the seat store is unreachable right now (the bar says "unavailable", not zero). */
@@ -41,14 +42,18 @@ export function readHost(read: (p: string) => string = (p) => readFileSync(p, "u
       load = [p[0] || 0, p[1] || 0, p[2] || 0];
     }
   } catch { /* unknown */ }
-  let memAvailableBytes = 0, memTotalBytes = 0;
+  let memAvailableBytes: number | null = null, memTotalBytes: number | null = null;
   try {
     const mem = read("/proc/meminfo");
-    const kb = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(mem)?.[1] ?? 0) * 1024;
+    // MemAvailable (what a new process can really get, caches included), never MemFree. Missing => unknown (null), not 0.
+    const kb = (k: string) => {
+      const m = new RegExp(`^${k}:\\s+(\\d+)`, "m").exec(mem);
+      return m ? Number(m[1]) * 1024 : null;
+    };
     memAvailableBytes = kb("MemAvailable");
     memTotalBytes = kb("MemTotal");
-  } catch { /* non-Linux dev machine: zeros, not an error */ }
-  let cpus = 0;
+  } catch { /* non-Linux dev machine or a restricted container: unknown (null), not an error */ }
+  let cpus = 0; // 0 = unknown
   try { cpus = availableParallelism(); } catch { /* unknown */ }
   return { load, cpus, memAvailableBytes, memTotalBytes };
 }
@@ -58,25 +63,34 @@ let snap: { at: number; v: Overview["snapshots"] } | null = null;
 let snapInflight: Promise<Overview["snapshots"]> | null = null;
 export const snapshotDir = () => process.env.SNAPSHOT_DIR ?? "/tmp/labs-snapshots";
 
+/**
+ * One flat pass over the snapshot dir (snapshots are `<id>.tar.gz` files, never nested). Async, so the event loop keeps
+ * serving requests; streamed with opendir, so a huge directory never becomes a huge array; capped at SNAPSHOT_SCAN_MAX
+ * entries; lstat, so a symlink (to a big file elsewhere, or back to the directory) is never followed or counted; and
+ * only regular files count, so sub-directories are ignored rather than descended into.
+ */
 async function scanSnapshots(): Promise<Overview["snapshots"]> {
   const dir = snapshotDir();
   let bytes = 0, files = 0, truncated = false;
   try {
-    const names = await readdir(dir);
-    for (const n of names) {
-      if (files >= SNAPSHOT_SCAN_MAX) { truncated = true; break; }
-      try {
-        const s = await stat(`${dir}/${n}`);
-        if (s.isFile()) { bytes += s.size; files++; }
-      } catch { /* deleted while scanning */ }
-    }
-  } catch { /* no directory yet: nothing stored */ }
+    const d = await opendir(dir);
+    try {
+      for await (const e of d) {
+        if (files >= SNAPSHOT_SCAN_MAX) { truncated = true; break; }
+        if (!e.isFile()) continue; // dirent type from readdir: no extra syscall, and a symlink is not a regular file here
+        try {
+          const s = await lstat(`${dir}/${e.name}`);
+          if (s.isFile()) { bytes += s.size; files++; }
+        } catch { /* deleted while scanning */ }
+      }
+    } finally { await d.close().catch(() => {}); }
+  } catch { /* no directory yet, not a directory, or unreadable: nothing known to be stored */ }
   return { bytes, files, truncated };
 }
 
 export async function snapshotUsage(now = Date.now()): Promise<Overview["snapshots"]> {
   if (snap && now - snap.at < SNAPSHOT_TTL_MS) return snap.v;
-  snapInflight ??= scanSnapshots().then((v) => { snap = { at: Date.now(), v }; return v; }).finally(() => { snapInflight = null; });
+  snapInflight ??= scanSnapshots().then((v) => { snap = { at: now, v }; return v; }).finally(() => { snapInflight = null; });
   return snapInflight;
 }
 
@@ -88,15 +102,15 @@ let seatFailAt = 0;
 
 async function seatRows(now = Date.now()): Promise<SeatRow[] | null> {
   if (seatCache && now - seatCache.at < SEATS_TTL_MS) return seatCache.rows;
-  if (!seatCache && now - seatFailAt < 5_000) return null; // do not hammer a down backend from every tab
+  if (now - seatFailAt < SEATS_FAIL_TTL_MS) return seatCache?.rows ?? null; // a down backend is asked once per window, not by every tab's poll
   seatInflight ??= listSeats()
     .then((l) => {
       const rows = l.map((s) => ({ id: s.id, status: s.status }));
-      seatCache = { at: Date.now(), rows };
+      seatCache = { at: now, rows };
       return rows;
     })
     .catch(() => {
-      seatFailAt = Date.now();
+      seatFailAt = now;
       return seatCache?.rows ?? null; // serve the last known figures rather than blank the bar
     })
     .finally(() => { seatInflight = null; });
@@ -137,7 +151,7 @@ export async function buildOverview(now = Date.now()): Promise<Overview> {
     generatedAt: new Date(now).toISOString(),
     workspaces: { creating, active, sleeping, running, cap, headroom, headroomPct: cap > 0 ? Math.round((headroom / cap) * 100) : 0 },
     creation: { paused: isCreationPaused(), diskLow: disk.low },
-    host: { ...readHost(), freeDiskBytes: disk.freeBytes ?? 0, totalDiskBytes: disk.totalBytes ?? 0 },
+    host: { ...readHost(), freeDiskBytes: disk.freeBytes, totalDiskBytes: disk.totalBytes },
     snapshots,
     provisioning: {
       ok: counts.ok, failed: counts.failed,

@@ -56,6 +56,7 @@
   }
 
   async function load() {
+    if (stopped) return;
     clearTimeout(timer);
     ctrl?.abort();
     const mine = ++seq;
@@ -103,12 +104,22 @@
 
   const onChanged = () => load();
 
+  // The page is signing out (admin:signing-out, +page.svelte): stop polling so a 401 racing the sign-out cannot win the redirect.
+  function onSigningOut() {
+    stopped = true;
+    clearTimeout(timer);
+    clearTimeout(debounce);
+    ctrl?.abort();
+  }
+
   onMount(() => {
     document.addEventListener("visibilitychange", onVisibility);
     document.addEventListener(ADMIN_CHANGED, onChanged); // an admin action (destroy) refetches: the table never edits itself
+    window.addEventListener("admin:signing-out", onSigningOut);
     load();
     return () => {
       document.removeEventListener(ADMIN_CHANGED, onChanged);
+      window.removeEventListener("admin:signing-out", onSigningOut);
       stopped = true;
       document.removeEventListener("visibilitychange", onVisibility);
       clearTimeout(timer);
