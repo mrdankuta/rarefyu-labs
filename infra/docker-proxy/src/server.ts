@@ -126,14 +126,14 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
       return res.ok ? await res.json() : null;
     } catch { return null; }
   };
-  const ownsLabel = (labels: unknown) => !!labels && typeof labels === "object" && typeof (labels as Record<string, unknown>)["rfy.workspace"] === "string";
+  const ownsLabel = (labels: unknown, label = "rfy.workspace") => !!labels && typeof labels === "object" && typeof (labels as Record<string, unknown>)[label] === "string";
   // Only hex ids are cached (immutable, and a positive answer stays true); names are asked every time because a name
   // can be freed and reused.
-  const lookup = async (key: string, path: string, labelsOf: (j: any) => unknown, cacheable: boolean): Promise<Owner> => {
+  const lookup = async (key: string, path: string, labelsOf: (j: any) => unknown, cacheable: boolean, label = "rfy.workspace"): Promise<Owner> => {
     if (cacheable && cache.has(key)) return "ours";
     const j = await getJson(path);
     if (j === "missing") return "missing";
-    if (!ownsLabel(labelsOf(j))) return "foreign";
+    if (!ownsLabel(labelsOf(j), label)) return "foreign";
     if (cacheable) cache.add(key);
     return "ours";
   };
@@ -142,6 +142,8 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
     container: (ref) => lookup(`c:${ref}`, `/containers/${ref}/json`, (j) => j?.Config?.Labels, isHex(ref)),
     network: (ref) => lookup(`n:${ref}`, `/networks/${ref}`, (j) => j?.Labels, isHex(ref)),
     volume: (name) => lookup(`v:${name}`, `/volumes/${name}`, (j) => j?.Labels, false),
+    sandboxContainer: (ref) => lookup(`sc:${ref}`, `/containers/${ref}/json`, (j) => j?.Config?.Labels, isHex(ref), "rfy.sandbox"),
+    sandboxVolume: (name) => lookup(`sv:${name}`, `/volumes/${name}`, (j) => j?.Labels, false, "rfy.sandbox"),
     async exec(id) {
       if (cache.has(`e:${id}`)) return true;
       const j = await getJson(`/exec/${id}/json`);

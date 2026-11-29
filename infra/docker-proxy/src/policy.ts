@@ -35,6 +35,9 @@ export interface Ownership {
   network(ref: string): Promise<Owner>;
   volume(name: string): Promise<Owner>;
   exec(id: string): Promise<boolean>;
+  /** Grading sandbox objects (#65): same question, but for the `rfy.sandbox` label. Workspace endpoints never accept these. */
+  sandboxContainer(ref: string): Promise<Owner>;
+  sandboxVolume(name: string): Promise<Owner>;
 }
 
 export type Decision =
@@ -42,6 +45,7 @@ export type Decision =
   | { ok: false; reason: string };
 
 export const LABEL = "rfy.workspace";
+export const SANDBOX_LABEL = "rfy.sandbox";
 const NAME = /^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/;
 const HEX = /^[0-9a-f]{12,64}$/;
 const BRIDGE = /^rfyws[0-9a-f]{10}$/;
@@ -57,7 +61,7 @@ export function needsBody(method: string, path: string): boolean {
 
 /** Does this endpoint legitimately hijack the connection (HTTP Upgrade)? */
 export function mayUpgrade(method: string, path: string): boolean {
-  return method === "POST" && /^\/exec\/[0-9a-f]{12,64}\/start$/.test(path);
+  return method === "POST" && (/^\/exec\/[0-9a-f]{12,64}\/start$/.test(path) || /^\/containers\/[^/]+\/attach$/.test(path));
 }
 
 function onlyKeys(q: URLSearchParams, allowed: string[]): string | null {
@@ -85,13 +89,13 @@ function checkFields(o: Record<string, unknown>, validators: Record<string, Chec
   return undefined;
 }
 
-function filterHasOurLabel(raw: string | null): boolean {
+function filterHasOurLabel(raw: string | null, label = LABEL): boolean {
   if (!raw) return false;
   let f: unknown;
   try { f = JSON.parse(raw); } catch { return false; }
   if (!isObj(f)) return false;
   const l = f.label;
-  const isOurs = (s: string) => s === LABEL || s.startsWith(`${LABEL}=`);
+  const isOurs = (s: string) => s === label || s.startsWith(`${label}=`);
   if (Array.isArray(l)) return l.some((s) => typeof s === "string" && isOurs(s));
   if (isObj(l)) return Object.keys(l).some(isOurs);
   return false;
@@ -263,6 +267,103 @@ async function ownedNetwork(ref: string, own: Ownership): Promise<boolean> {
   return HEX.test(ref) && (await own.network(ref)) === "ours";
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// GRADING SANDBOX (#65). A narrow, separate allow-list for exactly the docker calls apps/api/src/drivers/sandbox.ts
+// makes: one volume and two short-lived containers per grade. Everything here is keyed on the `rfy.sandbox` label and the
+// `rfy-grade-<16 hex>` names; workspace rules above are untouched, and a sandbox object is never reachable through a
+// workspace endpoint (no exec, no logs). If sandbox.ts changes shape, change it HERE and in the hardening tests too.
+//   loader: the ONLY root container the proxy ever allows. Root is allowed because it ingests the student's files into
+//           the throwaway volume with `lab-transfer put`; it has no caps, no network, a read-only rootfs and ONE mount.
+//   runner: the student's check. uid 1001, no caps, no network, read-only rootfs, the volume mounted :ro.
+// ---------------------------------------------------------------------------------------------------------------
+
+const SB_CONTAINER = /^rfy-grade-([0-9a-f]{16})-(load|run)$/;
+const SB_VOLUME = /^rfy-grade-([0-9a-f]{16})$/;
+const SB_LOADER_CMD = ["sh", "-c", "mkdir -p /sandbox/files /sandbox/check && exec lab-transfer /sandbox put ."];
+const SB_RUNNER_CMD = ["bash", "/sandbox/check/check"];
+const SB_RUNNER_ENV = new Set([
+  "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/tmp", "PORT=3000", "LANG=C.UTF-8",
+]);
+
+function checkSandboxVolumeCreate(body: unknown): Decision {
+  if (!isObj(body)) return deny("sandbox volume: body must be an object");
+  const m = typeof body.Name === "string" ? SB_VOLUME.exec(body.Name) : null;
+  if (!m) return deny("sandbox volume: name must be rfy-grade-<16 hex>");
+  const v: Record<string, Check> = {
+    Name: () => undefined,
+    Driver: (c) => (c === "local" || c === "" ? undefined : "local driver only"),
+    Labels: (c) => (isObj(c) && Object.keys(c).length === 1 && c[SANDBOX_LABEL] === m[1] ? undefined : `labels must be exactly ${SANDBOX_LABEL}=<id>`),
+  };
+  if (!("Labels" in body)) return deny("sandbox volume: label required");
+  const err = checkFields(body, v, "sandbox volume");
+  return err ? deny(err) : OK;
+}
+
+function checkSandboxContainerCreate(cfg: PolicyConfig, name: string, kind: "load" | "run", id: string, body: unknown): Decision {
+  if (!isObj(body)) return deny("sandbox create: body must be an object");
+  const loader = kind === "load";
+  const vol = `rfy-grade-${id}`;
+  const size = (re: RegExp) => (v: unknown) => (typeof v === "string" && re.test(v) ? undefined : "bad tmpfs");
+  const limit = (max: number): Check => (v) => (Number.isInteger(v) && (v as number) > 0 && (v as number) <= max ? undefined : "limit required");
+  const host: Record<string, Check> = {
+    // exactly one mount: the grade volume, writable for the loader only
+    Binds: (v) => (Array.isArray(v) && v.length === 1 && v[0] === (loader ? `${vol}:/sandbox` : `${vol}:/sandbox:ro`) ? undefined : "only the grade volume may be mounted (read-only for the check)"),
+    NetworkMode: (v) => (v === "none" ? undefined : "network must be none"),
+    Runtime: (v) => (v === cfg.runtime ? undefined : `runtime must be ${cfg.runtime}`),
+    CapDrop: (v) => (Array.isArray(v) && v.length === 1 && v[0] === "ALL" ? undefined : "must drop ALL"),
+    SecurityOpt: (v) => (Array.isArray(v) && v.length === 1 && ["no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"].includes(v[0] as string) ? undefined : "only no-new-privileges allowed"),
+    ReadonlyRootfs: (v) => (v === true ? undefined : "must be read-only"),
+    Tmpfs: (v) => (isObj(v) && Object.keys(v).length === 1 && "/tmp" in v
+      ? size(loader ? /^rw,nosuid,nodev,size=\d{1,4}[kmg]$/ : /^rw,exec,nosuid,nodev,size=\d{1,4}[kmg]$/)(v["/tmp"]) : "only /tmp"),
+    Memory: limit(Math.min(cfg.maxMemory, 4 * 1024 ** 3)),
+    MemorySwap: (v) => (isObj(body.HostConfig) && v === (body.HostConfig as Record<string, unknown>).Memory ? undefined : "swap must equal memory"),
+    NanoCpus: limit(cfg.maxNanoCpus),
+    PidsLimit: limit(Math.min(cfg.maxPids, 1024)),
+    LogConfig: (v) => (isObj(v) && v.Type === "none" && isEmpty(v.Config) ? undefined : "log driver must be none"),
+    CgroupnsMode: (v) => (v === "" || v === "private" ? undefined : "no host cgroup namespace"),
+    RestartPolicy: (v) => (isObj(v) && (v.Name === "no" || v.Name === "" || v.Name === undefined) && !v.MaximumRetryCount ? undefined : "no restart policy"),
+    MemorySwappiness: (v) => (v === -1 || v === 0 || v === null ? undefined : "no"),
+    ConsoleSize: (v) => (Array.isArray(v) && v.every((n) => n === 0) ? undefined : "no"),
+    MaskedPaths: (v) => (v === null ? undefined : "must be unset"),
+    ReadonlyPaths: (v) => (v === null ? undefined : "must be unset"),
+    Ulimits: (v) => (isEmpty(v) || !loader && Array.isArray(v) && v.length <= 2 && v.every((u) => isObj(u) && (u.Name === "nofile" || u.Name === "core") && Number.isInteger(u.Soft) && Number.isInteger(u.Hard) && (u.Soft as number) <= 1024 && (u.Hard as number) <= 1024)
+      ? undefined : "only nofile/core ulimits on the check"),
+  };
+  const hc = body.HostConfig;
+  if (!isObj(hc)) return deny("sandbox create: HostConfig required");
+  for (const need of ["Binds", "NetworkMode", "Runtime", "CapDrop", "SecurityOpt", "ReadonlyRootfs", "Tmpfs", "Memory", "MemorySwap", "NanoCpus", "PidsLimit", "LogConfig"]) {
+    if (!(need in hc)) return deny(`sandbox create: HostConfig.${need} is required`);
+  }
+  const yes: Check = (v) => (v === true ? undefined : "must be true");
+  const top: Record<string, Check> = {
+    Image: (v) => (v === cfg.image ? undefined : "image not allowed"),
+    // root ONLY for the loader shape; the check is never root
+    User: (v) => (v === (loader ? "0:0" : cfg.user) ? undefined : `user must be ${loader ? "0:0" : cfg.user}`),
+    Cmd: (v) => (JSON.stringify(v) === JSON.stringify(loader ? SB_LOADER_CMD : SB_RUNNER_CMD) ? undefined : "command not allowed"),
+    Labels: (v) => (isObj(v) && Object.keys(v).length === 1 && v[SANDBOX_LABEL] === id ? undefined : `labels must be exactly ${SANDBOX_LABEL}=<id>`),
+    HostConfig: (v) => (isObj(v) ? checkFields(v, host, "HostConfig") : "bad HostConfig"),
+    AttachStdout: yes,
+    AttachStderr: yes,
+    NetworkingConfig: (v) => {
+      if (!isObj(v)) return "bad";
+      const ep = v.EndpointsConfig;
+      const rest = Object.entries(v).filter(([k]) => k !== "EndpointsConfig");
+      if (!isEmpty(Object.fromEntries(rest))) return "bad";
+      return isEmpty(ep) || (isObj(ep) && Object.keys(ep).every((k) => k === "none") && Object.values(ep).every(isEmpty)) ? undefined : "no endpoints";
+    },
+  };
+  if (loader) { top.OpenStdin = yes; top.StdinOnce = yes; top.AttachStdin = yes; }
+  else {
+    top.Hostname = (v) => (v === "sandbox" ? undefined : "hostname must be sandbox");
+    top.WorkingDir = (v) => (v === "/sandbox/files" ? undefined : "bad working dir");
+    top.StopTimeout = (v) => (v === 1 ? undefined : "bad stop timeout");
+    top.Env = (v) => (Array.isArray(v) && v.length <= 5 && v.every((e) => typeof e === "string" && (SB_RUNNER_ENV.has(e))) ? undefined : "env not allowed");
+  }
+  void name;
+  const err = checkFields(body, top, "sandbox create");
+  return err ? deny(err) : OK;
+}
+
 /** Decide one request. Never throws on malformed input: returns a denial. */
 export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise<Decision> {
   const { method, path: p, query: q } = r;
@@ -272,6 +373,10 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
   // --- engine info ---
   if (p === "/_ping" && (method === "GET" || method === "HEAD")) return only([]) ?? OK;
   if ((p === "/info" || p === "/version") && method === "GET") return only([]) ?? OK;
+
+  // --- grading sandbox (#65) ---
+  const sb = await decideSandbox(cfg, own, r, seg);
+  if (sb) return sb;
 
   // --- containers ---
   if (seg[0] === "containers") {
@@ -337,4 +442,53 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
   }
 
   return deny(`${method} ${p} is not allowed`);
+}
+
+/** Grading-sandbox requests only; null = not a sandbox request, fall through to the workspace rules. */
+async function decideSandbox(cfg: PolicyConfig, own: Ownership, r: Req, seg: string[]): Promise<Decision | null> {
+  const { method, query: q } = r;
+  const only = (keys: string[]) => { const bad = onlyKeys(q, keys); return bad ? deny(`query ${bad} not allowed`) : null; };
+  if (seg[0] === "containers" && seg.length === 2 && seg[1] === "create" && method === "POST") {
+    const name = q.get("name") ?? "";
+    const m = SB_CONTAINER.exec(name);
+    if (!m) return null; // a workspace create (or garbage): the workspace rules decide
+    return only(["name"]) ?? checkSandboxContainerCreate(cfg, name, m[2] as "load" | "run", m[1]!, r.body);
+  }
+  if (seg[0] === "volumes" && seg.length === 2 && seg[1] === "create" && method === "POST") {
+    const n = (r.body as { Name?: unknown } | undefined)?.Name;
+    if (typeof n !== "string" || !n.startsWith("rfy-grade-")) return null;
+    return only([]) ?? checkSandboxVolumeCreate(r.body);
+  }
+  if (seg[0] === "containers" && seg.length === 2 && seg[1] === "json" && method === "GET" && filterHasOurLabel(q.get("filters"), SANDBOX_LABEL)) {
+    return only(["all", "filters"]) ?? OK;
+  }
+  if (seg[0] === "volumes" && seg.length === 1 && method === "GET" && filterHasOurLabel(q.get("filters"), SANDBOX_LABEL)) {
+    return only(["filters"]) ?? OK;
+  }
+  if (seg[0] === "volumes" && seg.length === 2 && seg[1] !== "create" && SB_VOLUME.test(seg[1]!)) {
+    if (method !== "GET" && method !== "DELETE") return null;
+    const e = only(method === "DELETE" ? ["force"] : []); if (e) return e;
+    return (await own.sandboxVolume(seg[1]!)) !== "foreign" ? OK : deny("not a sandbox volume");
+  }
+  if (seg[0] === "containers" && seg.length >= 2 && seg[1] !== "create" && seg[1] !== "json") {
+    const ref = seg[1]!;
+    const isName = SB_CONTAINER.test(ref);
+    if (!isName && !/^[0-9a-f]{12,64}$/.test(ref)) return null;
+    const act = seg[2];
+    let base: Decision | null = null;
+    let upgrade = false;
+    if (seg.length === 2 && method === "DELETE") base = only(["force", "v"]) ?? OK;
+    else if (seg.length === 3 && act === "json" && method === "GET") base = only([]) ?? OK;
+    else if (seg.length === 3 && act === "start" && method === "POST") base = only([]) ?? OK;
+    else if (seg.length === 3 && act === "wait" && method === "POST") base = only(["condition"]) ?? OK;
+    else if (seg.length === 3 && act === "kill" && method === "POST") base = only(["signal"]) ?? OK;
+    else if (seg.length === 3 && act === "attach" && method === "POST") { base = only(["stream", "stdin", "stdout", "stderr"]) ?? OK; upgrade = true; }
+    if (!base) return null; // not a sandbox verb (exec, logs, stop ...): workspace rules (which need the workspace label)
+    if (!base.ok) return base;
+    // Sandbox rules apply only to sandbox-labelled containers; anything else falls to the workspace rules.
+    const o = await own.sandboxContainer(ref);
+    if (o === "ours" || (isName && o === "missing")) return upgrade ? { ok: true, upgrade: true } : OK;
+    return null;
+  }
+  return null;
 }
