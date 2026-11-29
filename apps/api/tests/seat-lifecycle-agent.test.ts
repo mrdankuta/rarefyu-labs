@@ -38,7 +38,7 @@ const post = (path: string, body: unknown, headers: Record<string, string> = {})
 const sidOf = (res: Response) => /rfy_sid=([\w-]+)/.exec(res.headers.get("set-cookie") ?? "")?.[1] ?? "";
 async function seatWorkspace(ip: string) {
   const s = (await (await post("/api/admin/seats", { seats: [{ label: "a", key: "sk-agent-seat-key-1" }] }, admin)).json()).seats[0];
-  const res = await post("/api/playgrounds", { seatCode: s.code }, { "x-forwarded-for": ip });
+  const res = await post("/api/playgrounds", { seatCode: s.code }, { "x-real-client-ip": ip });
   const id = (await res.json()).id as string;
   const sid = sidOf(res);
   expect((await app.request(`/api/playgrounds/${id}/agent`, { method: "POST", headers: { cookie: `rfy_sid=${sid}` } })).status).toBe(200);
@@ -70,7 +70,7 @@ d("open agent connections end with the seat", () => {
       });
       const wsClosed = new Promise<boolean>((r) => { ws.onclose = () => r(true); setTimeout(() => r(false), 5000); });
       if (how === "revoke") await app.request(`/api/admin/seats/${s.id}`, { method: "DELETE", headers: admin });
-      else await post("/api/playgrounds", { seatCode: s.code }, { "x-forwarded-for": "198.51.100.78" });
+      else await post("/api/playgrounds", { seatCode: s.code }, { "x-real-client-ip": "198.51.100.78" });
       expect(await endsWithin(sse, 5000)).toBe(true);
       expect(await wsClosed).toBe(true);
       await driver.destroy(id).catch(() => {});

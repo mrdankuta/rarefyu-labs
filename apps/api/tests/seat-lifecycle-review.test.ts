@@ -73,8 +73,8 @@ const hit = (id: string, [method, path, body]: (typeof ROUTES)[number], headers:
 describe("no route keeps working for the old device or the ended seat", () => {
   test("rotated-away device: 403 on every route family, with no 2xx anywhere", async () => {
     const s = await newSeat();
-    const laptop = await claim(s.code, { "x-forwarded-for": "198.51.100.1" });
-    const phone = await claim(s.code, { "x-forwarded-for": "198.51.100.2" });
+    const laptop = await claim(s.code, { "x-real-client-ip": "198.51.100.1" });
+    const phone = await claim(s.code, { "x-real-client-ip": "198.51.100.2" });
     expect(phone.pg.id).toBe(laptop.pg.id);
     for (const r of ROUTES) {
       const res = await hit(laptop.pg.id, r, as(laptop.sid));
@@ -109,9 +109,9 @@ describe("no route keeps working for the old device or the ended seat", () => {
 
   test("a third device rotates the second; the first and second are both out", async () => {
     const s = await newSeat();
-    const a = await claim(s.code, { "x-forwarded-for": "198.51.100.1" });
-    const b = await claim(s.code, { "x-forwarded-for": "198.51.100.2" });
-    const c = await claim(s.code, { "x-forwarded-for": "198.51.100.3" });
+    const a = await claim(s.code, { "x-real-client-ip": "198.51.100.1" });
+    const b = await claim(s.code, { "x-real-client-ip": "198.51.100.2" });
+    const c = await claim(s.code, { "x-real-client-ip": "198.51.100.3" });
     const st = async (x: { sid: string }) => (await hit(a.pg.id, ["GET", "files"], as(x.sid))).status;
     expect([await st(a), await st(b), await st(c)]).toEqual([403, 403, 200]);
     // the first device can come back by re-entering the code (last claim wins) and then the third is out
@@ -124,13 +124,13 @@ describe("no route keeps working for the old device or the ended seat", () => {
     const dev = Bun.serve({ port: 0, fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("app")), websocket: { message(ws, m) { ws.send(m); } } });
     try {
       const s = await newSeat();
-      const laptop = await claim(s.code, { "x-forwarded-for": "198.51.100.1" });
+      const laptop = await claim(s.code, { "x-real-client-ip": "198.51.100.1" });
       const pv = await (await app.request(`/api/playgrounds/${laptop.pg.id}/preview?port=${dev.port}`, { headers: as(laptop.sid) })).json();
       const url = `ws://localhost:${api.port}${pv.url}hmr`;
       const ws = await openWs(url, laptop.sid);
       expect(ws).not.toBeNull();
       const gone = closed(ws!);
-      await claim(s.code, { "x-forwarded-for": "198.51.100.2" });
+      await claim(s.code, { "x-real-client-ip": "198.51.100.2" });
       expect(await gone).toBe(true);
       expect(await openWs(url, laptop.sid)).toBeNull(); // the old signed link cannot reopen it
       await driver.destroy(laptop.pg.id);
@@ -153,7 +153,7 @@ describe("a socket that was admitted a moment before the seat ended must not sur
   test("trackConn for a session id that is no longer the seat's owner closes at once", async () => {
     const s = await newSeat();
     const { pg, sid } = await claim(s.code);
-    await claim(s.code, { "x-forwarded-for": "198.51.100.9" }); // rotates
+    await claim(s.code, { "x-real-client-ip": "198.51.100.9" }); // rotates
     let stale = false, fine = false;
     trackConn(pg.id, () => { stale = true; }, sid);
     expect(stale).toBe(true);

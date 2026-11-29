@@ -243,7 +243,7 @@ describe("admin listing masks codes and never lists keys", () => {
 describe("reclaim rotation", () => {
   test("a second claim moves the seat: the old device is cut off everywhere, the new one lands in the same workspace", async () => {
     const s = await newSeat();
-    const laptop = await claim(s.code, { "x-forwarded-for": "198.51.100.1" });
+    const laptop = await claim(s.code, { "x-real-client-ip": "198.51.100.1" });
     const id = laptop.pg.id;
     await app.request(`/api/playgrounds/${id}/files/content`, { method: "PUT", headers: { ...json, ...as(laptop.sid) }, body: JSON.stringify({ path: "work.txt", content: "my work" }) });
     const { token: oldToken } = await previewFor(id, laptop.sid);
@@ -251,7 +251,7 @@ describe("reclaim rotation", () => {
     const oldWs = (await openWs(id, laptop.sid))!;
     const oldWsClosed = closed(oldWs);
 
-    const phone = await claim(s.code, { "x-forwarded-for": "198.51.100.2" });
+    const phone = await claim(s.code, { "x-real-client-ip": "198.51.100.2" });
     expect(phone.res.status).toBe(200);
     expect(phone.pg.id).toBe(id);
     expect(phone.pg.resumed).toBe(true);
@@ -307,7 +307,7 @@ describe("reclaim rotation", () => {
   test("two devices claiming at once: the last claim wins, deterministically, and exactly one cookie works", async () => {
     const s = await newSeat();
     const first = await claim(s.code);
-    const [a, b] = await Promise.all([claim(s.code, { "x-forwarded-for": "198.51.100.10" }), claim(s.code, { "x-forwarded-for": "198.51.100.11" })]);
+    const [a, b] = await Promise.all([claim(s.code, { "x-real-client-ip": "198.51.100.10" }), claim(s.code, { "x-real-client-ip": "198.51.100.11" })]);
     const results = await Promise.all([a, b].map(async (x) => (await files(first.pg.id, x.sid)).status));
     expect(results.filter((x) => x === 200)).toHaveLength(1);
     expect((await files(first.pg.id, first.sid)).status).toBe(403);
