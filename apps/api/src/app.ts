@@ -90,6 +90,7 @@ import { decideCall, getAudit as getAgentAudit, getPending, redact, submitRun } 
 import { SandboxInputError, SandboxUnavailableError } from "./drivers/sandbox";
 import { GRADING_DISABLED_CODE, GradingBusyError, GradingCancelledError, GradingInProgressError, getGrade, gradingEnabled, getSubmission, gradeWorkspace } from "./grading";
 import { noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisionStart, renderMetrics } from "./metrics";
+import { adminWorkspaceDetail } from "./admin-workspace-detail";
 
 /** Slice-1 stub store. Slice 2 replaces with Postgres + quota checks. */
 const sessions = new Map<string, unknown>();
@@ -1008,6 +1009,11 @@ app.get(`${DASHBOARD_API_PREFIX}workspaces`, async (c) => {
     if (e instanceof BadQuery) return c.json({ error: e.message, code: "bad_query" }, 400);
     throw e;
   }
+});
+/** One workspace in detail (#75): the row, live container stats (on demand, optional), checks, redacted agent audit tail. Metadata only. */
+app.get(`${DASHBOARD_API_PREFIX}workspaces/:id`, async (c) => {
+  const d = await adminWorkspaceDetail(c.req.param("id"));
+  return d ? c.json(d) : c.json({ error: "no such workspace", code: "not_found" }, 404);
 });
 /** Who am I: the admin shell shows this identity. Safe fields only. */
 app.get(`${DASHBOARD_API_PREFIX}me`, (c) => {

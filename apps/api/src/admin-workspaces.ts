@@ -168,6 +168,20 @@ function project(rec: PlaygroundRecord, endedAt: number | null, now: number, ema
   };
 }
 
+/** One workspace through the SAME projection as the table rows (#75 detail), live or ended; null when this API never held the id. */
+export async function projectAdminWorkspace(id: string, now = Date.now()): Promise<{ workspace: AdminWorkspace; ended: boolean; rec: PlaygroundRecord } | null> {
+  let rec = getPlayground(id);
+  let endedAt: number | null = null;
+  if (!rec || rec.status === "destroyed") {
+    const e = listEnded().find((x) => x.rec.id === id);
+    if (!e) return null;
+    rec = e.rec;
+    endedAt = e.endedAt;
+  }
+  const [emails, labels] = await Promise.all([emailsFor(rec.userId ? [rec.userId] : [], now), rec.seatId ? seatLabels(now) : Promise.resolve(new Map<string, string>())]);
+  return { workspace: project(rec, endedAt, now, emails, labels), ended: endedAt !== null, rec };
+}
+
 export class BadQuery extends Error {}
 
 function intParam(v: string | null, name: string, def: number, min: number, max: number): number {

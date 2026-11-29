@@ -259,6 +259,11 @@ export async function gradeSubmission(submissionId: string, signal?: AbortSignal
   return grade;
 }
 
+/** Newest first. Metadata only is for callers to pick: the Submission itself holds no source, the Grade holds a log (never read it for admin views). */
+export function submissionsOf(sessionId: string): Submission[] {
+  return [...submissions.values()].filter((s) => s.sessionId === sessionId).sort((a, b) => (a.at < b.at ? 1 : -1));
+}
+
 export function getSubmission(id: string) {
   return submissions.get(id);
 }

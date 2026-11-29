@@ -53,6 +53,12 @@ export const previewActive = (id: string, now = Date.now()) => {
   return !!s && now - s.at < PREVIEW_SEEN_MS && (s.state === "ready" || s.state === "starting");
 };
 
+/** The last state this API saw for a workspace's preview and how long ago (admin detail, #75): honest "last seen", not a probe. */
+export const previewSeen = (id: string, now = Date.now()): { state: PreviewState["state"]; agoSec: number } | null => {
+  const s = lastState.get(id);
+  return s ? { state: s.state, agoSec: Math.max(0, Math.round((now - s.at) / 1000)) } : null;
+};
+
 async function serving(d: ExecDriver, id: string, port: number): Promise<boolean> {
   try {
     const a = await d.address(id, port);
