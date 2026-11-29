@@ -43,7 +43,11 @@ If the person is also in `ADMIN_EMAILS` (and verified), revoking the role is not
 Work from the box; nothing here needs an admin session.
 
 - **Wrong password / forgot it:** re-run `create-admin.ts` with the same email: it sets a new password (and re-asserts role and verified email).
-- **429 on sign-in** ("Too many requests"): failed sign-ins spend two buckets, per client IP (10 burst, 6/min) and per account email from any IP (20 burst, 12/min). The buckets are in API memory, so `$DC restart api` clears them (the buckets are the only thing reset; do it outside a live class if you can, since it briefly interrupts the API). A correct password is also refused while a bucket is empty, by design. Wait the `Retry-After` seconds if you can.
+- **429 on sign-in** ("Too many attempts"): failed sign-ins spend two buckets, per client IP (10 burst, 6/min) and per account email from any IP (20 burst, 12/min); a correct password is also refused while a bucket is empty, by design. Who is affected: only *new* sign-ins; an admin who is already signed in keeps working (the dashboard buckets are separate), and `ADMIN_TOKEN` scripts keep working. How long: a bucket refills one attempt every 5-10 s, so if the guessing stops, sign-in works again within seconds (`Retry-After` says how long). **If someone keeps guessing** at your email (more than 12 wrong attempts a minute) or sits on your school's NAT (more than 6/min), sign-in stays refused for as long as they do. Recovery, in order:
+  1. `$DC restart api` clears the buckets (they live in API memory; it briefly interrupts the API, so do it outside a live class): that gives you 10-20 attempts, enough to sign in once. Sign in at once; the session then keeps working while the spray continues.
+  2. Stop the spray at its source: in Cloudflare (Security > Events shows the offending IPs) block the IP or add a rate-limiting rule on `/api/auth/sign-in/*`. See section 4.
+  3. Or raise the budget for the incident: `RATE_AUTH_FAIL_ACCOUNT_BURST=200` (and `RATE_AUTH_FAIL_BURST` for a shared NAT) in `.env`, `$DC up -d api`; lower it again afterwards.
+  Nothing locks the account itself: there is no lock-out state in the database to clear.
 - **No admin account at all:** `create-admin.ts` as above; it needs only shell access and `POSTGRES_URL`/`BETTER_AUTH_SECRET` from the container.
 - **Only scripts needed (kill switch, pause, seats, reconcile):** the operator token still works on `/api/admin/*`: `curl -H "Authorization: Bearer $ADMIN_TOKEN" -X POST https://<host>/api/admin/creation -H 'content-type: application/json' -d '{"paused":true}'`. It is **not** accepted by the dashboard (`/admin`, `/api/dash/*`): the dashboard is for people with accounts.
 - **Auth tables missing** (sign-in answers 503 `auth_unavailable`, `/admin` says unavailable): run the migration (section 1, step 2).
@@ -74,9 +78,14 @@ State is per API process and lost on restart. The `/admin` page itself is served
 
 ## 6. What the dashboard shows, and does not
 
-It is **metadata only**. It shows: host overview (workspace count against the cap, creation paused or not, load, memory, disk, provisioning outcomes, seat counts), and per workspace the id, owner (anonymous owners as a truncated id), seat *label*, lesson, status, age, expiry, idle time, last activity, resource use, check attempts and outcomes, preview/agent activity, and the *redacted* agent audit tail.
+The rule is **metadata only**: the admin surfaces describe the lab (who/what/when/how much), never what a student wrote or said. What the API returns **today** (check it against the code, not this paragraph, once #72-#77 land):
 
-It **never** shows or returns: seat codes or class codes, model/seat keys, owner keys, session cookies, file contents, terminal content, agent conversations, or the source code of submissions. Any future content inspection must require a typed reason, be audited and notify the student (#70 story 40); it does not exist today.
+- `GET /api/dash/me` (session only): `id`, `email`, `role`, `via` of the signed-in admin. Nothing else exists under `/api/dash/*` yet.
+- `GET /api/admin/workspaces` (operator token): host disk (free/total bytes and percent, thresholds), the per-workspace quota, and per live workspace `id`, `status`, `track`, `createdAt`, `expiresAt`, measured `usedMb`, `measuredAt`, `over`, `hardBreached`, `softMb`. No owner, no seat, no files.
+- `GET /api/admin/seats` (operator token): per seat `id`, a **masked** `code` (`ab••-••••`), `label`, `createdAt`, `expiresAt`, `revokedAt`, `status`, `batch`, `workspaceId`. Model/seat keys are never returned.
+- The one place a full class code leaves the API is the `201` answer of `POST /api/admin/seats`, once, to the operator who just issued it.
+
+It **never** returns: model/seat keys, owner keys, session cookies or password hashes, file contents, terminal content, agent conversations, or the source of submissions. The dashboard tickets (#72-#77) add the host overview, the per-workspace table and the redacted agent audit tail under this same rule. Any future content inspection must require a typed reason, be audited and notify the student (#70 story 40); it does not exist today.
 
 ## 7. Who did it: the actor model
 
