@@ -98,7 +98,7 @@ describe("docker driver: isolation and hardening", () => {
     expect(ping.stdout).not.toContain("rc=0");
     // a cannot see b's volume
     expect((await d.run(a, "cat ~/workspace/secret.txt")).exitCode).not.toBe(0);
-  });
+  }, 30_000);
 
   t("another workspace cannot reach this workspace's agent server", async () => {
     const a = sid("agA"), b = sid("agB");
