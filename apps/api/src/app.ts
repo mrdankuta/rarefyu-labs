@@ -15,6 +15,7 @@ import {
   CAPACITY_RETRY_SEC,
   liveSessionFor,
   nukePlaygrounds,
+  sidIsMinted,
   isCreationPaused,
   setCreationPaused,
   snapshotRetentionUntil,
@@ -108,18 +109,27 @@ function clientIp(c: { req: { header: (h: string) => string | undefined } }) {
   return c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1";
 }
 
-/** Anonymous identity cookie: x-session-key header (tests/tools) or the rfy_sid cookie. */
+/**
+ * Anonymous identity: the server-issued rfy_sid cookie. The x-session-key header is a dev/test convenience and is
+ * honoured ONLY when ownership is not enforced (ENFORCE_OWNERSHIP=0); in production it is never an identity channel.
+ */
 function cookieOf(c: { req: { header: (h: string) => string | undefined } }): string {
   const h = c.req.header("x-session-key");
-  if (h) return h;
+  if (h && process.env.ENFORCE_OWNERSHIP === "0") return h;
   const m = /(?:^|;\s*)rfy_sid=([\w-]+)/.exec(c.req.header("cookie") ?? "");
   return m?.[1] ?? "";
+}
+
+/** Session ids are minted by the server: when ownership is enforced, an id no workspace was created under is not an identity. */
+function mintedCookieOf(c: Parameters<typeof cookieOf>[0]): string {
+  const k = cookieOf(c);
+  return process.env.ENFORCE_OWNERSHIP === "0" || sidIsMinted(k) ? k : "";
 }
 
 /** Who is calling: signed-in users own by user id, everyone else by IP + server-issued cookie. */
 async function callerOf(c: Parameters<typeof cookieOf>[0]) {
   const userId = await resolveUser(c);
-  const cookie = cookieOf(c);
+  const cookie = mintedCookieOf(c);
   const ownerKey = userId ? `user:${userId}` : identityKey(clientIp(c), cookie);
   return { userId, cookie, ownerKey };
 }

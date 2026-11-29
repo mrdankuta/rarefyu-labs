@@ -95,6 +95,13 @@ export const cookieOfKey = (ownerKey: string) => {
   return i < 0 ? "anon" : ownerKey.slice(i + 2) || "anon";
 };
 
+/** True when the server itself minted this session id: some workspace record is owned under it. */
+export function sidIsMinted(sid: string): boolean {
+  if (!sid) return false;
+  for (const p of playgrounds.values()) if (cookieOfKey(p.ownerKey) === sid) return true;
+  return false;
+}
+
 /** Throws a coded error if one more workspace may not be created now (pause, per-owner, per-IP, global). */
 export function assertCapacity(ownerKey: string, extraRunning = 0) {
   if (creationPaused) throw capErr("new playgrounds are temporarily paused", 503, "paused");

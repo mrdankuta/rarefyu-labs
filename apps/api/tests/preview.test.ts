@@ -78,11 +78,17 @@ describe("preview proxy", () => {
 
   test("another user cannot mint a preview for my workspace", async () => {
     process.env.ENFORCE_OWNERSHIP = "1";
-    const id = await newPg();
-    expect((await preview(id, PORT, OTHER)).status).toBe(403);
-    expect((await preview(id, PORT, OWNER)).status).toBe(200);
-    process.env.ENFORCE_OWNERSHIP = "0";
-    await driver.destroy(id);
+    try {
+      // enforced mode identifies by the server-issued cookie, not the x-session-key tool header
+      const r = await app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": OWNER["x-forwarded-for"] }, body: "{}" });
+      const id = (await r.json()).id;
+      const mine = { cookie: `rfy_sid=${/rfy_sid=([\w-]+)/.exec(r.headers.get("set-cookie") ?? "")![1]}` };
+      expect((await preview(id, PORT, { cookie: "rfy_sid=pv-other" } as never)).status).toBe(403);
+      expect((await preview(id, PORT, mine as never)).status).toBe(200);
+      await driver.destroy(id);
+    } finally {
+      process.env.ENFORCE_OWNERSHIP = "0";
+    }
   });
 
   test("links die with the workspace", async () => {
