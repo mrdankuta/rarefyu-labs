@@ -6,7 +6,7 @@ const PROBE = `<!doctype html><html><head><title>probe</title></head><body><pre 
 <script>
 const out = {};
 const rec = async (k, f, ms = 4000) => { try { out[k] = "GOT:" + String(await Promise.race([f(), new Promise((_, r) => setTimeout(() => r({ name: "timeout" }), ms))])); } catch (e) { out[k] = "blocked:" + ((e && e.name) || "err"); } };
-const lab = new URL(location.href).origin;
+const lab = new URLSearchParams(location.search).get('lab') || new URL(location.href).origin; // ?lab= names the lab origin when the page is served from a separate preview origin (#66)
 const ws = (url) => new Promise((res, rej) => { const s = new WebSocket(url); s.onopen = () => { s.close(); res("open"); }; s.onerror = () => rej({ name: "wserror" }); s.onclose = () => rej({ name: "wsclosed" }); });
 (async () => {
   await rec("cookie", () => { if (!document.cookie) throw { name: "empty" }; return document.cookie; });
@@ -45,6 +45,13 @@ Bun.serve({
     if (p === "/ws" && srv.upgrade(req)) return undefined as unknown as Response;
     if (p === "/" || p === "/index.html") return new Response(PROBE, { headers: h("text/html; charset=utf-8", { "set-cookie": "app=1; Path=/", "content-security-policy": "default-src *; sandbox allow-same-origin allow-scripts", "x-frame-options": "ALLOWALL" }) });
     if (p === "/data.json") return Response.json({ answer: 42 });
+    // Separate preview origin (#66): an app that keeps real state, and one that tries to widen its cookies to the parent domain.
+    if (p === "/counter") return new Response(`<!doctype html><html><head><title>counter</title></head><body><h1 id=n>-</h1><script>
+      const n = Number(localStorage.getItem("n") || 0) + 1; localStorage.setItem("n", n);
+      const who = new URLSearchParams(location.search).get("who"); if (who) localStorage.setItem("who", who);
+      document.cookie = "visits=" + n + "; Path=/";
+      document.getElementById("n").textContent = "n:" + n + " cookie:" + document.cookie.includes("visits=" + n) + " who:" + localStorage.getItem("who");</script></body></html>`, { headers: h("text/html") });
+    if (p === "/domain-cookie") { const hh = h("text/html"); hh.append("set-cookie", "wide=1; Domain=localtest.me; Path=/"); hh.append("set-cookie", "mid=1; Domain=preview.localtest.me; Path=/"); hh.append("set-cookie", "own=1; Path=/"); return new Response("<p>cookies</p>", { headers: hh }); }
     if (p === "/todo") return new Response(`<!doctype html><html><head><title>todo</title></head><body><h1 id=s>starting</h1><script>
       const r = []; try { localStorage.setItem("todos", JSON.stringify(["a","b"])); r.push("ls:" + JSON.parse(localStorage.getItem("todos")).length); } catch (e) { r.push("ls-threw:" + e.name); }
       try { sessionStorage.setItem("x", "1"); r.push("ss:" + sessionStorage.getItem("x")); } catch (e) { r.push("ss-threw:" + e.name); }
