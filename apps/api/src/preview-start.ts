@@ -44,9 +44,14 @@ export function startCommand(kind: PreviewKind, port: number, bind: string, scri
 interface Started { at: number; kind: PreviewKind }
 const started = new Map<string, Started>();
 /** Last state this API saw for a workspace's preview: the admin table shows "preview active" from it without probing anything. */
-const lastState = new Map<string, PreviewState["state"]>();
+const lastState = new Map<string, { state: PreviewState["state"]; at: number }>();
 export function forgetPreview(id: string) { started.delete(id); lastState.delete(id); }
-export const previewActive = (id: string) => { const s = lastState.get(id); return s === "ready" || s === "starting"; };
+/** "Seen ready/starting" within the last few minutes. Not a probe: an old answer must not read as live. */
+export const PREVIEW_SEEN_MS = 5 * 60_000;
+export const previewActive = (id: string, now = Date.now()) => {
+  const s = lastState.get(id);
+  return !!s && now - s.at < PREVIEW_SEEN_MS && (s.state === "ready" || s.state === "starting");
+};
 
 async function serving(d: ExecDriver, id: string, port: number): Promise<boolean> {
   try {
@@ -57,7 +62,8 @@ async function serving(d: ExecDriver, id: string, port: number): Promise<boolean
 
 export async function ensurePreview(id: string, opts: { retry?: boolean; driver?: ExecDriver; now?: number } = {}): Promise<PreviewState> {
   const st = await ensurePreviewOnce(id, opts);
-  lastState.set(id, st.state);
+  if (lastState.size >= 2000) lastState.delete(lastState.keys().next().value as string); // bounded: oldest answer goes first
+  lastState.set(id, { state: st.state, at: Date.now() });
   return st;
 }
 

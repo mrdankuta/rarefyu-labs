@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { listEnded, MAX_ENDED } from "./ended-workspaces";
 import { getAllPlaygroundIds, getPlayground, type PlaygroundRecord } from "./playgrounds";
 import { previewActive } from "./preview-start";
@@ -28,7 +28,7 @@ export interface AdminWorkspace {
   labId: string;
   createdAt: string;
   lastSeenAt: string;
-  ageSec: number;
+  ageSec: number | null;
   expiresInSec: number | null;
   idleSec: number | null;
   warned: boolean;
@@ -60,15 +60,18 @@ const SEAT_TTL_MS = 15_000;
 const MAX_CACHE = 1000;
 const emailCache = new Map<string, { email: string | null; at: number }>();
 let seatCache: { at: number; byId: Map<string, string> } | null = null;
-export function clearAdminWorkspaceCaches() { emailCache.clear(); seatCache = null; }
+let seatInflight: Promise<Map<string, string>> | null = null;
+let seatFailedAt = 0;
+export function clearAdminWorkspaceCaches() { emailCache.clear(); emailInflight.clear(); seatCache = null; seatInflight = null; seatFailedAt = 0; }
 
 async function defaultResolver(ids: string[]): Promise<Map<string, string>> {
   if (!process.env.POSTGRES_URL) return new Map();
-  try {
-    const { userEmailsById } = await import("@rarefyu/auth");
-    return await userEmailsById(ids);
-  } catch { return new Map(); }
+  const { userEmailsById } = await import("@rarefyu/auth");
+  return await userEmailsById(ids); // a thrown error means "do not cache this answer" (see emailsFor)
 }
+
+/** Lookups in flight, by user id: two admin tabs polling at the same moment share one query, not one each. */
+const emailInflight = new Map<string, Promise<Map<string, string>>>();
 
 async function emailsFor(userIds: string[], now: number): Promise<Map<string, string | null>> {
   const out = new Map<string, string | null>();
@@ -78,33 +81,60 @@ async function emailsFor(userIds: string[], now: number): Promise<Map<string, st
     if (c && now - c.at < EMAIL_TTL_MS) out.set(id, c.email);
     else need.push(id);
   }
-  if (need.length) {
-    let found = new Map<string, string>();
-    try { found = await (resolver ?? defaultResolver)(need); } catch { /* degrade to no email */ }
-    if (emailCache.size > MAX_CACHE) emailCache.clear();
-    for (const id of need) {
-      const email = found.get(id)?.toLowerCase() ?? null;
-      emailCache.set(id, { email, at: now });
-      out.set(id, email);
-    }
+  const waiting: Promise<void>[] = [];
+  const fresh = need.filter((id) => !emailInflight.has(id));
+  if (fresh.length) {
+    const p = (async () => (resolver ?? defaultResolver)(fresh))();
+    for (const id of fresh) emailInflight.set(id, p);
+    p.then(
+      (found) => {
+        if (emailCache.size > MAX_CACHE) emailCache.clear();
+        for (const id of fresh) emailCache.set(id, { email: found.get(id)?.toLowerCase() ?? null, at: Date.now() });
+      },
+      () => { /* auth database unreachable: rows show without email; NOT cached, so the next poll retries */ },
+    ).finally(() => { for (const id of fresh) emailInflight.delete(id); });
   }
+  for (const id of need) {
+    const p = emailInflight.get(id);
+    if (p) waiting.push(p.then(() => undefined, () => undefined));
+  }
+  await Promise.all(waiting);
+  for (const id of need) out.set(id, emailCache.get(id)?.email ?? null);
   return out;
 }
 
+/** Seat labels, at most one backend call per SEAT_TTL_MS however many tabs poll; a failing backend is not retried per poll either. */
 async function seatLabels(now: number): Promise<Map<string, string>> {
   if (seatCache && now - seatCache.at < SEAT_TTL_MS) return seatCache.byId;
-  try {
-    const byId = new Map((await listSeats()).map((s) => [s.id, s.label] as const)); // label only: never code, never key
-    seatCache = { at: now, byId };
-    return byId;
-  } catch {
-    return seatCache?.byId ?? new Map(); // seat backend down: rows still list, without labels
-  }
+  if (seatInflight) return seatInflight;
+  if (now - seatFailedAt < SEAT_TTL_MS) return seatCache?.byId ?? new Map();
+  seatInflight = (async () => {
+    try {
+      const byId = new Map((await listSeats()).map((s) => [s.id, s.label] as const)); // label only: never code, never key
+      seatCache = { at: now, byId };
+      return byId;
+    } catch {
+      seatFailedAt = now;
+      return seatCache?.byId ?? new Map<string, string>(); // seat backend down: rows still list, without labels
+    } finally {
+      seatInflight = null;
+    }
+  })();
+  return seatInflight;
 }
 
 /** A short stable handle for an owner: tells two owners apart without revealing the IP or cookie it is derived from. */
-const ownerRef = (ownerKey: string) => createHash("sha256").update(ownerKey).digest("hex").slice(0, 8);
-const kindOf = (rec: PlaygroundRecord): AdminWorkspace["owner"]["kind"] => (rec.userId ? "user" : rec.ownerKey.startsWith("seat:") ? "seat" : "anonymous");
+/** Keyed with a per-process secret: a bare sha256 of an IPv4 address could be brute-forced back to the IP. Stable while the API runs. */
+const REF_KEY = randomBytes(32);
+const ownerRef = (ownerKey: string | undefined) => createHmac("sha256", REF_KEY).update(String(ownerKey ?? "")).digest("hex").slice(0, 8);
+const kindOf = (rec: PlaygroundRecord): AdminWorkspace["owner"]["kind"] => (rec.userId ? "user" : String(rec.ownerKey ?? "").startsWith("seat:") ? "seat" : "anonymous");
+
+/** Student-chosen strings (labId, a lesson slug, a lost reason...) are bounded so one huge value cannot bloat every poll. */
+export const MAX_FIELD = 120;
+const clip = (v: unknown): string => { const s = String(v ?? ""); return s.length > MAX_FIELD ? `${s.slice(0, MAX_FIELD)}…` : s; };
+const clipN = (v: unknown): string | null => (v === undefined || v === null || v === "" ? null : clip(v));
+/** Seconds between two instants, or null when either is not a real date (legacy or hand-edited records). */
+const secBetween = (to: number, fromIso: unknown): number | null => { const f = Date.parse(String(fromIso)); const n = Math.round((to - f) / 1000); return Number.isFinite(n) ? Math.max(0, n) : null; };
 
 export interface Deps {
   agentActive: (id: string) => boolean;
@@ -115,26 +145,26 @@ export function configureAdminWorkspaces(d: Deps) { deps = d; }
 
 /** THE allowlist. Add a field here on purpose or not at all. */
 function project(rec: PlaygroundRecord, endedAt: number | null, now: number, emails: Map<string, string | null>, labels: Map<string, string>): AdminWorkspace {
-  const created = Date.parse(rec.createdAt);
   const ended = endedAt !== null;
   const expires = rec.expiresAt ? Date.parse(rec.expiresAt) : NaN;
+  const live = !ended && rec.status === "active"; // a sleeping or creating workspace is not "seen" with a preview or agent
   return {
-    id: rec.id,
+    id: clip(rec.id),
     status: rec.lostReason ? "lost" : rec.status,
-    owner: { kind: kindOf(rec), email: rec.userId ? (emails.get(rec.userId) ?? null) : null, ref: ownerRef(rec.ownerKey) },
-    seat: rec.seatId ? { id: rec.seatId, label: labels.get(rec.seatId) ?? null } : null,
-    lessonId: rec.track ?? null,
-    labId: rec.labId,
-    createdAt: rec.createdAt,
-    lastSeenAt: rec.lastSeenAt,
-    ageSec: Math.max(0, Math.round(((ended ? endedAt : now) - created) / 1000)),
-    expiresInSec: ended || Number.isNaN(expires) ? null : Math.round((expires - now) / 1000),
-    idleSec: ended ? null : Math.max(0, Math.round((now - Date.parse(rec.lastSeenAt)) / 1000)),
-    warned: rec.warned,
-    lostReason: rec.lostReason ?? null,
+    owner: { kind: kindOf(rec), email: rec.userId ? clipN(emails.get(rec.userId)) : null, ref: ownerRef(rec.ownerKey) },
+    seat: rec.seatId ? { id: clip(rec.seatId), label: labels.has(rec.seatId) ? clip(labels.get(rec.seatId)) : null } : null,
+    lessonId: clipN(rec.track),
+    labId: clip(rec.labId),
+    createdAt: clip(rec.createdAt),
+    lastSeenAt: clip(rec.lastSeenAt),
+    ageSec: secBetween(ended ? endedAt : now, rec.createdAt),
+    expiresInSec: ended || !Number.isFinite(expires) ? null : Math.round((expires - now) / 1000),
+    idleSec: ended ? null : secBetween(now, rec.lastSeenAt),
+    warned: rec.warned === true,
+    lostReason: clipN(rec.lostReason),
     endedAt: ended ? new Date(endedAt).toISOString() : null,
-    previewActive: !ended && previewActive(rec.id),
-    agentActive: !ended && deps.agentActive(rec.id),
+    previewActive: live && previewActive(rec.id, now),
+    agentActive: live && deps.agentActive(rec.id),
   };
 }
 
@@ -152,11 +182,11 @@ const SORT_KEY: Record<Sort, (w: AdminWorkspace) => string | number> = {
   owner: (w) => (w.owner.email ?? w.owner.ref).toLowerCase(),
   seat: (w) => (w.seat?.label ?? "\uffff").toLowerCase(), // rows without one sort last
   lesson: (w) => (w.lessonId ?? "\uffff").toLowerCase(),
-  age: (w) => w.ageSec,
+  age: (w) => w.ageSec ?? -1,
   expires: (w) => w.expiresInSec ?? Number.POSITIVE_INFINITY,
   idle: (w) => w.idleSec ?? -1,
-  activity: (w) => Date.parse(w.lastSeenAt),
-  created: (w) => Date.parse(w.createdAt),
+  activity: (w) => Date.parse(w.lastSeenAt) || 0,
+  created: (w) => Date.parse(w.createdAt) || 0,
 };
 
 export async function listAdminWorkspaces(q: URLSearchParams, now = Date.now()): Promise<AdminList> {
@@ -194,7 +224,7 @@ export async function listAdminWorkspaces(q: URLSearchParams, now = Date.now()):
     if (statuses.length && !statuses.includes(w.status)) return false;
     if (lesson && w.lessonId !== lesson) return false;
     if (seat && w.seat?.id !== seat) return false;
-    if (needle && !(w.id.toLowerCase().includes(needle) || (w.owner.email ?? "").includes(needle) || (w.seat?.label ?? "").toLowerCase().includes(needle))) return false;
+    if (needle && !(w.id.toLowerCase().includes(needle) || (w.owner.email ?? "").includes(needle) || w.owner.ref.includes(needle) || (w.seat?.label ?? "").toLowerCase().includes(needle))) return false;
     return true;
   });
   const key = SORT_KEY[sort];
