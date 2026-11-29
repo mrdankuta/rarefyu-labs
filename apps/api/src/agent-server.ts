@@ -164,6 +164,11 @@ export class AgentServers {
     await this.d.stopAgentServer(id);
   }
 
+  /** True when this API has started an agent server for the workspace (cheap and synchronous: the admin table polls it). */
+  hasServer(id: string): boolean {
+    return this.passwords.has(id);
+  }
+
   /** Forget a workspace's credentials (call when it is destroyed). */
   forget(id: string) {
     this.passwords.delete(id);

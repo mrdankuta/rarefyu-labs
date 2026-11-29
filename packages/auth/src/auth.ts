@@ -1,7 +1,7 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { organization } from "better-auth/plugins";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import * as schema from "./schema";
@@ -89,6 +89,17 @@ export async function sessionIdentity(headers: Headers): Promise<SessionIdentity
   } catch {
     return null;
   }
+}
+
+/** Emails (lower-cased) for these user ids, in one query. Unknown ids are absent. Never throws: the admin table degrades to no email. */
+export async function userEmailsById(ids: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!ids.length) return out;
+  try {
+    const rows = await db.select({ id: schema.user.id, email: schema.user.email }).from(schema.user).where(inArray(schema.user.id, ids));
+    for (const r of rows) out.set(r.id, String(r.email).toLowerCase());
+  } catch { /* leave empty */ }
+  return out;
 }
 
 export { LEARNER_POLICY, INSTRUCTOR_POLICY, checkQuota, requireGuidedAuth } from "./quotas";

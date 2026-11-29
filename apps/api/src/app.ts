@@ -45,6 +45,7 @@ import { dropConns } from "./conns";
 import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
+import { BadQuery, configureAdminWorkspaces, listAdminWorkspaces } from "./admin-workspaces";
 import { ACTOR_TOKEN, DASHBOARD_API_PREFIX, requireAdminSession, requireInstructorSession, testHooksEnabled } from "./admin-guard";
 import { mountAuth } from "./auth-routes";
 import { clientIp } from "./client-ip";
@@ -986,6 +987,16 @@ app.use(`${DASHBOARD_API_PREFIX}*`, async (c, next) => {
   if (hit) return rateLimited(c, hit);
   c.set("admin" as never, g as never);
   await next();
+});
+configureAdminWorkspaces({ agentActive: (id) => agentServers.hasServer(id) });
+/** The workspace table (#72): explicit field allowlist, filters, search, sort, bounded pages. Metadata only. */
+app.get(`${DASHBOARD_API_PREFIX}workspaces`, async (c) => {
+  try {
+    return c.json(await listAdminWorkspaces(new URL(c.req.url).searchParams));
+  } catch (e) {
+    if (e instanceof BadQuery) return c.json({ error: e.message, code: "bad_query" }, 400);
+    throw e;
+  }
 });
 /** Who am I: the admin shell shows this identity. Safe fields only. */
 app.get(`${DASHBOARD_API_PREFIX}me`, (c) => {

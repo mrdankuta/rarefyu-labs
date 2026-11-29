@@ -1,4 +1,5 @@
 import { SessionSchema, type Layout, type Session } from "@rarefyu/lab-sdk";
+import { clearEnded, recordEnded } from "./ended-workspaces";
 
 /**
  * Anonymous playground loop (workspace-spec §5–§6, step 1).
@@ -50,6 +51,7 @@ export function isCreationPaused() {
 
 export function clearPlaygrounds() {
   playgrounds.clear();
+  clearEnded();
   creationPaused = false;
 }
 
@@ -253,6 +255,7 @@ export function sweepPlaygrounds(now?: number): SweepResult {
         rec.snapshotUrl = `/api/playgrounds/${rec.id}/snapshot`;
       }
       rec.status = "destroyed";
+      recordEnded(rec, t);
       destroyed++;
       destroyedIds.push(rec.id);
     }
@@ -271,6 +274,7 @@ export function nukePlaygrounds(now?: number): { destroyed: number } {
       rec.snapshotUrl = `/api/playgrounds/${rec.id}/snapshot`;
     }
     rec.status = "destroyed";
+    recordEnded(rec, t);
     destroyed++;
   }
   return { destroyed };
@@ -311,6 +315,7 @@ export function destroyPlayground(id: string, now?: number): boolean {
     rec.snapshotUrl = `/api/playgrounds/${rec.id}/snapshot`;
   }
   rec.status = "destroyed";
+  recordEnded(rec, t);
   return true;
 }
 

@@ -43,7 +43,10 @@ export function startCommand(kind: PreviewKind, port: number, bind: string, scri
 
 interface Started { at: number; kind: PreviewKind }
 const started = new Map<string, Started>();
-export function forgetPreview(id: string) { started.delete(id); }
+/** Last state this API saw for a workspace's preview: the admin table shows "preview active" from it without probing anything. */
+const lastState = new Map<string, PreviewState["state"]>();
+export function forgetPreview(id: string) { started.delete(id); lastState.delete(id); }
+export const previewActive = (id: string) => { const s = lastState.get(id); return s === "ready" || s === "starting"; };
 
 async function serving(d: ExecDriver, id: string, port: number): Promise<boolean> {
   try {
@@ -53,6 +56,12 @@ async function serving(d: ExecDriver, id: string, port: number): Promise<boolean
 }
 
 export async function ensurePreview(id: string, opts: { retry?: boolean; driver?: ExecDriver; now?: number } = {}): Promise<PreviewState> {
+  const st = await ensurePreviewOnce(id, opts);
+  lastState.set(id, st.state);
+  return st;
+}
+
+async function ensurePreviewOnce(id: string, opts: { retry?: boolean; driver?: ExecDriver; now?: number }): Promise<PreviewState> {
   const d = opts.driver ?? defaultDriver;
   const now = opts.now ?? Date.now();
   const port = await d.previewPort(id);

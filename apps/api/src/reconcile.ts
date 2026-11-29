@@ -1,6 +1,7 @@
 import { driver } from "./drivers";
 import { auditEvent } from "./teach";
 import { getAllPlaygroundIds, getPlayground } from "./playgrounds";
+import { recordEnded } from "./ended-workspaces";
 
 export interface ReconcileResult {
   orphansDestroyed: string[];
@@ -34,6 +35,7 @@ export async function reconcile(): Promise<ReconcileResult> {
       if (Date.now() - Date.parse(rec.createdAt) < 30_000) continue;
       rec.status = "destroyed";
       rec.lostReason = "workspace missing from backend";
+      recordEnded(rec);
       lost.push(id);
       auditEvent("system", "reconcile-lost", id, rec.lostReason);
     }
