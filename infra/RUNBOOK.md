@@ -99,7 +99,7 @@ ADMIN_TOKEN=... API=https://labs.example.com bun scripts/seats.ts --list        
 - The api container mounts the Docker socket. That is root-equivalent on the host: keep the api image trusted and the host patched.
 - Workspaces: non-root, all capabilities dropped, `no-new-privileges`, read-only root, CPU/memory/PID limits, own private network, gVisor syscall filtering. Outbound traffic is open; rate-limit it at the host or provider firewall for public playgrounds.
 - Apps previewed through `/preview/<token>/` must use relative asset paths (no per-preview subdomain in v1).
-- `ADMIN_TOKEN` guards the kill switch, pause and reconcile endpoints. Without it set the api would leave them open, which is why compose refuses to start without it.
+- `ADMIN_TOKEN` guards the kill switch, pause, reconcile and seat endpoints. It must be a real secret: unset, under 24 characters or the `.env.example` placeholder leaves those routes **disabled** (503 `admin_disabled`, with a startup warning), never open. Compare is constant-time. Generate with `openssl rand -hex 32`.
 
 ## 7. Local `docker` test run (no gVisor)
 

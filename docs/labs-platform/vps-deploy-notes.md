@@ -108,3 +108,10 @@ Also from a real workspace: `npm i left-pad`, `pip install six`, `git clone http
 ### NOT covered
 
 Anything the public internet allows (exfiltration to public hosts, abuse of allowed hosts, port scans of public IPs, mail/SSH to public servers); DNS tunnelling via 1.1.1.1/9.9.9.9; the Docker socket and API bearer endpoints (separate findings); host-network containers; rate limiting and bandwidth caps; Hetzner's own private networks if they use public-looking ranges (add to the deny list). Traffic between a workspace and the host's public IP is dropped by INPUT, but a workspace could still reach other tenants' services on the public internet by design.
+
+## Admin and request hardening (#59)
+
+- **Admin token**: `ADMIN_TOKEN` must be >= 24 chars and not the `.env.example` placeholder (anything starting `replace-with`). Otherwise `/api/admin/*` and the kill switch answer 503 `admin_disabled` and the API logs a warning at startup (never the token). Generate with `openssl rand -hex 32`.
+- **Origin checks**: POST/PUT/PATCH/DELETE and every websocket upgrade that carry a browser `Origin` (or `Sec-Fetch-Site: cross-site`) not matching the lab get 403 `bad_origin`. An Origin is accepted when its host equals the request `Host` (Caddy's `reverse_proxy` preserves Host, so the production same-origin setup needs no config), when both are loopback (local dev, vite proxy keeps Host), or when listed in `PUBLIC_ORIGINS` (comma list, e.g. `https://ailabs.rarefytech.com`). Requests with no Origin (curl, server-side, Playwright requests) and the admin bearer token are exempt. Set `PUBLIC_ORIGINS` only if the lab is reached under a Host that differs from the browser-visible origin (an extra proxy that rewrites Host).
+- **Readiness probes** never follow redirects. A 3xx answer counts as "ready" (a server is listening); its Location is never requested.
+- **Session ids** are minted by the server. A client-chosen `rfy_sid` is ignored and replaced; the `x-session-key` header is honoured only with `ENFORCE_OWNERSHIP=0` (dev/tests). Never set `ENFORCE_OWNERSHIP=0` in production.
