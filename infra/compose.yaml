@@ -11,7 +11,7 @@
 
 services:
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine
     restart: unless-stopped
     # Host network: it binds :80/:443 directly and reaches api (:3000) and web (:3001) over
     # loopback, so no host-firewall rule is needed for container-to-host traffic.
@@ -70,7 +70,7 @@ services:
     depends_on: [postgres]
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: labs

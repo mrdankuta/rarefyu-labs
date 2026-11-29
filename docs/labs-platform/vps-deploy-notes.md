@@ -133,3 +133,22 @@ grep '^ADMIN_TOKEN=' .env | cut -d= -f2- | tr -d '\n' | wc -c
 If it is too short: put `ADMIN_TOKEN=$(openssl rand -hex 32)` (64 chars) in `.env`, `docker compose -f infra/compose.yaml up -d api`,
 and use the new value for `scripts/seats.ts` and the kill-switch curl. Nothing else depends on the old value, and a
 too-short token never locks anyone out of the lab itself, only out of the operator routes until it is replaced.
+
+## Dependency and image pinning (#56/#62)
+
+`bun audit` before: 26 advisories (1 critical, 6 high, 12 moderate, 7 low). After: 7 (0 critical, 2 high, 2 moderate, 3 low).
+
+Upgraded (version ranges raised, `bun.lock` regenerated): `hono` ^4.6 -> ^4.13.23 (resolves 4.13.23; fixes the `serveStatic`/`mount()`/RegExpRouter middleware-bypass advisories), `better-auth` ^1.1 -> ^1.7.29 (critical OAuth-state-as-magic-link and high OAuth-proxy account takeover), `drizzle-orm` ^0.36 -> ^0.45.4 (high SQL-identifier injection), `@sveltejs/kit` ^2.16 -> ^2.70.4, `vite` ^6.0 -> ^6.4.6. Overrides in the root `package.json`: `source-map-js` ^1.2.4 (high, event-loop DoS) and `@better-auth/core>zod` ^4.6.7. `apps/api/src/origin.ts` got one explicit parameter type, needed after the newer `@types/node`.
+
+Remaining, and why it is acceptable:
+- `@sveltejs/kit` high (form-data DoS in remote functions `form`): fixed only in kit 3.x (a major). We do not enable `kit.experimental.remoteFunctions` and have no `*.remote.ts` files, so the code is not reachable. Revisit with the kit 3 upgrade.
+- `zod` high (memory exhaustion on oversized constrained collections): the 3.25.x line used by `apps/api` and `packages/lab-sdk` has no fix without moving to zod 4 (a breaking major). The only collection schemas are in `lab-sdk`, which parses author-supplied track YAML at load, not student or network input. Revisit with a zod 4 migration.
+- `esbuild` <=0.24 (moderate, dev server reads), `cookie` 0.6 (low, via kit), `vite` dev-server advisories (low/moderate) and `launch-editor` (Windows only): build/dev-only tooling, never in the runtime images' request path. `convex` and `drizzle-kit` pull the old esbuild; no fixed range without a major.
+- `@better-auth/drizzle-adapter` rate-limit race (low) is covered by the better-auth bump if a newer adapter resolves; otherwise Postgres-only low severity.
+
+Installs: `apps/api`, `apps/web` and `images/lab-local` Dockerfiles use `bun install --frozen-lockfile` (a lockfile that does not match `package.json` now fails the build). `bun.lock` is the lockfile in use; `pnpm-lock.yaml` is stale and unused by any Dockerfile.
+
+Pinned images (exact versions, no digests: tags of this form are immutable enough for a single-VPS class and stay readable; add `@sha256:` if you need bit-for-bit rebuilds). The VPS could not be inspected, so these are the current patch of the floating tag's major/minor, which is what a fresh pull gets:
+- `caddy:2.11.9-alpine` (was `2-alpine`), `postgres:16.16-alpine` (was `16-alpine`, same major 16: the data volume is unaffected).
+- `oven/bun:1.4.5-slim` (api, web; `oven/bun:1.4.5` for lab-local build), `docker:27.5.1-cli`, `caddy:2.11.9` (lab-local), `node:22.23.5-bookworm-slim` (base-lab).
+Bump deliberately and re-test. Before `up -d` on the VPS: `docker inspect` the running postgres and confirm it is 16.x.
