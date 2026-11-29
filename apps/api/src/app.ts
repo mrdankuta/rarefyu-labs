@@ -22,11 +22,13 @@ import {
   sweepPlaygrounds,
   takeWoke,
 } from "./playgrounds";
-import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, seatIsValid, type Seat } from "./seats";
+import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatIsValid, type Seat } from "./seats";
 import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
 import { clientIp } from "./client-ip";
+import { RATES, limiter, rateLimitedBody, takeAll } from "./rate-limit";
+import { createHash } from "node:crypto";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
@@ -237,6 +239,16 @@ function publicRec(rec: Record<string, unknown>) {
 app.post("/api/playgrounds", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const who = await callerOf(c);
+  // Rate limit by real client IP (+ session/user where there is one). The operator's admin token is exempt.
+  if (adminDenied((h) => c.req.header(h)) !== null) {
+    const ip = clientIp(c);
+    const session = who.userId ? `user:${who.userId}` : who.cookie ? `sid:${who.cookie}` : "";
+    const hit = takeAll([
+      [`create-ip:${ip}`, RATES.createIp(), "create"],
+      ...(session ? [[`create-session:${session}`, RATES.createSession(), "create"] as [string, ReturnType<typeof RATES.createSession>, string]] : []),
+    ]);
+    if (hit) return rateLimited(c, hit);
+  }
   const mode = body.mode === "guided" ? "guided" : "playground";
   if (mode === "guided" && !who.userId)
     return c.json({ error: "sign in to start a guided lab", remedy: "log in, then retry with your session token" }, 401);
@@ -253,16 +265,25 @@ app.post("/api/playgrounds", async (c) => {
   let seat: Seat | undefined;
   if (body.seatCode !== undefined && body.seatCode !== "") {
     const ip = clientIp(c);
-    if (seatGuessBlocked(ip, false)) return c.json({ error: "too many wrong codes — wait a minute and try again" }, 429);
+    // Class-code attempts: a high per-IP ceiling (a whole class shares one NAT), a per-(IP, code) cap, and a separate
+    // budget for WRONG codes per IP so guessing is slow. See rate-limit.ts for the numbers.
+    const codeKey = createHash("sha256").update(String(body.seatCode).toUpperCase().replace(/[^A-Z0-9]/g, "")).digest("hex").slice(0, 16);
+    const claimHit = takeAll([
+      [`claim-ip:${ip}`, RATES.claimIp(), "claim"],
+      [`claim-code:${ip}:${codeKey}`, RATES.claimCode(), "claim"],
+    ]);
+    if (claimHit) return rateLimited(c, claimHit);
+    const missWait = limiter.peek(`claim-miss:${ip}`, RATES.claimMiss());
+    if (!missWait.ok) return rateLimited(c, { retryAfterSec: missWait.retryAfterSec, scope: "claim" });
     try {
       seat = await findSeatByCode(String(body.seatCode));
     } catch (e) {
-      if (e instanceof SeatThrottled) return c.json({ error: "too many wrong codes — wait a minute and try again" }, 429);
+      if (e instanceof SeatThrottled) return rateLimited(c, { retryAfterSec: 60, scope: "claim" });
       if (e instanceof SeatBackendError) return c.json({ error: "the class service is unreachable right now — try again in a moment" }, 503);
       throw e;
     }
     if (!seat) {
-      seatGuessBlocked(ip, true);
+      limiter.take(`claim-miss:${ip}`, RATES.claimMiss());
       return c.json({ error: "unknown class code — check it and try again" }, 403);
     }
     const live = liveSessionForSeat(seat.id);
@@ -712,6 +733,11 @@ app.get("/api/tracks/:slug", async (c) => {
 
 app.post("/api/playgrounds/:id/check", async (c) => {
   if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
+  const gradeHit = takeAll([
+    [`grade-ip:${clientIp(c)}`, RATES.gradeIp(), "grade"],
+    [`grade-ws:${c.req.param("id")}`, RATES.gradeWs(), "grade"],
+  ]);
+  if (gradeHit) return rateLimited(c, gradeHit);
   const body = await c.req.json().catch(() => ({}));
   if (!body.track || !body.step) return c.json({ error: "need {track, step}" }, 400);
   try {
@@ -752,6 +778,13 @@ app.post("/api/guided-sessions", async (c) => {
   const userId = await resolveUser(c);
   const gate = requireGuidedAuth(userId);
   if (!gate.ok) return c.json({ error: gate.error, remedy: gate.remedy }, 401);
+  if (adminDenied((h) => c.req.header(h)) !== null) {
+    const hit = takeAll([
+      [`create-ip:${clientIp(c)}`, RATES.createIp(), "create"],
+      [`create-session:user:${gate.userId}`, RATES.createSession(), "create"],
+    ]);
+    if (hit) return rateLimited(c, hit);
+  }
   const body = await c.req.json().catch(() => ({}));
   if (!body.track) return c.json({ error: "need {track}" }, 400);
   const q = checkQuota(
@@ -895,6 +928,11 @@ app.post("/api/playgrounds/:id/grade", async (c) => {
   if (!gradingEnabled())
     return c.json({ error: "grading is unavailable", code: GRADING_DISABLED_CODE }, 503);
   if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
+  const gradeHit = takeAll([
+    [`grade-ip:${clientIp(c)}`, RATES.gradeIp(), "grade"],
+    [`grade-ws:${c.req.param("id")}`, RATES.gradeWs(), "grade"],
+  ]);
+  if (gradeHit) return rateLimited(c, gradeHit);
   const body = await c.req.json().catch(() => ({}));
   if (!body.track || !body.step) return c.json({ error: "need {track, step}" }, 400);
   try {
@@ -919,8 +957,22 @@ app.get("/api/playgrounds/:id/notices", (c) => {
 });
 
 // --- Operator controls (kill switch, pause, reconcile). A strong ADMIN_TOKEN is required; without one these routes are disabled (503). ---
-function adminDeny(c: { req: { header: (h: string) => string | undefined } }) {
-  return adminDenied((h) => c.req.header(h));
+function adminDeny(c: Parameters<typeof clientIp>[0]) {
+  const ip = clientIp(c);
+  // Too many wrong tokens from this IP: refuse before looking at the token (slows guessing; keyed by the REAL client IP).
+  const wait = limiter.peek(`admin:${ip}`, RATES.adminFail());
+  if (!wait.ok) return { status: 429 as const, body: rateLimitedBody(wait.retryAfterSec, "admin"), retryAfterSec: wait.retryAfterSec };
+  const d = adminDenied((h) => c.req.header(h));
+  if (d?.status === 401) limiter.take(`admin:${ip}`, RATES.adminFail());
+  return d;
+}
+function denied(c: any, d: NonNullable<ReturnType<typeof adminDeny>>) {
+  if ("retryAfterSec" in d) c.header("Retry-After", String(d.retryAfterSec));
+  return c.json(d.body, d.status);
+}
+function rateLimited(c: any, hit: { retryAfterSec: number; scope: string }) {
+  c.header("Retry-After", String(hit.retryAfterSec));
+  return c.json(rateLimitedBody(hit.retryAfterSec, hit.scope), 429);
 }
 
 function seatTtlMin() {
@@ -931,7 +983,7 @@ function seatTtlMin() {
 // --- Class seats (admin only; these hold model keys) ---
 app.post("/api/admin/seats", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   const body = await c.req.json().catch(() => ({}));
   const items = Array.isArray(body.seats) ? body.seats : [];
   if (!items.length || items.length > 500) return c.json({ error: "send {seats:[{label,key}]} with 1-500 entries" }, 400);
@@ -943,14 +995,14 @@ app.post("/api/admin/seats", async (c) => {
 });
 app.get("/api/admin/seats", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   return c.json({
     seats: (await listSeats()).map(({ id, code, label, createdAt }) => ({ id, code, label, createdAt, workspaceId: liveSessionForSeat(id)?.id ?? null })),
   });
 });
 app.delete("/api/admin/seats/:id", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   const id = c.req.param("id");
   if (!(await removeSeat(id))) return c.json({ error: "no such seat" }, 404);
   // Revoking a seat also removes its workspace: the key lives in that workspace's home.
@@ -966,7 +1018,7 @@ app.delete("/api/admin/seats/:id", async (c) => {
 // Kill switch: one-button nuke of every workspace; ?pause=1 also stops new creation.
 app.delete("/api/playgrounds", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   if (c.req.query("pause") === "1") setCreationPaused(true);
   const result = nukePlaygrounds();
   // Destroy everything the backend holds (not just known records), in parallel.
@@ -979,7 +1031,7 @@ app.delete("/api/playgrounds", async (c) => {
 
 app.post("/api/admin/creation", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   const body = await c.req.json().catch(() => ({}));
   if (typeof body.paused !== "boolean") return c.json({ error: "need {paused: boolean}" }, 400);
   setCreationPaused(body.paused);
@@ -989,6 +1041,6 @@ app.post("/api/admin/creation", async (c) => {
 
 app.post("/api/admin/reconcile", async (c) => {
   const deny = adminDeny(c);
-  if (deny) return c.json(deny.body, deny.status);
+  if (deny) return denied(c, deny);
   return c.json(await reconcile());
 });

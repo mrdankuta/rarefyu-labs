@@ -1,6 +1,7 @@
 <script lang="ts">
   import "../app.css";
   import { onMount } from "svelte";
+  import { isRateLimited, rateLimitMessage } from "$lib/rate-limit";
   import { currentTheme, toggleTheme, type Theme } from "$lib/theme";
   let theme = $state<Theme>("dark");
 
@@ -59,6 +60,7 @@
       }
       if (r.status === 429) {
         const b = await r.json().catch(() => ({}));
+        if (isRateLimited(429, b)) { error = rateLimitMessage(b, r.headers.get("retry-after")); return; }
         existingId = b.existingId ?? null;
         error = b.code === "quota_ip" ? "Too many workspaces are running from your network. Close one and try again." : "You already have a live workspace.";
         return;

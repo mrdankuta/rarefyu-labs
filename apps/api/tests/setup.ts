@@ -6,3 +6,8 @@ process.env.ENFORCE_OWNERSHIP = "0";
 export const TEST_ADMIN_TOKEN = "test-admin-token-0123456789abcdef";
 process.env.ADMIN_TOKEN = TEST_ADMIN_TOKEN;
 export const ADMIN_AUTH = { authorization: `Bearer ${TEST_ADMIN_TOKEN}` };
+
+// Rate-limit buckets are process-global: every test starts with full ones.
+import { beforeEach } from "bun:test";
+import { resetRateLimits } from "../src/rate-limit";
+beforeEach(() => resetRateLimits());

@@ -19,4 +19,7 @@ describe("gradeMessage", () => {
     expect(gradeMessage(400, { error: "need {track, step}" })).toBe("need {track, step}");
     expect(gradeMessage(502, null)).toBe("Grading failed (HTTP 502)");
   });
+  test("a rate-limited grade request says how long to wait", () => {
+    expect(gradeMessage(429, { code: "rate_limited", retryAfterSec: 9 })).toBe("Slow down a little — please try again in 9 seconds.");
+  });
 });

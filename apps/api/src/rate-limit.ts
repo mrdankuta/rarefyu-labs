@@ -1,0 +1,89 @@
+/**
+ * Small in-memory token-bucket rate limiter (spec #64). No dependencies, memory-bounded.
+ *
+ * A bucket holds up to `burst` tokens and refills at `perMin / 60` tokens per second; every request spends one.
+ * An empty bucket answers "wait N seconds" (the 429 Retry-After). State is per API process and lost on restart,
+ * which is fine: these limits slow abuse, they are not a ledger. Buckets sit in an LRU Map capped at `maxBuckets`;
+ * past the cap the least recently used buckets are dropped (an evicted key just starts with a full bucket).
+ */
+export interface RateCfg { burst: number; perMin: number }
+export type RateResult = { ok: true } | { ok: false; retryAfterSec: number };
+
+export class RateLimiter {
+  private buckets = new Map<string, { tokens: number; at: number }>();
+  constructor(private readonly maxBuckets = 20_000) {}
+  get size() { return this.buckets.size; }
+  clear() { this.buckets.clear(); }
+
+  private fill(key: string, cfg: RateCfg, now: number) {
+    const b = this.buckets.get(key) ?? { tokens: cfg.burst, at: now };
+    const perMs = cfg.perMin / 60_000;
+    b.tokens = Math.min(cfg.burst, b.tokens + Math.max(0, now - b.at) * perMs);
+    b.at = now;
+    return b;
+  }
+  private result(b: { tokens: number }, cfg: RateCfg): RateResult {
+    if (b.tokens >= 1) return { ok: true };
+    const perSec = cfg.perMin / 60;
+    return { ok: false, retryAfterSec: perSec > 0 ? Math.max(1, Math.ceil((1 - b.tokens) / perSec)) : 3600 };
+  }
+
+  /** Spend one token. */
+  take(key: string, cfg: RateCfg, now = Date.now()): RateResult {
+    const b = this.fill(key, cfg, now);
+    const r = this.result(b, cfg);
+    if (r.ok) b.tokens -= 1;
+    this.buckets.delete(key); // re-insert: Map order = recency
+    this.buckets.set(key, b);
+    while (this.buckets.size > this.maxBuckets) this.buckets.delete(this.buckets.keys().next().value as string);
+    return r;
+  }
+  /** Would a token be available? Spends nothing. */
+  peek(key: string, cfg: RateCfg, now = Date.now()): RateResult {
+    return this.result(this.fill(key, cfg, now), cfg);
+  }
+}
+
+const num = (v: string | undefined, d: number) => (v !== undefined && v.trim() !== "" && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
+/** RATE_<NAME>_BURST and RATE_<NAME>_PER_MIN, read at call time so ops (and tests) can tune via env. */
+export function rateConfig(name: string, burst: number, perMin: number): RateCfg {
+  return { burst: num(process.env[`RATE_${name}_BURST`], burst), perMin: num(process.env[`RATE_${name}_PER_MIN`], perMin) };
+}
+
+/**
+ * Defaults, sized for ONE school NAT: 60 students share a single public IP and all claim a seat in the same minute.
+ *  CREATE_IP      150 burst, 90/min   one POST per student, ~2.5x headroom for retries; sustained 90/min.
+ *  CREATE_SESSION   6 burst,  6/min   one browser/user/seat cannot hammer create (it needs 1).
+ *  CLAIM_IP       300 burst, 200/min  ceiling on class-code attempts per IP (5 tries each for 60 students).
+ *  CLAIM_CODE      15 burst,  15/min  per (IP, code): a student retrying their own code; also caps one-code hammering.
+ *  CLAIM_MISS     120 burst,  30/min  wrong codes per IP: 60 students x 2 typos fit; a guesser is then held to 30/min.
+ *  ADMIN_FAIL      20 burst,  10/min  wrong admin tokens per IP (the token is 24+ random chars; this is noise control).
+ *  GRADE_IP        60 burst,  60/min; GRADE_WS 3 burst, 6/min per workspace (grading is off; this is the hook).
+ */
+export const RATES = {
+  createIp: () => rateConfig("CREATE_IP", 150, 90),
+  createSession: () => rateConfig("CREATE_SESSION", 6, 6),
+  claimIp: () => rateConfig("CLAIM_IP", 300, 200),
+  claimCode: () => rateConfig("CLAIM_CODE", 15, 15),
+  claimMiss: () => rateConfig("CLAIM_MISS", 120, 30),
+  adminFail: () => rateConfig("ADMIN_FAIL", 20, 10),
+  gradeIp: () => rateConfig("GRADE_IP", 60, 60),
+  gradeWs: () => rateConfig("GRADE_WS", 3, 6),
+};
+
+export const limiter = new RateLimiter();
+export function resetRateLimits() { limiter.clear(); }
+
+export const RATE_LIMITED = "rate_limited";
+export function rateLimitedBody(retryAfterSec: number, scope: string) {
+  return { error: `Too many requests — slow down and try again in ${retryAfterSec} second${retryAfterSec === 1 ? "" : "s"}.`, code: RATE_LIMITED, scope, retryAfterSec };
+}
+
+/** First failing bucket wins; returns null when every bucket had a token. */
+export function takeAll(checks: [key: string, cfg: RateCfg, scope: string][]): { retryAfterSec: number; scope: string } | null {
+  for (const [key, cfg, scope] of checks) {
+    const r = limiter.take(key, cfg);
+    if (!r.ok) return { retryAfterSec: r.retryAfterSec, scope };
+  }
+  return null;
+}

@@ -62,6 +62,13 @@ services:
       GRADING_ENABLED: ${GRADING_ENABLED:-0}   # off: grading would run check scripts on this host
       MAX_WORKSPACES_GLOBAL: ${MAX_WORKSPACES_GLOBAL:-20}
       MAX_WORKSPACES_PER_IP: ${MAX_WORKSPACES_PER_IP:-3}
+      # Optional rate-limit overrides (RATE_<NAME>_BURST / _PER_MIN, see .env.example) pass through when set in .env.
+      RATE_CREATE_IP_BURST: ${RATE_CREATE_IP_BURST:-}
+      RATE_CREATE_IP_PER_MIN: ${RATE_CREATE_IP_PER_MIN:-}
+      RATE_CLAIM_IP_BURST: ${RATE_CLAIM_IP_BURST:-}
+      RATE_CLAIM_IP_PER_MIN: ${RATE_CLAIM_IP_PER_MIN:-}
+      RATE_CLAIM_MISS_BURST: ${RATE_CLAIM_MISS_BURST:-}
+      RATE_CLAIM_MISS_PER_MIN: ${RATE_CLAIM_MISS_PER_MIN:-}
       WORKSPACE_RESOLV_CONF: ${WORKSPACE_RESOLV_CONF:-}  # HOST path; required under gVisor (see vps-deploy-notes.md)
       WORKSPACE_CPUS: ${WORKSPACE_CPUS:-1}
       WORKSPACE_MEMORY: ${WORKSPACE_MEMORY:-2g}
