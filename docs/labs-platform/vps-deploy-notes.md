@@ -267,3 +267,64 @@ If workspaces cannot be created after the deploy, restore the old wiring in `inf
   and masks codes (`AB••-••••`): save the codes printed when you issue them. Details in class-deploy.md.
 - Reclaiming a code on another device logs out the previous one (HTTP, sockets, previews). Expect "opened on another device" if a
   student shares a code: that is intended.
+
+## Separate preview origin (security hardening #56/#66) - OFF by default
+
+What it fixes: since #60 a student's app is served from the lab's own origin under a CSP `sandbox` (opaque origin). That keeps it away from the lab, but the app loses cookies, `localStorage`, IndexedDB and service workers (an in-memory stand-in is injected). This gives previews their own origin so the **browser** isolates them and apps get normal storage again. The #60 sandbox stays: it is what runs in the default (off) mode and in "shared" mode below.
+
+### Modes (one variable: `PREVIEW_ORIGIN_TEMPLATE` in `.env`)
+
+| Template | Mode | Storage | Sandbox |
+|---|---|---|---|
+| empty (default) | off: `/preview/<token>/` on the lab origin | in-memory stand-in | CSP sandbox (#60) |
+| `https://preview.example.com` | shared: one preview origin for everyone | in-memory stand-in (all students share the origin, so it must stay opaque) | CSP sandbox, plus the origin wall to the lab |
+| `https://p-{label}.example.com` | **per-workspace**: one origin per workspace | real (cookies, localStorage, IndexedDB, service workers) | none on the page (the origin is the wall); the iframe gets `allow-same-origin` |
+
+`{label}` is a stable 128-bit HMAC of the workspace id (keyed by `PREVIEW_SECRET`), so a workspace keeps the same origin, and its storage, across the 30-minute token refresh, two workspaces never share one, and the label reveals nothing. The signed token (#60) is unchanged and is still the credential: it stays in the path (`/preview/<token>/...`), keeps its expiry, port and seat-generation checks, and in per-workspace mode must belong to the workspace the host label names. The template must be a bare `http(s)://host[:port]` origin with at most one `{label}` inside the first label; anything else stops the API at boot. Rotating `PREVIEW_SECRET` changes every label (and so every preview origin's storage).
+
+### Options and what each needs (current Cloudflare FREE plan, lab at `ailabs.rarefytech.com`, proxied)
+
+Free Universal SSL covers the apex and ONE level of wildcard, `rarefytech.com` + `*.rarefytech.com`. It does not cover `*.ailabs.rarefytech.com` (two levels below the apex).
+
+1. **`https://p-{label}.rarefytech.com` (per-workspace, one level) - the default to use.** Covered by the free Universal certificate. DNS: one proxied (orange) wildcard record `*.rarefytech.com` -> the VPS (A or CNAME). Specific records (`ailabs`, `www`, anything else already there) win over the wildcard. Isolation: different origin per workspace, so no cross-storage access between a preview and the lab or between previews. Caveat: same *registrable domain* as the lab (and every other `*.rarefytech.com` site) = **same site**. So (a) cookies another rarefytech.com site sets with `Domain=rarefytech.com` are sent to previews (the lab sets none, checked: `rfy_sid` is host-only, no `Domain`, and better-auth is not configured for cross-subdomain cookies; check your other sites before turning this on); (b) a preview page's requests to the lab are "same-site", so the lab's SameSite=Lax cookie would ride along on GET/no-cors requests. The API therefore refuses, on the lab host, any request whose `Origin` is a preview origin and any same-site sub-resource request that is not the lab's own (403), and the lab's state-changing and websocket Origin checks (#59) are unchanged and already reject a preview origin. The response of any cross-origin read is blocked by the browser anyway (no CORS allowance is ever sent). (c) A student app cannot set cookies on the parent domain: any `Domain=` attribute is stripped from its Set-Cookie. Risk left: a hostile app can still set cookies on the preview host only; they are not sent to the lab.
+2. **A separate registrable domain** (e.g. `rfy-preview.example`, template `https://p-{label}.rfy-preview.example`): strongest, because the browser treats it as cross-site (no cookie sharing at all, SameSite blocks everything, no wildcard-cookie risk). Needs owning another domain and adding it to Cloudflare as a (free) zone: its Universal SSL covers `*.rfy-preview.example`. Third-party-cookie blocking in some browsers then applies to cookies set by the *framed* preview (partitioned storage keeps `localStorage` working per top-level site; cookies may be blocked or partitioned). Use this if the same-site caveat in option 1 worries you.
+3. **`https://{label}.preview.ailabs.rarefytech.com`**: NOT possible on the free plan: the certificate does not cover two levels. Needs Cloudflare Advanced Certificate Manager (paid) or Cloudflare for SaaS custom hostnames. Works with this code unchanged; only the template and DNS differ.
+4. **`https://preview.ailabs.rarefytech.com` (shared)**: same certificate problem as 3 (two levels). The single-level equivalent `https://preview.rarefytech.com` is covered by Universal SSL. Students then share one preview origin, so it keeps the CSP sandbox (no real storage); use it only if you want the origin wall without per-workspace labels.
+5. DNS-only (grey cloud) wildcard + Caddy on-demand/DNS-challenge TLS: avoids Cloudflare certificate limits but exposes the VPS IP and drops Cloudflare's proxy protection and the trusted-proxy client IP path (#64). Not recommended.
+
+### What the API/Caddy do
+
+- Routing is by the request's `Host`. On a preview host ONLY `/preview/<token>/...` exists (HTTP and websocket/HMR); everything else (`/api`, `/ws/terminal`, `/lab`, `/`, `/healthz`, admin, uploads) is 404. On every other host `/preview/*` is 404. A bad, unsigned, expired or foreign token on a preview host is 404 (not 403).
+- Preview host headers: `Content-Security-Policy: frame-ancestors <PUBLIC_ORIGINS>` (per-workspace mode; shared mode adds the #60 `sandbox` directive), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, no `X-Frame-Options` (it cannot allow a different origin; `frame-ancestors` does that job) and no CORS allowance (per-workspace). With no `PUBLIC_ORIGINS` the frame-ancestors is `'none'` (previews cannot be framed: fail closed), so **set `PUBLIC_ORIGINS` to the lab origin**.
+- Origin rule on the preview host: no `Origin`, or the page's own origin (shared mode also `null`). The lab origin, another workspace's origin or a stranger's are refused, HTTP and websocket.
+- The app's `Set-Cookie` headers are kept in per-workspace mode with any `Domain=` removed (host-only); in the other modes they are dropped as before. The lab's cookies are host-only on the lab host, so the browser never sends them to a preview host, and the API additionally strips `Cookie`/`Authorization` before forwarding to the app (#60).
+- In per-workspace mode the injected page script no longer installs the in-memory storage stand-in (real storage works); it still carries the reload/scroll hand-off. New workspaces get an `AGENTS.md` that says storage works; workspaces created earlier keep the old wording.
+- `GET /api/config` and the preview endpoints report `isolation: "off" | "shared" | "origin"`; the lab page builds the iframe from the API's absolute URL, uses `allow-same-origin` only for `origin`, never `allow-top-navigation`, and only accepts the page's messages from the exact preview origin.
+
+### Operator steps (per-workspace, option 1)
+
+1. DNS (Cloudflare dashboard, not done by the repo): add a proxied `*` record on the `rarefytech.com` zone pointing at the VPS (same target as `ailabs`). SSL/TLS: nothing to buy; Universal SSL already covers `*.rarefytech.com`. Confirm in SSL/TLS > Edge Certificates that `*.rarefytech.com` is listed.
+2. Cloudflare SSL mode. The lab block uses Caddy's automatic certificate, and Cloudflare is on **Full**. For the preview host Caddy cannot get a public certificate for the wildcard without a DNS-challenge plugin (not installed, and no new packages), so there are two honest choices:
+   - **Full** (not strict): leave `PREVIEW_TLS=internal`. Caddy serves a self-signed (internal CA) certificate for the preview host; Cloudflare accepts it in Full mode but does not validate it. Traffic Cloudflare->VPS is encrypted but the origin identity is not verified. SSL mode is per zone, so this is the same Full the lab already uses.
+   - **Full (strict)**: create a Cloudflare **Origin CA** certificate for `*.rarefytech.com` (+ apex) in SSL/TLS > Origin Server, save it as `infra/preview-origin/origin.pem` and `origin.key` on the VPS (the directory is mounted at `/etc/caddy/preview-origin`, keep the key out of git), and set `PREVIEW_TLS=/etc/caddy/preview-origin/origin.pem /etc/caddy/preview-origin/origin.key`. Then you can switch the zone to Full (strict). The lab block's Let's Encrypt certificate stays valid for strict mode.
+   Caddy's on-demand TLS is not needed (and must not be enabled) because Cloudflare terminates the browser's TLS.
+3. `.env`:
+   ```
+   PREVIEW_ORIGIN_TEMPLATE=https://p-{label}.rarefytech.com
+   PUBLIC_ORIGINS=https://ailabs.rarefytech.com
+   PREVIEW_SITE_ADDRESS=*.rarefytech.com
+   PREVIEW_TLS=internal
+   ```
+4. Caddy block: `cp infra/preview-origin.caddy.example infra/preview-origin.d/preview.caddy` (the Caddyfile already imports `preview-origin.d/*.caddy`; with no file it changes nothing).
+5. Recreate (a restart does not re-read `.env`): `docker compose --env-file .env -f infra/compose.yaml up -d --force-recreate caddy api`. The API refuses to start with a bad template; Caddy refuses a bad Caddyfile (`docker compose ... logs caddy`).
+6. Test: open a lab workspace, start a web app: the Preview iframe should load from `https://p-<32 hex>.rarefytech.com/preview/<token>/`; an app that writes `localStorage` should still have it after the preview reloads and after 30 minutes (token refresh). From a terminal: `curl -si -H 'Host: p-<label>.rarefytech.com' http://127.0.0.1/api/config` (through Caddy) must be 404, `https://ailabs.rarefytech.com/preview/x/` must be 404. Offline proof: `infra/check-caddy-preview-origin.sh` (Caddy container + real local API) and `E2E_PREVIEW_ORIGIN=1 bunx playwright test preview-origin --workers=1` in `e2e/` (two real origins in Chromium: a hostile app, a storage-using app, HMR websocket, two workspaces).
+7. Rollback: empty `PREVIEW_ORIGIN_TEMPLATE` in `.env`, `rm infra/preview-origin.d/preview.caddy`, run the force-recreate above. Previews go straight back to the lab origin under the #60 sandbox; nothing else changes. Browsers have stored data only on the preview origins, which is simply unused afterwards.
+
+### Not verified without the real VPS / Cloudflare
+
+- That the Cloudflare edge certificate for `p-<label>.rarefytech.com` is served (Universal SSL should cover it; confirm in the dashboard), and Full vs Full (strict) with the Origin CA certificate.
+- Websocket upgrades (HMR) through Cloudflare on the wildcard host (Cloudflare supports them on the free plan; the local proof covers the API and Caddy only).
+- Other `*.rarefytech.com` sites for domain-wide cookies, and anything else the wildcard DNS record newly exposes on the VPS: the Caddy block answers only `/preview/*`, everything else is 404.
+- Browser third-party-storage behaviour for a framed preview on a different registrable domain (option 2).
+- The Caddy global `servers { trusted_proxies }` of #64 applies to the preview block as well; the local check proves a non-Cloudflare peer cannot spoof the client IP there, not the Cloudflare-side end to end.
+- Service workers on a preview are scoped to `/preview/<token>/`, which changes with each token; they are not expected to survive a token refresh.
