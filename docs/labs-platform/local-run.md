@@ -27,3 +27,8 @@ grading or snapshots.
 ## Grading switch
 
 `scripts/labs-local.sh` has no grading. When running the full stack (`bun run dev:api`), "Submit for grade" is disabled unless `GRADING_ENABLED=1` is set for the API; otherwise the lab shows "Grading is unavailable right now". With it set, checks run in a throwaway Docker container (runc locally; `GRADING_RUNTIME` overrides, image from `LAB_IMAGE`), no network, read-only input. If Docker or the image is missing the route answers 503; `GRADING_UNSAFE_LOCAL=1` (with `GRADING_ENABLED=1`) runs the check on the host with no isolation, for throwaway dev machines only.
+
+## Student journey regression
+
+`e2e/tests/student-journey.spec.ts` walks one student's day (class code, terminal, files, reload, preview, grade, second device, foreign Origin, unknown id, revoke) with the hardening on. Start the API production-shaped and leave rate limits, `MAX_WORKSPACES_PER_IP`, `PUBLIC_ORIGINS` and `GRADING_ENABLED` unset: `ADMIN_TOKEN=$(openssl rand -hex 16) SEATS_REQUIRED=1 DRIVER=local E2E_TEST_HOOKS=1 API_PORT=3611 bun apps/api/src/index.ts`, plus `API_PORT=3611 bunx vite dev --port 5611` in `apps/web` (build `packages/lab-sdk` and `packages/auth` first).
+Then `cd e2e && E2E_BASE_URL=http://localhost:5611 E2E_ADMIN_TOKEN=<the same token> bunx playwright test student-journey --workers=1`. It takes about 15 s and creates (and revokes) its own seats; run it serially, and expect a skip if the API is not in `SEATS_REQUIRED` mode.
