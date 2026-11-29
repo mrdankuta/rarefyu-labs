@@ -380,6 +380,14 @@ export class DockerDriver implements ExecDriver {
     return [...ids];
   }
 
+  /** `du` inside the container over the home volume (the root fs is read-only, /tmp is RAM). Stopped workspaces keep their last figure. */
+  async diskUsageBytes(sessionId: string): Promise<number> {
+    const r = await this.exec(sessionId, ["du", "-sxk", HOME], { cwd: HOME, timeoutMs: 30_000 });
+    const kb = Number(/^(\d+)/.exec(r.stdout.trim())?.[1]);
+    if (r.exitCode !== 0 && !Number.isFinite(kb)) throw new Error("cannot measure workspace disk usage");
+    return kb * 1024;
+  }
+
   async destroy(sessionId: string): Promise<void> {
     this.dropAttaches(sessionId);
     await this.docker(["rm", "-f", this.cname(sessionId)]);

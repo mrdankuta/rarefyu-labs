@@ -27,6 +27,7 @@ import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
 import { clientIp } from "./client-ip";
+import { DISK_LOW_RETRY_SEC, diskLowBody, diskQuotaBody, diskView, hostDisk, isOverQuota, listUsage, quotaConfig } from "./disk-quota";
 import { RATES, limiter, rateLimitedBody, takeAll } from "./rate-limit";
 import { createHash } from "node:crypto";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
@@ -234,7 +235,8 @@ app.use("/api/playgrounds/:id/*", authz);
 // ownerKey never leaves the server: public() strips it from responses.
 function publicRec(rec: Record<string, unknown>) {
   const { ownerKey: _dropped, seatId: _seat, ...pub } = rec;
-  return pub;
+  const disk = diskView(String(pub.id));
+  return disk ? { ...pub, disk } : pub;
 }
 app.post("/api/playgrounds", async (c) => {
   const body = await c.req.json().catch(() => ({}));
@@ -311,6 +313,10 @@ app.post("/api/playgrounds", async (c) => {
       secure: c.req.header("x-forwarded-proto") === "https",
     });
     ownerKey = identityKey(clientIp(c), sid);
+  }
+  if (hostDisk().low) {
+    c.header("Retry-After", String(DISK_LOW_RETRY_SEC));
+    return c.json(diskLowBody(), 503);
   }
   let rec;
   try {
@@ -519,6 +525,7 @@ app.get("/api/playgrounds/:id/download", async (c) => {
 app.post("/api/playgrounds/:id/upload", async (c) => {
   const rec = getPlayground(c.req.param("id"));
   if (!rec || rec.status === "destroyed") return c.json({ error: "playground not found" }, 404);
+  if (isOverQuota(rec.id)) return c.json(diskQuotaBody(rec.id), 413);
   const len = Number(c.req.header("content-length") ?? 0);
   if (len > UPLOAD_MAX_BYTES + 1024 * 1024)
     return c.json({ error: `upload is larger than ${UPLOAD_MAX_BYTES / (1024 * 1024)} MB — leave out node_modules and build folders` }, 413);
@@ -585,6 +592,7 @@ app.get("/api/playgrounds/:id/files/content", async (c) => {
 
 app.put("/api/playgrounds/:id/files/content", async (c) => {
   if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
+  if (isOverQuota(c.req.param("id"))) return c.json(diskQuotaBody(c.req.param("id")), 413);
   const body = await c.req.json().catch(() => ({}));
   if (!body.path || typeof body.content !== "string")
     return c.json({ error: "need {path, content}" }, 400);
@@ -796,6 +804,10 @@ app.post("/api/guided-sessions", async (c) => {
       { error: q.error, remedy: q.remedy, retryAfterSec: q.retryAfterSec },
       429,
     );
+  if (hostDisk().low) {
+    c.header("Retry-After", String(DISK_LOW_RETRY_SEC));
+    return c.json(diskLowBody(), 503);
+  }
   // Same pause + global/per-IP caps as the main creation route (guided sessions hold a container too).
   try {
     assertCapacity(`${clientIp(c)}::guided`, countGuided());
@@ -981,6 +993,18 @@ function seatTtlMin() {
 }
 
 // --- Class seats (admin only; these hold model keys) ---
+// Operator view of capacity: host free disk, the per-workspace quota and every live workspace's measured usage (no owner/seat data).
+app.get("/api/admin/workspaces", (c) => {
+  const deny = adminDeny(c);
+  if (deny) return denied(c, deny);
+  const q = quotaConfig();
+  return c.json({
+    disk: hostDisk(),
+    quota: { softMb: Math.round(q.softBytes / 1048576), hardMb: Math.round(q.hardBytes / 1048576), intervalSec: q.intervalSec },
+    workspaces: listUsage(),
+  });
+});
+
 app.post("/api/admin/seats", async (c) => {
   const deny = adminDeny(c);
   if (deny) return denied(c, deny);
