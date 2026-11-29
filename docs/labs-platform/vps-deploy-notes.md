@@ -2,6 +2,8 @@
 
 Verified 2026-11-23 on a Hetzner Cloud box (Ubuntu 24.04, 1 vCPU / 1 GB / 19 GB, "labtest"). This size is a smoke test only.
 
+**Class-ready checklist:** run `sudo infra/preclass-check.sh [--probe]` on the box; the ordered procedure with rollbacks is `class-deploy.md` section 9; review findings and their status: [security-status.md](security-status.md).
+
 1. `git ls-files -z | rsync -az --from0 --files-from=- ./ root@HOST:/opt/rarefyu-labs/`
 2. `./infra/provision-vps.sh` (installs Docker + gVisor, builds the base image, verifies it under runsc: all checks passed).
 3. Write `/opt/rarefyu-labs/.env` (ADMIN_TOKEN, PREVIEW_SECRET, BETTER_AUTH_SECRET, POSTGRES_PASSWORD, SITE_ADDRESS=ailabs.rarefytech.com, SEATS_REQUIRED=1, DRIVER=docker-gvisor).
