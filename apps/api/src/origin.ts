@@ -31,7 +31,7 @@ function parts(origin: string): { origin: string; host: string; hostname: string
 }
 
 /** PUBLIC_ORIGINS: comma list of bare origins. Wildcards, paths and junk entries are dropped (they trust nothing). */
-export function publicOrigins(env = process.env.PUBLIC_ORIGINS): string[] {
+export function publicOrigins(env: string | undefined = process.env.PUBLIC_ORIGINS): string[] {
   return (env ?? "")
     .split(",")
     .map((s) => parts(s.trim().replace(/\/+$/, "")))

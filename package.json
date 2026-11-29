@@ -2,7 +2,11 @@
   "name": "rarefyu-labs",
   "private": true,
   "version": "0.1.0",
-  "workspaces": ["apps/*", "packages/*", "e2e"],
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "e2e"
+  ],
   "scripts": {
     "build": "cd packages/lab-sdk && bun run build && cd ../auth && bun run build && cd ../../apps/api && bun run build && cd ../web && bun run build",
     "test": "cd packages/lab-sdk && bun test && cd ../../apps/api && bun test",
@@ -11,5 +15,9 @@
   },
   "devDependencies": {
     "convex": "^1.51.0"
+  },
+  "overrides": {
+    "source-map-js": "^1.2.4",
+    "@better-auth/core>zod": "^4.6.7"
   }
 }
