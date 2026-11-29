@@ -30,6 +30,12 @@ export interface PlaygroundRecord extends Session {
   lostReason?: string;
   /** Persisted tab layout (spec #30); undefined = default layout. */
   layout?: Layout;
+  /** Why a seat workspace ended: lets the client say "class has ended" instead of a bare not-found. */
+  endedReason?: "revoked" | "expired";
+  /** Rotation generation (bumped when the seat is reclaimed on another device); bound into signed preview links. */
+  gen?: number;
+  /** Session ids rotated away from (bounded): their holders are told the seat moved. Never sent to clients. */
+  movedSids?: string[];
 }
 
 const playgrounds = new Map<string, PlaygroundRecord>();
@@ -119,6 +125,33 @@ export function assertCapacity(ownerKey: string, extraRunning = 0) {
     throw capErr(`quota exceeded: ${lim.perIp} concurrent playground sessions per network`, 429, "quota_ip");
   if (running + extraRunning >= lim.global)
     throw capErr("the platform is at capacity right now", 503, "at_capacity");
+}
+
+const MAX_MOVED_SIDS = 8;
+
+/**
+ * Reclaim rotation: hand the seat's workspace to a new session id. Whoever held the old id loses access; the
+ * workspace, its files and its key stay as they are. Synchronous on purpose: when two devices claim at once the
+ * one that gets here last wins, and there is exactly one winner.
+ */
+export function rotateSeatOwner(rec: PlaygroundRecord, newSid: string): void {
+  if (!rec.seatId) return;
+  const old = cookieOfKey(rec.ownerKey);
+  rec.movedSids = [...(rec.movedSids ?? []), old].filter((x) => x !== "anon").slice(-MAX_MOVED_SIDS);
+  rec.ownerKey = `seat:${rec.seatId}::${newSid}`;
+  rec.gen = (rec.gen ?? 0) + 1;
+}
+
+/**
+ * The seat's expiry moved: a live workspace ends at the earlier of (creation + the class workspace lifetime) and the seat's
+ * new expiry, so shortening a class pulls it in (the 15-minute warning still fires) and extending one lifts a workspace
+ * that had been clamped to the old expiry.
+ */
+export function retimeSeatWorkspace(rec: PlaygroundRecord, seatExpiryMs: number, workspaceTtlMin: number): void {
+  if (rec.status === "destroyed") return;
+  const next = Math.min(Date.parse(rec.createdAt) + workspaceTtlMin * 60_000, seatExpiryMs);
+  rec.expiresAt = new Date(next).toISOString();
+  rec.warned = false;
 }
 
 /** The seat's current workspace, if any (anything not destroyed or lost). */

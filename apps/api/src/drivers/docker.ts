@@ -149,7 +149,7 @@ export class DockerDriver implements ExecDriver {
   }
 
   private async state(id: string): Promise<"running" | "stopped" | "missing"> {
-    const r = await this.docker(["inspect", "--format", "{{.State.Running}}", this.cname(id)]);
+    const r = await this.docker(["container", "inspect", "--format", "{{.State.Running}}", this.cname(id)]);
     if (r.exitCode !== 0) return "missing";
     return r.stdout.trim() === "true" ? "running" : "stopped";
   }
@@ -359,7 +359,7 @@ export class DockerDriver implements ExecDriver {
   async address(sessionId: string, port: number): Promise<WorkspaceAddress> {
     await this.ensureRunning(sessionId);
     const r = await this.docker([
-      "inspect", "--format", `{{(index .NetworkSettings.Networks "${this.nname(sessionId)}").IPAddress}}`, this.cname(sessionId),
+      "container", "inspect", "--format", `{{(index .NetworkSettings.Networks "${this.nname(sessionId)}").IPAddress}}`, this.cname(sessionId),
     ]);
     const host = r.stdout.trim();
     if (r.exitCode !== 0 || !host) throw new Error("workspace has no network address");

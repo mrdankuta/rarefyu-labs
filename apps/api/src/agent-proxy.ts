@@ -19,6 +19,7 @@
 import { Hono } from "hono";
 import type { AgentServers, AgentTarget } from "./agent-server";
 import { createSseRedactor, redactJsonText } from "./agent-redact";
+import { trackConn } from "./conns";
 
 export type Access = "ok" | "denied" | "missing" | "paused" | "unavailable";
 
@@ -157,19 +158,28 @@ export function agentRoutes(deps: AgentRouteDeps) {
     const t = await deps.servers.target(id);
     if (!t) return c.json({ error: "agent server is not running", state: "stopped" }, 503);
     const method = c.req.method;
+    // Aborted when the client goes away (e.g. SSE tab closed) AND when the seat ends or moves to another device.
+    const ctl = new AbortController();
+    c.req.raw.signal.addEventListener("abort", () => ctl.abort());
+    const untrack = trackConn(id, () => ctl.abort(), /(?:^|;\s*)rfy_sid=([\w-]+)/.exec(c.req.header("cookie") ?? "")?.[1] ?? "");
+    ctl.signal.addEventListener("abort", untrack);
     const init: RequestInit & { duplex?: string } = {
       method,
       headers: upstreamHeaders(c.req.raw.headers, t),
       redirect: "manual",
-      signal: c.req.raw.signal, // client gone (e.g. SSE tab closed) => upstream request is cancelled
+      signal: ctl.signal,
     };
     if (method !== "GET" && method !== "HEAD") {
       init.body = c.req.raw.body;
       init.duplex = "half";
     }
     try {
-      return await stream(await fetch(`${t.origin}${path}${url.search}`, init));
+      const res = await stream(await fetch(`${t.origin}${path}${url.search}`, init));
+      // Only streams stay open past this handler; everything else is done now.
+      if (!(res.headers.get("content-type") ?? "").includes("text/event-stream")) untrack();
+      return res;
     } catch {
+      untrack();
       return c.json({ error: "agent server stopped responding", state: "unhealthy" }, 502);
     }
   });

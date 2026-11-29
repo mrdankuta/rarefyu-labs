@@ -29,6 +29,15 @@ non-root `student` user. `SEATS_REQUIRED=1` by default.
 Verified (local Convex + real container + headed browser): wrong code → 403, right code →
 workspace with `auth.json` 0600 and "Agent ready · muse-spark-1.3-contributor", same code resumes.
 
+## Seat lifecycle (#63)
+`seats` rows carry optional `expiresAt` (epoch ms; rows without it count as created + 24 h), `revokedAt` and `batch`
+(indexed `by_batch`). `redeem` refuses revoked/expired codes with `reason: "revoked" | "expired"` using the server clock
+(never a client-supplied time). New mutations: `revoke` (by ids, batch or all; idempotent, wipes `key`) and `setExpiry`; `add`
+now takes `expiresAt` and `batch`; `get`/`list` return the lifecycle fields (`list` never returns a key). The API's seat store
+(`apps/api/src/seats.ts`) is the only caller, and `tests/seat-store-contract.ts` runs the same lifecycle checks against the file
+backend (always) and a real Convex backend (`seats-convex.test.ts`, when `CONVEX_URL_TEST` is set; it revokes all seats of that
+deployment, so use a scratch one). Redeploy the Convex functions (`bunx convex deploy`) before the API that needs them.
+
 ## Known gaps
 - Image is 2.77 GB: slim it before asking 60 students to pull it.
 - (Fixed) Sessions now persist to `${DATA_DIR}/sessions.json` and reload before the reconciler

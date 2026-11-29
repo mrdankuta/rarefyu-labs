@@ -16,8 +16,32 @@ export interface Seat {
   id: string;
   code: string;
   label: string;
+  /** The model key. Emptied when the seat is revoked: nothing is left to leak from the seat store. */
   key: string;
   createdAt: string;
+  /** ISO time after which the class code is dead. Absolute: activity never extends it. */
+  expiresAt: string;
+  /** Set when the instructor revoked the seat. Revoked stays revoked (a code is never un-revoked). */
+  revokedAt?: string;
+  /** Everything one add call issued shares a batch, so a class can be revoked in one go. */
+  batch?: string;
+}
+
+export type SeatStatus = "active" | "expired" | "revoked";
+export type SeatState = SeatStatus | "unknown";
+
+/** Default lifetime of a class code: one day (a class day plus slack). SEAT_CODE_TTL_MIN overrides. Not the workspace TTL (SEAT_TTL_MIN). */
+export const DEFAULT_SEAT_CODE_TTL_MIN = 1440;
+export const MAX_SEAT_CODE_TTL_MIN = 60 * 24 * 60; // 60 days
+export function seatCodeTtlMin(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.SEAT_CODE_TTL_MIN ?? DEFAULT_SEAT_CODE_TTL_MIN);
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, MAX_SEAT_CODE_TTL_MIN) : DEFAULT_SEAT_CODE_TTL_MIN;
+}
+
+/** Status of a seat at `now`: revoked beats expired. */
+export function seatStatus(s: Pick<Seat, "expiresAt" | "revokedAt">, now = Date.now()): SeatStatus {
+  if (s.revokedAt) return "revoked";
+  return Date.parse(s.expiresAt) <= now ? "expired" : "active";
 }
 
 // No 0/O/1/I/L: codes get read aloud and typed by hand.
@@ -48,6 +72,10 @@ function load() {
   loaded = f;
   if (!existsSync(f)) return;
   for (const s of JSON.parse(readFileSync(f, "utf8")) as Seat[]) {
+    // Seats written before expiry existed get one counted from their creation, so old codes do not live forever.
+    // (A row with no usable creation time counts from now rather than breaking the whole store.)
+    const created = Date.parse(s.createdAt);
+    s.expiresAt ??= new Date((Number.isFinite(created) ? created : Date.now()) + seatCodeTtlMin() * 60_000).toISOString();
     seats.set(s.id, s);
     byCode.set(normalizeCode(s.code), s.id);
   }
@@ -62,10 +90,10 @@ function save() {
   renameSync(tmp, f);
 }
 
-function fileAdd(input: { label: string; key: string }[]): Seat[] {
+function fileAdd(input: { label: string; key: string }[], expiresAt: string, batch: string): Seat[] {
   load();
   const made = input.map(({ label, key }) => {
-    const seat: Seat = { id: crypto.randomUUID(), code: genCode(), label, key, createdAt: new Date().toISOString() };
+    const seat: Seat = { id: crypto.randomUUID(), code: genCode(), label, key, createdAt: new Date().toISOString(), expiresAt, batch };
     seats.set(seat.id, seat);
     byCode.set(normalizeCode(seat.code), seat.id);
     return seat;
@@ -78,6 +106,28 @@ function fileFind(code: string): Seat | undefined {
   load();
   const id = byCode.get(normalizeCode(code));
   return id ? seats.get(id) : undefined;
+}
+
+function fileRevoke(match: (s: Seat) => boolean, now: string): string[] {
+  load();
+  const done: string[] = [];
+  for (const s of seats.values()) {
+    if (s.revokedAt || !match(s)) continue;
+    s.revokedAt = now;
+    s.key = "";
+    done.push(s.id);
+  }
+  if (done.length) save();
+  return done;
+}
+
+function fileSetExpiry(id: string, expiresAt: string): boolean {
+  load();
+  const s = seats.get(id);
+  if (!s || s.revokedAt) return false;
+  s.expiresAt = expiresAt;
+  save();
+  return true;
 }
 
 function fileGet(id: string): Seat | undefined {
@@ -131,52 +181,121 @@ const secret = () => process.env.CONVEX_ADMIN_SECRET ?? "";
 
 // --- Public API (async; backend chosen per call) ---
 
-export async function addSeats(input: { label: string; key: string }[]): Promise<Seat[]> {
-  if (!convexUrl()) return fileAdd(input);
-  const made = await convex<{ id: string; code: string; label: string }[]>("mutation", "seats:add", { secret: secret(), seats: input });
-  return made.map((m, i) => ({ ...m, key: input[i].key, createdAt: new Date().toISOString() }));
+export async function addSeats(input: { label: string; key: string }[], opts: { expiresInMin?: number } = {}): Promise<Seat[]> {
+  const expiresAt = new Date(Date.now() + (opts.expiresInMin ?? seatCodeTtlMin()) * 60_000).toISOString();
+  const batch = crypto.randomUUID();
+  if (!convexUrl()) return fileAdd(input, expiresAt, batch);
+  const made = await convex<{ id: string; code: string; label: string }[]>("mutation", "seats:add", { secret: secret(), seats: input, expiresAt: Date.parse(expiresAt), batch });
+  return made.map((m, i) => ({ ...m, key: input[i].key, createdAt: new Date().toISOString(), expiresAt, batch }));
 }
 
-/** Resolve a class code to its seat, or undefined. Throws SeatThrottled / SeatBackendError on Convex. */
-export async function findSeatByCode(code: string): Promise<Seat | undefined> {
-  if (!convexUrl()) return fileFind(code);
-  const r = await convex<{ ok: true; id: string; label: string; key: string } | { ok: false; reason: "throttled" | "unknown" }>("mutation", "seats:redeem", { code });
-  if (r.ok) return { id: r.id, code: normalizeCode(code), label: r.label, key: r.key, createdAt: "" };
+export type Redeemed = { ok: true; seat: Seat } | { ok: false; reason: "unknown" | "expired" | "revoked" };
+
+/**
+ * Resolve a class code to its seat for a claim. Revoked and expired codes are refused with their reason.
+ * Throws SeatThrottled / SeatBackendError on Convex.
+ */
+export async function redeemSeatCode(code: string, now = Date.now()): Promise<Redeemed> {
+  if (!convexUrl()) {
+    const s = fileFind(code);
+    if (!s) return { ok: false, reason: "unknown" };
+    const st = seatStatus(s, now);
+    return st === "active" ? { ok: true, seat: s } : { ok: false, reason: st };
+  }
+  const r = await convex<
+    | { ok: true; id: string; label: string; key: string; expiresAt: number }
+    | { ok: false; reason: "throttled" | "unknown" | "expired" | "revoked" }
+  >("mutation", "seats:redeem", { code });
+  if (r.ok) return { ok: true, seat: { id: r.id, code: normalizeCode(code), label: r.label, key: r.key, createdAt: "", expiresAt: new Date(r.expiresAt).toISOString() } };
   if (r.reason === "throttled") throw new SeatThrottled("too many wrong codes");
-  return undefined;
+  return { ok: false, reason: r.reason };
+}
+
+/** Resolve a class code to a usable seat, or undefined (unknown, expired or revoked). */
+export async function findSeatByCode(code: string): Promise<Seat | undefined> {
+  const r = await redeemSeatCode(code);
+  return r.ok ? r.seat : undefined;
 }
 
 export async function getSeat(id: string): Promise<Seat | undefined> {
   if (!convexUrl()) return fileGet(id);
-  const r = await convex<{ id: string; code: string; label: string; key: string } | null>("query", "seats:get", { secret: secret(), id });
-  return r ? { ...r, createdAt: "" } : undefined;
+  const r = await convex<{ id: string; code: string; label: string; key: string; expiresAt: number; revokedAt?: number; batch?: string } | null>("query", "seats:get", { secret: secret(), id });
+  return r ? { ...r, createdAt: "", expiresAt: new Date(r.expiresAt).toISOString(), revokedAt: r.revokedAt ? new Date(r.revokedAt).toISOString() : undefined } : undefined;
 }
 
-export async function listSeats(): Promise<Omit<Seat, "key">[]> {
-  if (!convexUrl()) return fileList().map(({ key: _k, ...rest }) => rest);
-  return convex("query", "seats:list", { secret: secret() });
+export type SeatListing = Omit<Seat, "key"> & { status: SeatStatus };
+
+/** Every seat, including revoked and expired ones, never with its key. Codes are in full here: the HTTP layer masks them. */
+export async function listSeats(): Promise<SeatListing[]> {
+  const now = Date.now();
+  if (!convexUrl()) return fileList().map(({ key: _k, ...rest }) => ({ ...rest, status: seatStatus(rest, now) }));
+  const rows = await convex<{ id: string; code: string; label: string; createdAt: string; expiresAt: number; revokedAt?: number; batch?: string }[]>("query", "seats:list", { secret: secret() });
+  return rows.map((r) => {
+    const x = { ...r, expiresAt: new Date(r.expiresAt).toISOString(), revokedAt: r.revokedAt ? new Date(r.revokedAt).toISOString() : undefined };
+    return { ...x, status: seatStatus(x, now) };
+  });
 }
 
+/** Permanently delete a seat record (housekeeping and tests). Revoking is `revokeSeat`: it keeps the record so the listing can say so. */
 export async function removeSeat(id: string): Promise<boolean> {
   validity.delete(id);
   if (!convexUrl()) return fileRemove(id);
   return convex<boolean>("mutation", "seats:remove", { secret: secret(), id });
 }
 
+/**
+ * Revoke seats. Idempotent: already-revoked seats are left alone. The key is wiped from the record and the validity
+ * cache entry is dropped in the same call, so the very next gate check sees the revocation (no cache window).
+ * Returns the ids revoked now; `unknown` ids are simply not in the result.
+ */
+async function revokeWhere(args: { ids?: string[]; batch?: string; all?: boolean }): Promise<string[]> {
+  const done = convexUrl()
+    ? await convex<string[]>("mutation", "seats:revoke", { secret: secret(), ...args })
+    : fileRevoke((s) => !!args.all || (args.ids?.includes(s.id) ?? false) || (!!args.batch && s.batch === args.batch), new Date().toISOString());
+  validity.clear();
+  return done;
+}
+export async function revokeSeat(id: string): Promise<"revoked" | "already" | "unknown"> {
+  const before = await getSeat(id);
+  if (!before) return "unknown";
+  if (before.revokedAt) return "already";
+  await revokeWhere({ ids: [id] });
+  return "revoked";
+}
+export const revokeBatch = (batch: string) => revokeWhere({ batch });
+export const revokeAllSeats = () => revokeWhere({ all: true });
+
+/** Move a seat's expiry (shorten to end a class early, or extend). Not allowed once revoked. `at` is epoch ms. */
+export async function setSeatExpiry(id: string, at: number): Promise<boolean> {
+  const ok = convexUrl()
+    ? await convex<boolean>("mutation", "seats:setExpiry", { secret: secret(), id, expiresAt: at })
+    : fileSetExpiry(id, new Date(at).toISOString());
+  validity.delete(id);
+  return ok;
+}
+
 const SEAT_VALID_TTL_MS = 5_000;
-const validity = new Map<string, { ok: boolean; at: number }>();
+const validity = new Map<string, { seat: Pick<Seat, "expiresAt" | "revokedAt"> | null; at: number }>();
 
 /**
- * Is this seat still good (exists, not revoked)? Gate for resuming a workspace: a revoked seat must not
- * keep a workspace reachable. Cached for a few seconds so file polling does not hit the seat backend on
- * every request. Throws SeatBackendError when the backend cannot answer; callers fail closed.
+ * Where does this seat stand (active / expired / revoked / unknown)? Gate for resuming a workspace: a revoked or
+ * expired seat must not keep a workspace reachable. The seat backend answer is cached for a few seconds so polling does
+ * not hit it on every request; expiry is judged against the clock on every call (never frozen by the cache) and every
+ * revoke / expiry change made through this module clears the cache, so those take effect at once.
+ * Throws SeatBackendError when the backend cannot answer; callers fail closed.
  */
+export async function seatState(id: string, now = Date.now()): Promise<SeatState> {
+  let hit = validity.get(id);
+  if (!hit || now - hit.at >= SEAT_VALID_TTL_MS) {
+    const s = await getSeat(id);
+    hit = { seat: s ? { expiresAt: s.expiresAt, revokedAt: s.revokedAt } : null, at: now };
+    validity.set(id, hit);
+  }
+  return hit.seat ? seatStatus(hit.seat, now) : "unknown";
+}
+
 export async function seatIsValid(id: string, now = Date.now()): Promise<boolean> {
-  const hit = validity.get(id);
-  if (hit && now - hit.at < SEAT_VALID_TTL_MS) return hit.ok;
-  const ok = !!(await getSeat(id));
-  validity.set(id, { ok, at: now });
-  return ok;
+  return (await seatState(id, now)) === "active";
 }
 
 /** Test helper: forget in-memory state (does not touch the file). */

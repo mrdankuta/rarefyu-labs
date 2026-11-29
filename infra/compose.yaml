@@ -6,8 +6,9 @@
 #   docker compose -f infra/compose.yaml up -d --build
 #
 # api and caddy run on the HOST network: the api must reach each workspace's private
-# bridge network (preview proxy) and mounts the Docker socket (that is what lets it
-# create workspaces; treat the api image as trusted code).
+# bridge network (preview proxy). The api does NOT mount the Docker socket (spec #67): it reaches Docker
+# only through docker-proxy, a filtering proxy that is the one and only holder of /var/run/docker.sock and
+# refuses anything the Docker driver does not need (privileged, host mounts, host namespaces, other images...).
 
 services:
   caddy:
@@ -35,18 +36,47 @@ services:
       PORT: "3000"
       PUBLIC_DEFAULT_LAYOUT: ${PUBLIC_DEFAULT_LAYOUT:-}   # "classic" forces the Classic layout (kill switch for Chat)
 
+  # The ONLY service that mounts the Docker socket (spec #67). It has no network at all (unix sockets only),
+  # a read-only root fs, no capabilities, and serves a filtered Docker API on a socket shared with the api.
+  docker-proxy:
+    build:
+      context: ..
+      dockerfile: infra/docker-proxy/Dockerfile
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    group_add: ["${DOCKER_GID:-999}"]          # lets the unprivileged bun user open /var/run/docker.sock
+    tmpfs: ["/tmp:size=16m"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - docker-proxy-sock:/run/docker-proxy
+    environment:
+      LAB_IMAGE: ${LAB_IMAGE:-rarefyu/base-lab:dev}   # the only image workspaces may run (never pulled: preload it)
+      DOCKER_RUNTIME: ${DOCKER_RUNTIME:-runsc}        # every workspace must use this runtime
+      WORKSPACE_RESOLV_CONF: ${WORKSPACE_RESOLV_CONF:-}  # the only host path that may be bind-mounted (read-only)
+      PROXY_MAX_MEMORY: ${PROXY_MAX_MEMORY:-8g}       # ceilings; the driver's WORKSPACE_* values must stay below them
+      PROXY_MAX_CPUS: ${PROXY_MAX_CPUS:-4}
+    healthcheck:
+      test: ["CMD", "bun", "/app/src/healthcheck.ts"]   # HEAD /_ping through the proxy: proxy and engine both up
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
   api:
     build:
       context: ..
       dockerfile: apps/api/Dockerfile
     restart: unless-stopped
     network_mode: host
-    group_add: ["${DOCKER_GID:-999}"]
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - docker-proxy-sock:/run/docker-proxy   # filtered Docker API only; there is no docker.sock in this container
       - /data/snapshots:/data/snapshots
       - /data/seats:/data/seats               # class seats (model keys), 0600
     environment:
+      DOCKER_HOST: unix:///run/docker-proxy/docker.sock   # the docker CLI (used by the driver) talks to the proxy
       API_PORT: "3000"
       API_HOST: 127.0.0.1                     # loopback only: caddy (host network) proxies to 127.0.0.1:3000 (spec #61)
       DRIVER: ${DRIVER:-docker-gvisor}        # refuses to run workspaces without gVisor
@@ -55,6 +85,7 @@ services:
       DATA_DIR: /data/seats
       SEATS_REQUIRED: ${SEATS_REQUIRED:-0}     # 1 = workspaces need a class code
       SEAT_TTL_MIN: ${SEAT_TTL_MIN:-480}       # class-seat workspace lifetime (minutes)
+      SEAT_CODE_TTL_MIN: ${SEAT_CODE_TTL_MIN:-1440}  # class code validity after issue (minutes, absolute)
       SEAT_DEFAULT_MODEL: ${SEAT_DEFAULT_MODEL:-opencode-go/muse-spark-1.3-contributor}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env (protects kill switch / reconcile)}
       PREVIEW_SECRET: ${PREVIEW_SECRET:?set PREVIEW_SECRET in .env}
@@ -75,7 +106,9 @@ services:
       POSTGRES_URL: ${POSTGRES_URL:-postgres://labs:${POSTGRES_PASSWORD:-labs}@127.0.0.1:5432/labs}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env}
       BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost}
-    depends_on: [postgres]
+    depends_on:
+      postgres: { condition: service_started }
+      docker-proxy: { condition: service_healthy }
 
   postgres:
     image: postgres:16.16-alpine
@@ -89,5 +122,6 @@ services:
     volumes: [pgdata:/var/lib/postgresql/data]
 
 volumes:
+  docker-proxy-sock: {}
   caddy-data: {}
   pgdata: {}
