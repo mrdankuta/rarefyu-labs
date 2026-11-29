@@ -3,14 +3,15 @@
   import DestroyWorkspace from "./DestroyWorkspace.svelte";
   import WorkspaceDrawer from "./WorkspaceDrawer.svelte";
   import { ADMIN_CHANGED } from "$lib/admin-actions";
+  import { signInUrl } from "$lib/admin-gate";
+  import { outcomeFromStatus, startPoller, type PollOutcome } from "$lib/poller";
   import {
-    ariaSort, buildQuery, DEFAULT_VIEW, fmtDuration, fmtExpiry, nextSort, ownerLabel, pollDelay, PAGE_SIZE, STATUS_OPTIONS,
+    ariaSort, buildQuery, DEFAULT_VIEW, fmtDuration, fmtExpiry, nextSort, ownerLabel, PAGE_SIZE, STATUS_OPTIONS,
     type AdminListResponse, type AdminRow, type SortKey, type View,
   } from "$lib/admin-table";
 
   // The admin workspace table (#72). Rendered only inside /admin, after the server-side gate passed; it fetches the
-  // session-only /api/dash/workspaces with the browser's cookie. Polls every few seconds, pauses while the tab is
-  // hidden, backs off after errors, and aborts whatever is in flight when it goes away.
+  // session-only /api/dash/workspaces with the browser's cookie through the shared poller (#73).
   let view = $state<View>({ ...DEFAULT_VIEW });
   let data = $state<AdminListResponse | null>(null);
   let error = $state<string | null>(null);
@@ -42,89 +43,68 @@
     openRow(id);
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
-  let ctrl: AbortController | undefined;
-  let failures = 0;
-  let stopped = false;
-  let seq = 0;
-
-  function schedule() {
-    clearTimeout(timer);
-    if (stopped || sessionLost || document.hidden) return;
-    timer = setTimeout(load, pollDelay(failures));
-  }
-
-  async function load() {
-    if (stopped) return;
-    clearTimeout(timer);
-    ctrl?.abort();
-    const mine = ++seq;
-    const c = (ctrl = new AbortController());
-    try {
-      const res = await fetch(`/api/dash/workspaces?${buildQuery(view)}`, { signal: c.signal, headers: { accept: "application/json" }, cache: "no-store" });
-      if (mine !== seq) return;
-      if (res.status === 401 || res.status === 403) {
-        sessionLost = true;
-        if (res.status === 401) { location.assign("/sign-in?next=%2Fadmin"); return; } // signed out elsewhere: back to sign-in, no polling loop
-        error = "This account is no longer allowed to see this page.";
-        return;
-      }
-      if (!res.ok) throw new Error(`The server answered ${res.status}`);
-      data = (await res.json()) as AdminListResponse;
-      failures = 0;
-      error = null;
-      updatedAt = Date.now();
-      loaded = true;
-    } catch (e) {
-      if ((e as Error).name === "AbortError" || mine !== seq) return;
-      failures += 1;
-      error = `Could not refresh (${(e as Error).message}). Showing the last data; retrying.`;
-      loaded = true;
-    } finally {
-      if (mine === seq) schedule();
-    }
-  }
+  let poller: ReturnType<typeof startPoller> | undefined;
 
   function change(next: Partial<View>, immediate = true) {
     view = { ...view, offset: 0, ...next };
     clearTimeout(debounce);
-    if (immediate) load();
-    else debounce = setTimeout(load, 300);
+    if (immediate) poller?.pollNow();
+    else debounce = setTimeout(() => poller?.pollNow(), 300);
   }
-  const sortBy = (k: SortKey) => { view = nextSort(view, k); load(); };
-  const page = (delta: number) => { view = { ...view, offset: Math.max(0, view.offset + delta * PAGE_SIZE) }; load(); };
-
-  function onVisibility() {
-    if (document.hidden) {
-      clearTimeout(timer);
-      ctrl?.abort();
-    } else load();
-  }
-
-  const onChanged = () => load();
-
-  // The page is signing out (admin:signing-out, +page.svelte): stop polling so a 401 racing the sign-out cannot win the redirect.
-  function onSigningOut() {
-    stopped = true;
-    clearTimeout(timer);
-    clearTimeout(debounce);
-    ctrl?.abort();
-  }
+  const sortBy = (k: SortKey) => { view = nextSort(view, k); poller?.pollNow(); };
+  const page = (delta: number) => { view = { ...view, offset: Math.max(0, view.offset + delta * PAGE_SIZE) }; poller?.pollNow(); };
 
   onMount(() => {
-    document.addEventListener("visibilitychange", onVisibility);
+    const p = (poller = startPoller({
+      run: async (signal): Promise<PollOutcome> => {
+        const res = await fetch(`/api/dash/workspaces?${buildQuery(view)}`, { signal, headers: { accept: "application/json" }, cache: "no-store", redirect: "manual" });
+        const out = outcomeFromStatus(res.status, res.headers.get("retry-after"));
+        if (out.kind === "auth" || out.kind === "rate") return out;
+        if (!res.ok) return { kind: "error", detail: `The server answered ${res.status}` };
+        const body = (await res.json().catch(() => null)) as AdminListResponse | null;
+        if (!body) return { kind: "error", detail: "Unreadable response" };
+        data = body;
+        updatedAt = Date.now();
+        loaded = true;
+        return { kind: "ok" };
+      },
+      onOutcome: (o) => {
+        if (o.kind === "auth") {
+          sessionLost = true;
+          if (o.status === 401) {
+            window.dispatchEvent(new Event("admin:signing-out")); // stop sibling pollers too so only one redirect fires
+            location.assign(signInUrl("/admin"));
+            return;
+          }
+          error = "This account is no longer allowed to see this page.";
+          return;
+        }
+        if (o.kind === "rate") {
+          error = `Too many requests. Showing the last data; retrying in about ${o.retryAfterSec ?? 10} s.`;
+          loaded = true;
+          return;
+        }
+        if (o.kind === "error") {
+          error = `Could not refresh${o.detail ? ` (${o.detail})` : ""}. Showing the last data; retrying.`;
+          loaded = true;
+          return;
+        }
+        error = null;
+      },
+    }));
+
+    const onChanged = () => p.pollNow();
+    // The page is signing out (admin:signing-out, +page.svelte): stop polling so a 401 racing the sign-out cannot win the redirect.
+    const onSigningOut = () => { clearTimeout(debounce); p.stop(); };
+
     document.addEventListener(ADMIN_CHANGED, onChanged); // an admin action (destroy) refetches: the table never edits itself
     window.addEventListener("admin:signing-out", onSigningOut);
-    load();
     return () => {
       document.removeEventListener(ADMIN_CHANGED, onChanged);
       window.removeEventListener("admin:signing-out", onSigningOut);
-      stopped = true;
-      document.removeEventListener("visibilitychange", onVisibility);
-      clearTimeout(timer);
       clearTimeout(debounce);
-      ctrl?.abort();
+      p.stop();
     };
   });
 

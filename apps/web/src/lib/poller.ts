@@ -1,13 +1,13 @@
 /**
- * A small, generic polling loop for dashboard panels (admin host overview now; the workspace table can share it).
+ * A small, generic polling loop for dashboard panels (admin host overview and workspace table share it).
  * One request in flight at a time; no overlap, no pile-up. It stops while the tab is hidden, backs off on errors and on a
- * 429 (honouring Retry-After), aborts in-flight work on stop(), and halts for good on an auth outcome (the caller redirects).
+ * 429 (honouring Retry-After), aborts in-flight work on stop()/hide/preemptive pollNow(), and halts for good on an auth outcome.
  */
 export type PollOutcome =
   | { kind: "ok" }
-  | { kind: "auth" } // 401/403: stop polling; the caller sends the person to sign in
+  | { kind: "auth"; status?: 401 | 403 } // 401/403: stop polling; the caller redirects (401) or shows forbidden (403)
   | { kind: "rate"; retryAfterSec?: number } // 429
-  | { kind: "error" }; // network failure, 5xx, unreadable body
+  | { kind: "error"; detail?: string }; // network failure, 5xx, unreadable body
 
 export const POLL_BASE_MS = 5_000;
 export const POLL_MAX_BACKOFF_MS = 60_000;
@@ -30,7 +30,7 @@ export function nextDelayMs(outcome: PollOutcome, failures: number, baseMs = POL
 /** Map a fetch Response status (+ Retry-After header) to an outcome. */
 export function outcomeFromStatus(status: number, retryAfterHeader?: string | null): PollOutcome {
   if (status >= 200 && status < 300) return { kind: "ok" };
-  if (status === 401 || status === 403) return { kind: "auth" };
+  if (status === 401 || status === 403) return { kind: "auth", status };
   if (status === 429) {
     const n = Math.ceil(Number(retryAfterHeader));
     return { kind: "rate", retryAfterSec: Number.isFinite(n) && n > 0 ? n : undefined };
@@ -63,10 +63,11 @@ export function startPoller(opts: PollerOptions): { stop: () => void; pollNow: (
   let failures = 0;
   let stopped = false;
   let running = false;
+  let seq = 0;
   let phase = opts.phaseMs ?? 0;
 
   const schedule = (ms: number) => {
-    if (stopped) return;
+    if (stopped || isHidden()) return;
     if (timer !== null) clearT(timer);
     timer = setT(() => { timer = null; void tick(); }, ms);
   };
@@ -75,12 +76,14 @@ export function startPoller(opts: PollerOptions): { stop: () => void; pollNow: (
     if (stopped || running) return;
     if (isHidden()) return; // resumed by the visibility listener; nothing runs in a background tab
     running = true;
-    ctrl = new AbortController();
-    const signal = ctrl.signal;
+    const mine = ++seq;
+    const c = (ctrl = new AbortController());
+    const signal = c.signal;
     let outcome: PollOutcome;
     try { outcome = await opts.run(signal); } catch { outcome = { kind: "error" }; }
+    if (mine !== seq) return;
     running = false;
-    if (stopped || signal.aborted) return;
+    if (stopped || signal.aborted || isHidden()) return;
     failures = outcome.kind === "ok" ? 0 : failures + 1;
     opts.onOutcome?.(outcome, failures);
     const d = nextDelayMs(outcome, failures, baseMs);
@@ -91,7 +94,12 @@ export function startPoller(opts: PollerOptions): { stop: () => void; pollNow: (
 
   const onVis = () => {
     if (stopped) return;
-    if (isHidden()) { if (timer !== null) { clearT(timer); timer = null; } return; }
+    if (isHidden()) {
+      if (timer !== null) { clearT(timer); timer = null; }
+      phase = opts.phaseMs ?? 0; // re-arm stagger across tab switches so sibling pollers do not align on resume
+      if (running) { seq++; ctrl?.abort(); running = false; }
+      return;
+    }
     if (timer === null && !running) void tick(); // back in view: refresh now, do not wait out the interval
   };
   const cleanup = () => doc?.removeEventListener("visibilitychange", onVis);
@@ -99,7 +107,12 @@ export function startPoller(opts: PollerOptions): { stop: () => void; pollNow: (
   void tick();
 
   return {
-    pollNow: () => { if (!stopped && !running) { if (timer !== null) { clearT(timer); timer = null; } void tick(); } },
-    stop: () => { stopped = true; if (timer !== null) clearT(timer); timer = null; ctrl?.abort(); cleanup(); },
+    pollNow: () => {
+      if (stopped) return;
+      if (timer !== null) { clearT(timer); timer = null; }
+      if (running) { seq++; ctrl?.abort(); running = false; }
+      void tick();
+    },
+    stop: () => { stopped = true; seq++; running = false; if (timer !== null) clearT(timer); timer = null; ctrl?.abort(); cleanup(); },
   };
 }

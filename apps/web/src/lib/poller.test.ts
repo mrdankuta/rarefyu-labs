@@ -20,8 +20,8 @@ describe("nextDelayMs", () => {
 describe("outcomeFromStatus", () => {
   test("maps statuses", () => {
     expect(outcomeFromStatus(200).kind).toBe("ok");
-    expect(outcomeFromStatus(401).kind).toBe("auth");
-    expect(outcomeFromStatus(403).kind).toBe("auth");
+    expect(outcomeFromStatus(401)).toEqual({ kind: "auth", status: 401 });
+    expect(outcomeFromStatus(403)).toEqual({ kind: "auth", status: 403 });
     expect(outcomeFromStatus(429, "12")).toEqual({ kind: "rate", retryAfterSec: 12 });
     expect(outcomeFromStatus(429, "soon")).toEqual({ kind: "rate", retryAfterSec: undefined });
     expect(outcomeFromStatus(502).kind).toBe("error");
@@ -95,6 +95,71 @@ describe("startPoller: phase offset (two pollers on one page must not burst toge
     expect(timers).toEqual([7500]);
     fns[0](); await flush();
     expect(timers).toEqual([7500, 5000]);
+    p.stop();
+  });
+
+  test("hiding the tab mid-request aborts it without scheduling a timer, and showing again re-arms phaseMs", async () => {
+    let hidden = false;
+    const listeners = new Set<() => void>();
+    const timers: { fn: () => void; ms: number; id: number }[] = [];
+    let nid = 1;
+    const resolvers: ((o: PollOutcome) => void)[] = [];
+    const signals: AbortSignal[] = [];
+    const seen: PollOutcome[] = [];
+    const p = startPoller({
+      run: (s) => { signals.push(s); return new Promise<PollOutcome>((res) => resolvers.push(res)); },
+      onOutcome: (o) => seen.push(o),
+      phaseMs: 2500,
+      isHidden: () => hidden,
+      doc: { addEventListener: (_t: string, f: EventListenerOrEventListenerObject) => listeners.add(f as () => void), removeEventListener: (_t: string, f: EventListenerOrEventListenerObject) => listeners.delete(f as () => void) },
+      setTimer: (fn, ms) => { const id = nid++; timers.push({ fn, ms, id }); return id; },
+      clearTimer: (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); },
+    });
+    expect(signals).toHaveLength(1);
+    hidden = true;
+    listeners.forEach((f) => f());
+    expect(signals[0].aborted).toBe(true);
+    resolvers[0]({ kind: "ok" });
+    await flush();
+    expect(seen).toHaveLength(0);
+    expect(timers).toHaveLength(0);
+
+    hidden = false;
+    listeners.forEach((f) => f());
+    expect(signals).toHaveLength(2);
+    resolvers[1]({ kind: "ok" });
+    await flush();
+    expect(timers.map((t) => t.ms)).toEqual([7500]);
+    p.stop();
+  });
+
+  test("pollNow while a request is in flight aborts the stale one, ignores its settlement, and starts a fresh request", async () => {
+    const resolvers: ((o: PollOutcome) => void)[] = [];
+    const signals: AbortSignal[] = [];
+    const seen: PollOutcome[] = [];
+    const timers: { fn: () => void; ms: number; id: number }[] = [];
+    let nid = 1;
+    const p = startPoller({
+      run: (s) => { signals.push(s); return new Promise<PollOutcome>((res) => resolvers.push(res)); },
+      onOutcome: (o) => seen.push(o),
+      isHidden: () => false,
+      doc: { addEventListener() {}, removeEventListener() {} },
+      setTimer: (fn, ms) => { const id = nid++; timers.push({ fn, ms, id }); return id; },
+      clearTimer: (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); },
+    });
+    expect(signals).toHaveLength(1);
+    p.pollNow();
+    expect(signals[0].aborted).toBe(true);
+    expect(signals).toHaveLength(2);
+    // Old request resolves late — must be ignored
+    resolvers[0]({ kind: "error" });
+    await flush();
+    expect(seen).toHaveLength(0);
+    // Fresh request resolves — accepted
+    resolvers[1]({ kind: "ok" });
+    await flush();
+    expect(seen).toEqual([{ kind: "ok" }]);
+    expect(timers.map((t) => t.ms)).toEqual([5000]);
     p.stop();
   });
 });
