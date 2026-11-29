@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { app } from "../src/app";
 import { adminTokenProblem, tokensEqual } from "../src/admin";
+import { TEST_ADMIN_TOKEN } from "./setup";
 import { clearPlaygrounds, isCreationPaused, setCreationPaused } from "../src/playgrounds";
 
 const STRONG = "t".repeat(8) + "-strong-test-admin-token-" + "9".repeat(8);
@@ -8,7 +9,7 @@ const PLACEHOLDER = "replace-with-long-random"; // the value shipped in .env.exa
 
 beforeEach(() => clearPlaygrounds());
 afterEach(() => {
-  process.env.ADMIN_TOKEN = STRONG;
+  process.env.ADMIN_TOKEN = TEST_ADMIN_TOKEN;
   setCreationPaused(false);
 });
 

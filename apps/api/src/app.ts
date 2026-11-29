@@ -24,6 +24,7 @@ import {
 import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, seatIsValid, type Seat } from "./seats";
 import { driver } from "./drivers";
 import { adminDenied } from "./admin";
+import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
 import { lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
@@ -62,6 +63,12 @@ import { noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisi
 const sessions = new Map<string, unknown>();
 
 export const app = new Hono();
+
+// Cross-site protection: state-changing requests carrying a foreign browser Origin never reach a route (see origin.ts).
+app.use("*", async (c, next) => {
+  if (isStateChanging(c.req.method) && !requestOriginAllowed(c.req.raw)) return c.json(BAD_ORIGIN, 403);
+  await next();
+});
 
 app.get("/healthz", (c) =>
   c.json({ ok: true, service: "api", version: "0.1.0" }),

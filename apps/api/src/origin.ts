@@ -1,0 +1,60 @@
+import { adminTokenProblem, tokensEqual } from "./admin";
+
+/**
+ * Cross-site request protection (CSRF and cross-site websocket hijacking).
+ *
+ * The lab authenticates browsers with a SameSite=Lax cookie, so a state-changing request or websocket upgrade made by
+ * another website must be refused. Rule, for POST/PUT/PATCH/DELETE and every websocket upgrade:
+ *   - `Sec-Fetch-Site: cross-site`                                   -> refuse
+ *   - an `Origin` header (including the literal "null")              -> must be allowed, else refuse
+ *   - neither header (curl, server-to-server, Playwright requests)   -> allowed (not a browser cross-site request)
+ * An Origin is allowed when it is listed in PUBLIC_ORIGINS, or its host:port equals the request's Host header
+ * (same-origin, as behind Caddy), or both it and the Host are loopback (local dev: vite on :5173 -> API on :3000).
+ * A valid admin bearer token exempts a request: browsers never attach it by themselves.
+ */
+const UNSAFE = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
+
+export function publicOrigins(env = process.env.PUBLIC_ORIGINS): string[] {
+  return (env ?? "").split(",").map((s) => s.trim().replace(/\/+$/, "").toLowerCase()).filter(Boolean);
+}
+
+function parts(origin: string): { host: string; hostname: string } | null {
+  try {
+    const u = new URL(origin);
+    return { host: u.host.toLowerCase(), hostname: u.hostname.toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+
+export type OriginHeaders = { origin?: string | null; host?: string | null; secFetchSite?: string | null; authorization?: string | null };
+
+/** True when the request may proceed as far as Origin/CSRF protection is concerned. */
+export function originAllowed(h: OriginHeaders): boolean {
+  const m = /^Bearer (.+)$/.exec(h.authorization ?? "");
+  if (m && !adminTokenProblem() && tokensEqual(m[1]!, process.env.ADMIN_TOKEN!)) return true;
+  if (h.secFetchSite?.toLowerCase() === "cross-site") return false;
+  const origin = h.origin;
+  if (origin === undefined || origin === null || origin === "") return true;
+  if (publicOrigins().includes(origin.replace(/\/+$/, "").toLowerCase())) return true;
+  const o = parts(origin);
+  if (!o) return false; // "null" and anything unparseable
+  const host = (h.host ?? "").toLowerCase();
+  if (host && o.host === host) return true;
+  const hostName = host.replace(/:\d+$/, "");
+  return LOOPBACK.test(o.hostname) && LOOPBACK.test(hostName);
+}
+
+export const isStateChanging = (method: string) => UNSAFE.has(method.toUpperCase());
+
+export const BAD_ORIGIN = { error: "cross-site request refused", code: "bad_origin" } as const;
+
+export function requestOriginAllowed(req: Request): boolean {
+  return originAllowed({
+    origin: req.headers.get("origin"),
+    host: req.headers.get("host") ?? new URL(req.url).host,
+    secFetchSite: req.headers.get("sec-fetch-site"),
+    authorization: req.headers.get("authorization"),
+  });
+}

@@ -1,6 +1,7 @@
 import { agentAccess, agentServers, app, workspaceGate } from "./app";
 import { upstreamPath } from "./agent-proxy";
 import { driver } from "./drivers";
+import { BAD_ORIGIN, requestOriginAllowed } from "./origin";
 import { resolvePreviewTarget } from "./preview-proxy";
 
 type Relay = { target: string; authorization?: string; upstream?: WebSocket; queue: (string | ArrayBuffer | Uint8Array)[] };
@@ -25,6 +26,10 @@ export function startServer(port: number, hostname: string = bindHost()) {
     idleTimeout: 120, // SSE relays: bound idle sockets, well above the agent server's heartbeat interval
     async fetch(req: any, server: any) {
       const url = new URL(req.url);
+      // Cross-site websocket hijacking: a browser page on another origin must not open a socket as the student.
+      if (req.headers.get("upgrade")?.toLowerCase() === "websocket" && !requestOriginAllowed(req)) {
+        return new Response(JSON.stringify(BAD_ORIGIN), { status: 403, headers: { "content-type": "application/json" } });
+      }
       const am = /^\/api\/playgrounds\/([^/]+)\/agent\/api\//.exec(url.pathname);
       if (am && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
         const id = decodeURIComponent(am[1]!);
