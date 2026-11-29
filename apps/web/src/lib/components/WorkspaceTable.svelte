@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import DestroyWorkspace from "./DestroyWorkspace.svelte";
+  import { ADMIN_CHANGED } from "$lib/admin-actions";
   import {
     ariaSort, buildQuery, DEFAULT_VIEW, fmtDuration, fmtExpiry, nextSort, ownerLabel, pollDelay, PAGE_SIZE, STATUS_OPTIONS,
     type AdminListResponse, type SortKey, type View,
@@ -74,10 +76,14 @@
     } else load();
   }
 
+  const onChanged = () => load();
+
   onMount(() => {
     document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener(ADMIN_CHANGED, onChanged); // an admin action (destroy) refetches: the table never edits itself
     load();
     return () => {
+      document.removeEventListener(ADMIN_CHANGED, onChanged);
       stopped = true;
       document.removeEventListener("visibilitychange", onVisibility);
       clearTimeout(timer);
@@ -148,7 +154,7 @@
   <div class="scroll">
     <table data-testid="admin-ws-table" aria-busy={!loaded}>
       <caption class="sr">Workspaces, one row each. Column headers are buttons that sort the table.</caption>
-      <colgroup><col class="w-id" /><col class="w-status" /><col class="w-owner" /><col class="w-seat" /><col class="w-lesson" /><col class="w-num" /><col class="w-num" /><col class="w-num" /><col class="w-time" /><col class="w-flags" /></colgroup>
+      <colgroup><col class="w-id" /><col class="w-status" /><col class="w-owner" /><col class="w-seat" /><col class="w-lesson" /><col class="w-num" /><col class="w-num" /><col class="w-num" /><col class="w-time" /><col class="w-flags" /><col class="w-act" /></colgroup>
       <thead>
         <tr>
           {#each COLS as c}
@@ -159,13 +165,14 @@
             </th>
           {/each}
           <th scope="col" class="c-flags" title="Cheap signals, not probes: P = a preview was seen starting or ready in the last 5 minutes; A = this API has started an agent server for the workspace">Seen</th>
+          <th scope="col" class="c-act"><span class="sr">Actions</span></th>
         </tr>
       </thead>
       <tbody>
         {#if !loaded}
-          <tr><td colspan="10" class="state" data-testid="admin-ws-loading">Loading workspaces…</td></tr>
+          <tr><td colspan="11" class="state" data-testid="admin-ws-loading">Loading workspaces…</td></tr>
         {:else if !data || data.workspaces.length === 0}
-          <tr><td colspan="10" class="state" data-testid="admin-ws-empty">
+          <tr><td colspan="11" class="state" data-testid="admin-ws-empty">
             {view.q || view.status || view.lesson || view.seat ? "No workspaces match these filters." : view.includeEnded ? "No workspaces yet." : "No active workspaces. Tick “Include ended” to see recent ones."}
           </td></tr>
         {:else}
@@ -187,6 +194,7 @@
                 <span class="dot" class:on={w.previewActive} title={w.previewActive ? "Preview seen starting or ready in the last 5 minutes" : "No preview seen recently"} aria-label={w.previewActive ? "Preview seen recently" : "No preview seen recently"}>P</span>
                 <span class="dot" class:on={w.agentActive} title={w.agentActive ? "An agent server was started for this workspace" : "No agent server started"} aria-label={w.agentActive ? "Agent server started" : "No agent server started"}>A</span>
               </td>
+              <td class="c-act">{#if !w.endedAt && w.status !== "destroyed"}<DestroyWorkspace id={w.id} owner={ownerLabel(w.owner)} lesson={w.lessonId} />{/if}</td>
             </tr>
           {/each}
         {/if}
@@ -219,9 +227,9 @@
   .banner.fatal { border-left-color: var(--danger); }
   .banner a { color: var(--link); margin-left: 8px; }
   .scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
-  table { width: 100%; min-width: 1000px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+  table { width: 100%; min-width: 1090px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
   col.w-id { width: 120px; } col.w-status { width: 110px; } col.w-owner { width: 19%; } col.w-seat { width: 11%; } col.w-lesson { width: 11%; }
-  col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 84px; }
+  col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 84px; } col.w-act { width: 92px; }
   th { text-align: left; padding: 0; border-bottom: 1px solid var(--border); background: var(--surface2); }
   th button { all: unset; box-sizing: border-box; width: 100%; padding: 9px 10px; cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); display: flex; gap: 4px; align-items: center; }
   th button:hover { color: var(--text); }

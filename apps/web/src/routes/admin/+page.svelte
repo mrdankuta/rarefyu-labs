@@ -1,6 +1,7 @@
 <script lang="ts">
   import "../../app.css";
   import WorkspaceTable from "$lib/components/WorkspaceTable.svelte";
+  import AuditLog from "$lib/components/AuditLog.svelte";
   let { data } = $props();
   async function signOut() {
     await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
@@ -22,6 +23,9 @@
   <section id="admin-workspaces" data-testid="admin-workspaces">
     <WorkspaceTable />
   </section>
+  <section id="admin-audit" class="audit-section" aria-label="Audit log">
+    <AuditLog />
+  </section>
 </main>
 
 <style>
@@ -30,4 +34,5 @@
   .who { display: flex; gap: 14px; align-items: center; font-size: 14px; color: var(--muted); }
   .who button { color: var(--link); background: none; border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; font: inherit; cursor: pointer; }
   main { padding: 24px; }
+  .audit-section { margin-top: 24px; }
 </style>

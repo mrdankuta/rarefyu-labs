@@ -93,9 +93,43 @@ It **never** returns: model/seat keys, owner keys, session cookies or password h
 - A script that presents `ADMIN_TOKEN` acts as the distinct actor `token`. The dashboard never accepts the token, so human actions always carry a personal identity and automation is still attributable.
 - Instructor/teach actions record the signed-in user id as before.
 
-Where audit entries live: today the existing operator actions write `[audit]` lines to the API log (`$DC logs api | grep '\[audit\]'`) and the teach console keeps a bounded in-memory list.
+## 7a. The admin audit log (#76)
 
-> **Coming with #76:** the durable admin audit log (storage, format, how to read it). Not described here on purpose; this section will be filled in when #76 lands.
+**What it records.** Every administrator action that changes something: destroy a workspace from the dashboard (`POST /api/dash/workspaces/:id/destroy`) and the token-driven script routes (`seats-add`, `seat-revoke`, `seat-expiry`, `kill-switch`, `pause-creation`, `resume-creation`). #77's extend, pause and reconcile actions call the same function, `recordAdminAction(actor, action, target, detail)` in `apps/api/src/admin-audit.ts`. Each call also writes one greppable `[audit] admin ...` line to the API log and adds to the in-memory teach audit list (instructors still see it there); the file below is the durable record.
+
+**Where.** `$AUDIT_FILE`, default `$DATA_DIR/admin-audit.jsonl`. In the compose stack `DATA_DIR=/data/seats`, so it sits next to `seats.json` on the same volume: `/data/seats/admin-audit.jsonl`. The file is mode 0600.
+
+**Why a file and not a table.** It keeps working when Postgres is down (when an operator most needs to destroy things and be on the record), needs no migration, survives API restarts and redeploys with the volume, and can be read from the host with `jq`. The dashboard needs nothing more than "newest first, paged".
+
+**Format.** One JSON object per line, append-only:
+
+```json
+{"id":"1796000000000-000000","at":"2026-11-29T10:15:00.000Z","actor":"user:3f2a...","actorEmail":"boss@example.com","action":"destroy","workspaceId":"<uuid>","seatId":null,"detail":{"result":"destroyed"}}
+```
+
+- `actor`: `user:<account id>` plus `actorEmail` (the address the dashboard header shows) for a signed-in admin, or the literal `token` (no email) for a script presenting `ADMIN_TOKEN`.
+- `detail` is an allowlist of short scalars: `reason`, `result`, `status`, `minutes`, `count`, `paused`. Any other key a caller passes is dropped before it is written (tested with planted canaries), strings are cut at 200 characters and kept on one line.
+- A repeated destroy of an already-ended workspace is recorded too, with `result: "already"` (who tried, when); a destroy of an id the API never held answers 404 and records nothing.
+
+**Append-only.** The API exposes no route and no function that edits or deletes an entry. Each entry is one `O_APPEND` write followed by `fsync`, synchronously, so concurrent requests cannot interleave lines and a crash loses at most the entry in flight. A torn last line is skipped when reading and fenced off by a newline before the next append. If the write fails (disk full, volume gone) the action is **not** undone: the API log gets `[audit] WRITE FAILED`, and the destroy response says `audited: false`. (Root on the host can of course edit the file: it is a record of API actions, not tamper-proof storage; ship it off-box if you need that.)
+
+**Retention.** Bounded on disk: at `AUDIT_MAX_MB` (default 5) the file is renamed `admin-audit.jsonl.1`, older ones shift up, and only `AUDIT_KEEP_FILES` (default 5) files are kept, so about 25 MB, tens of thousands of actions. The oldest are dropped first.
+
+**Reading it.**
+
+- Dashboard: `/admin` has a collapsible "Audit log" panel (time shown relative with the absolute time on hover, who, action, workspace, result), newest first, "Show older" for more. It reads `GET /api/dash/audit?limit=1-200&before=<next>` (admin session only, `no-store`, the cursor is the `next` of the previous page).
+- Host, newest 20 as a table:
+
+```sh
+sudo tail -n 200 /var/lib/docker/volumes/<project>_seats/_data/admin-audit.jsonl | jq -rs 'reverse | .[:20][] | [.at, .actor, (.actorEmail // "-"), .action, (.workspaceId // "-"), (.detail.result // "-")] | @tsv'
+# or inside the container:  $DC exec api sh -c 'tail -n 200 /data/seats/admin-audit.jsonl' | jq -c .
+```
+
+(Find the volume with `docker volume ls | grep seats`. Include `admin-audit.jsonl.1` ... for older history; `jq` on a torn last line prints a parse error for that line only.)
+
+**Never recorded.** Seat codes, model or seat keys, owner keys or cookies, file contents, terminal content, agent conversations, passwords. Workspaces and seats appear only as ids.
+
+**Admin destroy semantics.** Same teardown as a seat revoke: every open terminal/preview/agent socket and stream is closed first, the workspace is marked destroyed (one "ended" entry for the table's Include-ended view, never two), then the container and volume are removed. **No snapshot is taken**: an admin destroy is a trust or ops action and a snapshot would keep the files being removed (the owner's own stop and the TTL expiry still snapshot). It is idempotent and safe to retry.
 
 ## 8. Checks
 
