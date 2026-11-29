@@ -392,6 +392,11 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
       let base: Decision | null = null;
       if (seg.length === 2) base = shape("DELETE", 2, ["force", "v"]);
       else if (act === "json") base = shape("GET", 3, []);
+      else if (act === "stats") {
+        // #75: ONE sample for the admin drawer. `stream=false` is mandatory: a bare /stats streams forever (an open
+        // connection per call), and nothing else (one-shot, anything) is accepted. Workspace containers only (label check below).
+        base = method === "GET" && seg.length === 3 ? only(["stream"]) ?? (q.get("stream") === "false" && q.getAll("stream").length === 1 ? OK : deny("stats must be requested with stream=false")) : null;
+      }
       else if (act === "start") base = shape("POST", 3, []);
       else if (act === "stop") base = shape("POST", 3, ["t"]);
       else if (act === "wait") base = shape("POST", 3, ["condition"]);

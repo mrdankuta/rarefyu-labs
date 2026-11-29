@@ -124,6 +124,21 @@ describe("other endpoints the driver uses", () => {
     await allowed("POST", "/containers/rfy-abc123/stop?t=2");
     await allowed("DELETE", "/containers/rfy-abc123?force=1");
   });
+  test("stats: one non-streaming sample of a workspace container (#75)", async () => {
+    await allowed("GET", "/v1.41/containers/rfy-abc123/stats?stream=false");
+    await allowed("GET", `/containers/${OURS}/stats?stream=false`);
+  });
+  test("stats: streaming, one-shot, extra params, wrong verbs and foreign containers are refused", async () => {
+    for (const u of [
+      "/containers/rfy-abc123/stats", "/containers/rfy-abc123/stats?stream=true", "/containers/rfy-abc123/stats?stream=1",
+      "/containers/rfy-abc123/stats?stream=false&one-shot=true", "/containers/rfy-abc123/stats?stream=false&stream=true",
+      "/containers/rfy-abc123/stats?stream=false&x=1", "/containers/rfy-abc123/stats?one-shot=true", "/containers/rfy-abc123/stats/extra?stream=false",
+      `/containers/${"f".repeat(64)}/stats?stream=false`, // exists, not ours
+      `/containers/${"e".repeat(64)}/stats?stream=false`, // unknown
+      "/containers/json/stats?stream=false", "/containers/create/stats?stream=false",
+    ]) await denied("GET", u);
+    for (const m of ["POST", "DELETE", "PUT"]) await denied(m, "/containers/rfy-abc123/stats?stream=false");
+  });
   test("container by id: ours only (resolved via label)", async () => {
     await allowed("POST", `/containers/${OURS}/start`);
     await allowed("POST", `/containers/${OURS}/wait?condition=next-exit`);

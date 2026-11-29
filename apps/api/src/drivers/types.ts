@@ -61,6 +61,19 @@ export interface SandboxResult {
   outputTruncated: boolean;
 }
 
+/**
+ * A live reading of one workspace's container (#75). Every figure is optional: gVisor (runsc) and some cgroup setups
+ * leave fields at zero or out, and a figure that cannot be derived is left out, never invented.
+ */
+export interface ContainerStats {
+  /** Percent of ONE core (100 = one full core), like `docker stats`. */
+  cpuPercent?: number;
+  memoryUsedBytes?: number;
+  memoryLimitBytes?: number;
+  pids?: number;
+  uptimeSeconds?: number;
+}
+
 export interface ExecDriver {
   readonly backend: "docker-gvisor" | "docker" | "local";
   /** What this backend guarantees; callers refuse weak isolation in production. */
@@ -140,6 +153,12 @@ export interface ExecDriver {
   stopAgentServer(sessionId: string): Promise<void>;
   /** Bytes the workspace's home (the only writable disk) occupies on the host; for the disk-quota reaper (disk-quota.ts). */
   diskUsageBytes(sessionId: string): Promise<number>;
+  /**
+   * OPTIONAL. Live container readings for the admin detail drawer (#75). Backends without containers (local) omit it or
+   * return undefined; callers treat both as "stats unavailable". Costs about a second on Docker (the engine samples twice),
+   * so it is only ever called on demand, never from a poll that runs for every workspace. Never throws.
+   */
+  stats?(sessionId: string): Promise<ContainerStats | undefined>;
   /** Ids of every workspace the backend currently holds (running or hibernated). */
   list(): Promise<string[]>;
   /** Destroy workspace + shells. */

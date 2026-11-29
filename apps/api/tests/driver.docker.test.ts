@@ -15,7 +15,7 @@ const haveRunsc = haveDocker && sh(["info", "--format", "{{json .Runtimes}}"]).o
 const backend = haveRunsc ? "docker-gvisor" : "docker";
 const mk = () => new DockerDriver({ backend, image: IMAGE, memory: "512m" });
 
-driverContract(`docker (${backend})`, mk, { skip: !haveDocker });
+driverContract(`docker (${backend})`, mk, { skip: !haveDocker, stats: "numbers" });
 
 // Real pinned opencode inside the workspace image (skipped if the image predates the pin).
 const imageOpencode = haveDocker

@@ -3,7 +3,8 @@ import { frameFiles, parseTransferResult, type ImportInput, type TransferResult 
 import { assertHomeRel, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox } from "./sandbox";
-import type { CreateOpts, DriverCapabilities, ExecDriver, Isolation, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
+import { computeStats } from "./docker-stats";
+import type { ContainerStats, CreateOpts, DriverCapabilities, ExecDriver, Isolation, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
 const HOME = "/home/student";
 const WORKSPACE = `${HOME}/workspace`;
@@ -395,6 +396,45 @@ export class DockerDriver implements ExecDriver {
       for (const l of r.stdout.split("\n")) if (l.trim()) ids.add(l.trim());
     }
     return [...ids];
+  }
+
+  /** The engine endpoint the CLI itself would use (DOCKER_HOST, or the proxy socket the wrapper binds): asked of the CLI once, so we never guess. */
+  private endpoint: Promise<string | null> | null = null;
+  private engineHost(): Promise<string | null> {
+    this.endpoint ??= this.docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { timeoutMs: 5000 })
+      .then((r) => (r.exitCode === 0 ? r.stdout.trim() || null : null), () => null);
+    return this.endpoint;
+  }
+
+  /** GET one engine JSON document through the same endpoint (so, in production, through the socket proxy's allow-list). */
+  private async engineGet(path: string, timeoutMs: number): Promise<unknown | undefined> {
+    const host = await this.engineHost();
+    if (!host) return undefined;
+    const unix = host.startsWith("unix://") ? host.slice("unix://".length) : null;
+    const base = unix ? "http://docker" : host.startsWith("tcp://") ? `http://${host.slice(6)}` : null;
+    if (!base) return undefined;
+    const res = await fetch(`${base}/v1.41${path}`, { ...(unix ? { unix } : {}), signal: AbortSignal.timeout(timeoutMs) } as RequestInit);
+    return res.ok ? await res.json() : undefined;
+  }
+
+  /**
+   * Live readings for the admin drawer (#75). Two engine GETs, both allow-listed by the socket proxy for workspace
+   * containers only: `/containers/{id}/json` (State.StartedAt) and `/containers/{id}/stats?stream=false`. NOT one-shot:
+   * a one-shot sample carries no previous sample, so there is no CPU delta; stream=false makes the engine sample twice
+   * (about 1 s of engine wall time, little CPU), which is why this is only ever called for an open drawer.
+   */
+  async stats(sessionId: string): Promise<ContainerStats | undefined> {
+    try {
+      const name = this.cname(sessionId);
+      const [info, raw] = await Promise.all([
+        this.engineGet(`/containers/${encodeURIComponent(name)}/json`, 3000),
+        this.engineGet(`/containers/${encodeURIComponent(name)}/stats?stream=false`, 3500),
+      ]);
+      if (raw === undefined) return undefined;
+      return computeStats(raw, (info as { State?: unknown } | undefined)?.State);
+    } catch {
+      return undefined; // engine busy, workspace gone, proxy refused: "unavailable", never an error to the caller
+    }
   }
 
   /** `du` inside the container over the home volume (the root fs is read-only, /tmp is RAM). Stopped workspaces keep their last figure. */

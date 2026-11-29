@@ -36,7 +36,7 @@ const proxy = haveDocker
 afterAll(() => { proxy?.stop(); rmSync(dir, { recursive: true, force: true }); });
 
 const mk = () => new DockerDriver({ backend: "docker-gvisor", runtime, image: IMAGE, memory: "512m", bin: wrapper });
-driverContract(`docker via socket proxy (${runtime})`, mk, { skip: !haveDocker });
+driverContract(`docker via socket proxy (${runtime})`, mk, { skip: !haveDocker, stats: "numbers" });
 
 const t = haveDocker ? test : test.skip;
 // Async on purpose: the proxy runs in this process, so a blocking spawnSync would deadlock it.

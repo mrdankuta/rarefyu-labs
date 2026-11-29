@@ -20,7 +20,7 @@ async function waitFor(get: () => string, needle: string, ms = 5000) {
  * Shared behavior suite every ExecDriver backend must pass (spec #30).
  * Tests external behavior only: what a caller of the driver can observe.
  */
-export function driverContract(name: string, make: () => ExecDriver, opts?: { skip?: boolean }) {
+export function driverContract(name: string, make: () => ExecDriver, opts?: { skip?: boolean; /** "numbers" = a container backend that must report live stats; default: the backend may not. */ stats?: "numbers" }) {
   const d = opts?.skip ? (undefined as unknown as ExecDriver) : make();
   const ids: string[] = [];
   const sid = (tag: string) => {
@@ -41,6 +41,22 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
       expect(["none", "container", "gvisor"]).toContain(caps.isolation);
       expect(typeof caps.hibernate).toBe("boolean");
     });
+
+    t("stats: optional; absent for backends without containers, numbers for Docker", async () => {
+      const id = sid("stats");
+      await d.create(id);
+      const st = d.stats ? await d.stats(id) : undefined;
+      if (opts?.stats !== "numbers") { expect(st).toBeUndefined(); return; }
+      expect(st).toBeDefined();
+      for (const k of ["memoryUsedBytes", "memoryLimitBytes", "pids", "uptimeSeconds"] as const) {
+        expect(typeof st![k]).toBe("number");
+        expect(st![k]!).toBeGreaterThanOrEqual(0);
+      }
+      expect(st!.memoryLimitBytes!).toBeGreaterThan(st!.memoryUsedBytes!);
+      // runsc may report no cpu figure at all; when present it is a sane non-negative number
+      if (st!.cpuPercent !== undefined) { expect(Number.isFinite(st!.cpuPercent)).toBe(true); expect(st!.cpuPercent!).toBeGreaterThanOrEqual(0); }
+      expect(await d.stats!(`contract-nope-${crypto.randomUUID().slice(0, 8)}`)).toBeUndefined(); // a workspace that does not exist
+    }, 30_000);
 
     t("diskUsageBytes sees what the workspace wrote", async () => {
       const id = sid("disk");
