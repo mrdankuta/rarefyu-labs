@@ -69,7 +69,15 @@ export function fakeUpstream(dir: string, labelsFor: (kind: string, ref: string)
             s.write(enc.encode(`HTTP/1.1 ${code} X\r\nContent-Type: application/json\r\nContent-Length: ${b.length}\r\n\r\n${b}`));
           };
           const m = target.match(/^\/(?:v[\d.]+\/)?(containers|networks|exec)\/([0-9a-f]{12,64})\/json/) ?? target.match(/^\/(?:v[\d.]+\/)?(networks)\/([0-9a-f]{12,64})(?:\?|$)/);
-          if (/\/exec\/[0-9a-f]+\/start/.test(target) && headers["upgrade"]) {
+          const isLookup = !!headers["x-rfy-proxy-lookup"];
+          const named = isLookup ? target.match(/^\/(containers|networks|volumes)\/(rfy-[\w.-]+?)(?:\/json)?$/) : null;
+          if (named) {
+            const labels = labelsFor(named[1]!, named[2]!);
+            if (!labels) json(404, { message: "no such object" }); else json(200, { Config: { Labels: labels }, Labels: labels });
+            s.data.buf = new Uint8Array(rest);
+            continue;
+          }
+          if (/\/exec\/[0-9a-f]+\/start/.test(target) && headers["upgrade"] && !/"Detach":\s*true/.test(body)) {
             s.write(enc.encode("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"));
             s.data.raw = true;
             if (rest.length) s.write(rest);

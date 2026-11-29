@@ -6,12 +6,18 @@
 // keeps streaming (logs -f) working; the one hijacking endpoint (exec start) switches to a raw byte tunnel after the
 // forwarded head, with half-close propagated both ways.
 import { chmodSync, unlinkSync } from "node:fs";
-import { decide, mayUpgrade, needsBody, type Decision, type Ownership, type PolicyConfig } from "./policy";
+import { ambiguousKeys, decide, mayUpgrade, needsBody, type Decision, type Owner, type Ownership, type PolicyConfig } from "./policy";
 
 export interface ProxyOptions extends PolicyConfig {
   listen: string;
   upstream: string;
   quiet?: boolean;
+  /** A request (head + body) must arrive completely within this long, or the connection is dropped (slowloris). Default 10s. */
+  headTimeoutMs?: number;
+  /** A non-hijacked connection with no traffic in either direction for this long is dropped. Default 120s. */
+  idleTimeoutMs?: number;
+  /** Concurrent client connections; further ones are closed at once so idle sockets cannot starve the lab. Default 256. */
+  maxConnections?: number;
 }
 
 const enc = new TextEncoder();
@@ -58,6 +64,13 @@ interface Conn {
   passBody: number;
   raw: boolean;
   upgradeAfter?: boolean;
+  /** An Upgrade request was forwarded; hold further client bytes until the engine's answer says whether it hijacked. */
+  awaitUp: boolean;
+  /** First bytes of the engine's answer while awaitUp. */
+  respHead: Uint8Array;
+  /** When the current incomplete request began (slowloris clock), and last traffic either way. */
+  partialSince?: number;
+  last: number;
   closing: boolean;
   busy: boolean;
   out: Out;
@@ -105,33 +118,35 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
 
   // Ownership lookups go straight to upstream on a throwaway connection. Positive answers are cached (ids are immutable).
   const cache = new Set<string>();
-  const getJson = async (path: string): Promise<any | null> => {
+  /** 404 -> "missing"; anything else that is not a clean 200 (engine down, odd status) -> null (treated as foreign). */
+  const getJson = async (path: string): Promise<any | "missing" | null> => {
     try {
       const res = await fetch(`http://docker${path}`, { unix: o.upstream, headers: { "X-Rfy-Proxy-Lookup": "1" } } as RequestInit);
+      if (res.status === 404) { await res.arrayBuffer(); return "missing"; }
       return res.ok ? await res.json() : null;
     } catch { return null; }
   };
   const ownsLabel = (labels: unknown) => !!labels && typeof labels === "object" && typeof (labels as Record<string, unknown>)["rfy.workspace"] === "string";
+  // Only hex ids are cached (immutable, and a positive answer stays true); names are asked every time because a name
+  // can be freed and reused.
+  const lookup = async (key: string, path: string, labelsOf: (j: any) => unknown, cacheable: boolean): Promise<Owner> => {
+    if (cacheable && cache.has(key)) return "ours";
+    const j = await getJson(path);
+    if (j === "missing") return "missing";
+    if (!ownsLabel(labelsOf(j))) return "foreign";
+    if (cacheable) cache.add(key);
+    return "ours";
+  };
+  const isHex = (r: string) => /^[0-9a-f]{12,64}$/.test(r);
   const own: Ownership = {
-    async container(ref) {
-      if (cache.has(`c:${ref}`)) return true;
-      const j = await getJson(`/containers/${ref}/json`);
-      const ok = ownsLabel(j?.Config?.Labels);
-      if (ok) cache.add(`c:${ref}`);
-      return ok;
-    },
-    async network(ref) {
-      if (cache.has(`n:${ref}`)) return true;
-      const j = await getJson(`/networks/${ref}`);
-      const ok = ownsLabel(j?.Labels);
-      if (ok) cache.add(`n:${ref}`);
-      return ok;
-    },
+    container: (ref) => lookup(`c:${ref}`, `/containers/${ref}/json`, (j) => j?.Config?.Labels, isHex(ref)),
+    network: (ref) => lookup(`n:${ref}`, `/networks/${ref}`, (j) => j?.Labels, isHex(ref)),
+    volume: (name) => lookup(`v:${name}`, `/volumes/${name}`, (j) => j?.Labels, false),
     async exec(id) {
       if (cache.has(`e:${id}`)) return true;
       const j = await getJson(`/exec/${id}/json`);
       const cid = typeof j?.ContainerID === "string" ? j.ContainerID : "";
-      const ok = /^[0-9a-f]{12,64}$/.test(cid) && (await own.container(cid));
+      const ok = isHex(cid) && (await own.container(cid)) === "ours";
       if (ok) cache.add(`e:${id}`);
       return ok;
     },
@@ -143,7 +158,22 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
         unix: o.upstream,
         allowHalfOpen: true,
         socket: {
-          data(_s, d) { c.out.write(new Uint8Array(d)); },
+          data(_s, d) {
+            c.last = Date.now();
+            const b = new Uint8Array(d);
+            if (!c.awaitUp) { c.out.write(b); return; }
+            // The engine only hijacks (101) for a real attach; an error or Detach:true is an ordinary HTTP answer and the
+            // connection stays a normal, filtered one. Never treat bytes as a raw tunnel before the 101 is seen.
+            c.respHead = cat(c.respHead, b);
+            if (c.respHead.length < 12) return;
+            const hijacked = dec.decode(c.respHead.subarray(0, 12)) === "HTTP/1.1 101";
+            c.out.write(c.respHead);
+            c.respHead = new Uint8Array(0);
+            c.awaitUp = false;
+            if (hijacked) c.raw = true;
+            c.upgradeAfter = false;
+            void pump(c).catch((e) => { log("error", "?", "?", String(e)); close(c); });
+          },
           drain() { c.up?.drain(); },
           end() { c.out.end(); },
           close() { c.out.end(); },
@@ -161,6 +191,7 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
     c.busy = true;
     try {
       while (!c.closing) {
+        if (c.awaitUp) return;
         if (c.raw) { if (c.buf.length) { c.up!.write(c.buf); c.buf = new Uint8Array(0); } return; }
         if (c.passBody > 0) {
           const n = Math.min(c.passBody, c.buf.length);
@@ -168,7 +199,7 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
           c.up!.write(c.buf.subarray(0, n));
           c.buf = c.buf.subarray(n);
           c.passBody -= n;
-          if (c.passBody === 0 && c.upgradeAfter) c.raw = true;
+          if (c.passBody === 0 && c.upgradeAfter) c.awaitUp = true;
           continue;
         }
         const he = headEnd(c.buf);
@@ -204,11 +235,15 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
 
         // --- body ---
         let body: unknown;
+        let bodyOut: Uint8Array | undefined;
         const inspect = needsBody(method, path);
         if (inspect) {
           if (cl > MAX_JSON_BODY) return fail(403, "Forbidden", "body too large");
           if (c.buf.length < he + cl) return; // wait for the whole body
           try { body = JSON.parse(dec.decode(c.buf.subarray(he, he + cl))); } catch { return fail(403, "Forbidden", "body is not JSON"); }
+          const amb = ambiguousKeys(body);
+          if (amb) return fail(403, "Forbidden", amb);
+          bodyOut = enc.encode(JSON.stringify(body)); // what the engine receives: the validated object, nothing else
         } else if (cl > (mayUpgrade(method, path) ? 4096 : MAX_PLAIN_BODY)) {
           return fail(403, "Forbidden", "unexpected request body");
         }
@@ -223,16 +258,19 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
         const lines = [`${method} ${path}${qs ? `?${qs}` : ""} HTTP/1.1`, "Host: docker"];
         const ct = headers.get("content-type"); if (ct && /^[\w/+.;= -]{1,100}$/.test(ct)) lines.push(`Content-Type: ${ct}`);
         const ua = headers.get("user-agent"); if (ua && /^[\w/. ()-]{1,100}$/.test(ua)) lines.push(`User-Agent: ${ua}`);
-        if (cl || method === "POST" || method === "PUT") lines.push(`Content-Length: ${cl}`);
+        const outLen = bodyOut ? bodyOut.length : cl;
+        if (outLen || method === "POST" || method === "PUT") lines.push(`Content-Length: ${outLen}`);
         if (wantsUpgrade && d.upgrade) lines.push("Connection: Upgrade", "Upgrade: tcp");
         c.up!.write(enc.encode(`${lines.join("\r\n")}\r\n\r\n`));
-        c.buf = c.buf.subarray(he);
-        c.passBody = cl;
+        if (bodyOut) { c.up!.write(bodyOut); c.buf = c.buf.subarray(he + cl); c.passBody = 0; }
+        else { c.buf = c.buf.subarray(he); c.passBody = cl; }
         c.upgradeAfter = wantsUpgrade && !!d.upgrade;
-        if (!cl && c.upgradeAfter) c.raw = true; // after the head, everything is the hijacked stream
+        if (!c.passBody && c.upgradeAfter) c.awaitUp = true; // decided by the engine's answer (101 = hijacked)
       }
     } finally {
       c.busy = false;
+      const partial = !c.raw && !c.awaitUp && (c.buf.length > 0 || c.passBody > 0);
+      c.partialSince = partial ? (c.partialSince ?? Date.now()) : undefined;
     }
   }
 
@@ -242,16 +280,34 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
     c.upSock?.end();
   }
 
+  const conns = new Set<Conn>();
+  const maxConns = o.maxConnections ?? 256;
+  const headMs = o.headTimeoutMs ?? 10_000;
+  const idleMs = o.idleTimeoutMs ?? 120_000;
+  const sweeper = setInterval(() => {
+    const now = Date.now();
+    for (const c of conns) {
+      if (c.raw) continue; // a hijacked terminal may sit idle for hours
+      if ((c.partialSince !== undefined && now - c.partialSince > headMs) || now - c.last > idleMs) close(c);
+    }
+  }, Math.max(25, Math.min(1000, Math.floor(headMs / 3))));
+
   const server = Bun.listen<Conn>({
     unix: o.listen,
     allowHalfOpen: true,
     socket: {
       open(s) {
-        s.data = { buf: new Uint8Array(0), passBody: 0, raw: false, closing: false, busy: false, out: new Out(s) };
+        const c: Conn = { buf: new Uint8Array(0), passBody: 0, raw: false, awaitUp: false, respHead: new Uint8Array(0), last: Date.now(), closing: false, busy: false, out: new Out(s) };
+        s.data = c;
+        if (conns.size >= maxConns) { log("deny", "?", "?", "too many connections"); c.closing = true; s.end(); return; }
+        conns.add(c);
       },
       data(s, d) {
         const c = s.data;
+        if (c.closing) return;
+        c.last = Date.now();
         c.buf = cat(c.buf, new Uint8Array(d));
+        if (c.awaitUp && c.buf.length > 1024 * 1024) { close(c); return; }
         void pump(c).catch((e) => { log("error", "?", "?", String(e)); close(c); });
       },
       drain(s) { s.data.out.drain(); },
@@ -260,10 +316,10 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
         // Client half-close: in a tunnel, pass the EOF to the engine and keep reading its output.
         if (c.raw) c.up?.half(); else close(c);
       },
-      close(s) { s.data.closing = true; s.data.upSock?.end(); },
-      error(s) { s.data.closing = true; s.data.upSock?.end(); },
+      close(s) { s.data.closing = true; s.data.upSock?.end(); conns.delete(s.data); },
+      error(s) { s.data.closing = true; s.data.upSock?.end(); conns.delete(s.data); },
     },
   });
   try { chmodSync(o.listen, 0o660); } catch { /* best effort */ }
-  return { stop: () => server.stop(true) };
+  return { stop: () => { clearInterval(sweeper); server.stop(true); } };
 }

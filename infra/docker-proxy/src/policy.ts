@@ -25,10 +25,15 @@ export interface Req {
   body?: unknown;
 }
 
-/** Answers "does this existing object carry our label?" by asking upstream. Used for hex ids (names are prefix-checked). */
+/** What the engine says about an object: carries our label, does not exist, or exists without it (or could not be asked). */
+export type Owner = "ours" | "missing" | "foreign";
+
+/** Asks upstream "does this existing object carry our label?". Names and ids are both looked up: the `rfy-` prefix alone
+ *  proves nothing (anything on the box can be called rfy-*; only the label proves the proxy created it). */
 export interface Ownership {
-  container(ref: string): Promise<boolean>;
-  network(ref: string): Promise<boolean>;
+  container(ref: string): Promise<Owner>;
+  network(ref: string): Promise<Owner>;
+  volume(name: string): Promise<Owner>;
   exec(id: string): Promise<boolean>;
 }
 
@@ -92,6 +97,29 @@ function filterHasOurLabel(raw: string | null): boolean {
   return false;
 }
 
+/**
+ * Docker's Go decoder matches JSON keys case-insensitively (and folds a few non-ASCII letters), with the last duplicate
+ * winning, while this policy reads exact keys. So `{"Runtime":"runsc","runtime":""}` would pass here and run with the
+ * default runtime there. Refuse any object that has a non-ASCII key or two keys equal ignoring case, at any depth.
+ */
+export function ambiguousKeys(v: unknown, depth = 0): string | undefined {
+  if (depth > 24) return "JSON nested too deeply";
+  if (Array.isArray(v)) {
+    for (const x of v) { const e = ambiguousKeys(x, depth + 1); if (e) return e; }
+  } else if (v !== null && typeof v === "object") {
+    const seen = new Set<string>();
+    for (const [k, x] of Object.entries(v as object)) {
+      if (!/^[\x20-\x7e]*$/.test(k)) return "non-ASCII JSON key";
+      const l = k.toLowerCase();
+      if (seen.has(l)) return "case-variant duplicate JSON key";
+      seen.add(l);
+      const e = ambiguousKeys(x, depth + 1);
+      if (e) return e;
+    }
+  }
+  return undefined;
+}
+
 function wsId(name: string): string { return name.slice(4); }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -132,6 +160,9 @@ function checkContainerCreate(cfg: PolicyConfig, q: URLSearchParams, body: unkno
     LogConfig: (v) => (isObj(v) && !v.Type && isEmpty(v.Config) ? undefined : "default logging only"),
     MemorySwappiness: (v) => (v === -1 || v === 0 || v === null ? undefined : "no"),
     ConsoleSize: (v) => (Array.isArray(v) && v.every((n) => n === 0) ? undefined : "no"),
+    // `[]` is NOT the same as null here: an empty list switches the default /proc masks off (`--security-opt systempaths=unconfined`).
+    MaskedPaths: (v) => (v === null ? undefined : "must be unset"),
+    ReadonlyPaths: (v) => (v === null ? undefined : "must be unset"),
   };
   // Privileged/PidMode/IpcMode/UTSMode/UsernsMode/CgroupParent/CapAdd/Devices/DeviceCgroupRules/DeviceRequests/Mounts/
   // VolumesFrom/PortBindings/PublishAllPorts/Sysctls/ExtraHosts/Links/MaskedPaths/ReadonlyPaths/... have no validator:
@@ -221,13 +252,15 @@ function checkVolumeCreate(body: unknown): Decision {
 
 // ---------------------------------------------------------------------------------------------------------------
 
+// A name that does not exist yet is forwarded so the engine answers 404 itself (idempotent rm/stop keep working);
+// one that exists must carry the label. A hex id must exist and carry it.
 async function ownedContainer(ref: string, own: Ownership): Promise<boolean> {
-  if (NAME.test(ref)) return true;
-  return HEX.test(ref) && (await own.container(ref));
+  if (NAME.test(ref)) return (await own.container(ref)) !== "foreign";
+  return HEX.test(ref) && (await own.container(ref)) === "ours";
 }
 async function ownedNetwork(ref: string, own: Ownership): Promise<boolean> {
-  if (NAME.test(ref)) return true;
-  return HEX.test(ref) && (await own.network(ref));
+  if (NAME.test(ref)) return (await own.network(ref)) !== "foreign";
+  return HEX.test(ref) && (await own.network(ref)) === "ours";
 }
 
 /** Decide one request. Never throws on malformed input: returns a denial. */
@@ -298,7 +331,8 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
     if (seg.length === 2 && seg[1] === "create" && method === "POST") return only([]) ?? checkVolumeCreate(r.body);
     if (seg.length === 2 && (method === "GET" || method === "DELETE")) {
       const e = only(method === "DELETE" ? ["force"] : []); if (e) return e;
-      return /^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}-home$/.test(seg[1]!) ? OK : deny("not a workspace volume");
+      if (!/^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}-home$/.test(seg[1]!)) return deny("not a workspace volume");
+      return (await own.volume(seg[1]!)) !== "foreign" ? OK : deny("not a workspace volume");
     }
   }
 
