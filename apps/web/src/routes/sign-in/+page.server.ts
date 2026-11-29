@@ -33,6 +33,10 @@ export const actions: Actions = {
         headers: {
           "content-type": "application/json",
           accept: "application/json",
+          // Better-Auth and the API's Origin rule (#59) want the browser's Origin, and the API compares it with Host: pass on both,
+          // exactly as Caddy handed them to this server (already vetted by hooks.server.ts). Production: https://<host> and <host>.
+          host: request.headers.get("host") ?? url.host,
+          origin: request.headers.get("origin") || url.origin,
           // Same as the /admin SSR gate: the API's failed-sign-in limiters (#71/#74) must see the visitor, not this process.
           ...(request.headers.get("x-real-client-ip") ? { "x-real-client-ip": request.headers.get("x-real-client-ip")! } : {}),
         },

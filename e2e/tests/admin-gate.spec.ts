@@ -95,3 +95,120 @@ test("a member cannot make themselves an instructor by creating a cohort", async
   expect((await request.post(`${base}/api/teach/announce`, { headers: { origin: base! }, data: { message: "hello class" } })).status()).toBe(403);
   expect((await request.get(`${base}/api/dash/me`)).status()).toBe(403);
 });
+
+// Sign-in must be safe BEFORE the client hydrates (the form's default method is GET): a password must never reach a URL.
+test.describe("sign-in without JavaScript / before hydration never puts the password in a URL", () => {
+  const SECRET = PASSWORD;
+  const watch = (page: Page) => {
+    const urls: string[] = [];
+    page.on("request", (r) => urls.push(r.url()));
+    page.on("response", (r) => urls.push(r.url(), r.headers()["location"] ?? ""));
+    return urls;
+  };
+  const noSecret = (urls: string[]) => {
+    for (const u of urls) {
+      expect(u).not.toContain(SECRET);
+      expect(u).not.toContain(encodeURIComponent(SECRET));
+      expect(u.toLowerCase()).not.toMatch(/[?&]password=/);
+    }
+  };
+
+  test("JavaScript disabled: the form is a POST, signs in, lands on /admin, no password in any URL", async ({ browser, request }) => {
+    const email = `e2e-nojs-${run}@example.test`;
+    await signUp(request, email);
+    await flags(request, email, { role: "admin" });
+    const ctx = await browser.newContext({ javaScriptEnabled: false });
+    const page = await ctx.newPage();
+    const urls = watch(page);
+    await page.goto(`${base}/sign-in?next=%2Fadmin`);
+    expect(await page.locator("form").getAttribute("method")).toMatch(/post/i);
+    await page.getByTestId("signin-email").fill(email);
+    await page.getByTestId("signin-password").fill(PASSWORD);
+    await page.getByTestId("signin-submit").click();
+    await page.waitForURL(`${base}/admin`);
+    await expect(page.getByTestId("admin-heading")).toHaveText("Admin");
+    noSecret(urls);
+    expect(page.url()).not.toContain("password");
+    await ctx.close();
+  });
+
+  test("JavaScript disabled: wrong password re-renders a generic message, keeps the email, never echoes the password", async ({ browser }) => {
+    const ctx = await browser.newContext({ javaScriptEnabled: false });
+    const page = await ctx.newPage();
+    const urls = watch(page);
+    await page.goto(`${base}/sign-in`);
+    await page.getByTestId("signin-email").fill(`nobody-${run}@example.test`);
+    await page.getByTestId("signin-password").fill("wrong-password-0123");
+    await page.getByTestId("signin-submit").click();
+    await expect(page.getByTestId("signin-error")).toHaveText("Wrong email or password.");
+    expect(await page.content()).not.toContain("wrong-password-0123");
+    expect(page.url()).toBe(`${base}/sign-in`);
+    noSecret(urls);
+    await ctx.close();
+  });
+
+  test("submitting BEFORE hydration (script blocked until after the click) is a POST, signs in", async ({ page, request }) => {
+    const email = `e2e-prehydrate-${run}@example.test`;
+    await signUp(request, email);
+    await flags(request, email, { role: "admin" });
+    const urls = watch(page);
+    // Hold every script back so the submit happens on the un-hydrated page.
+    await page.route(/\.(js|mjs)(\?.*)?$/, (route) => route.abort());
+    await page.goto(`${base}/sign-in?next=%2Fadmin`);
+    await page.getByTestId("signin-email").fill(email);
+    await page.getByTestId("signin-password").fill(PASSWORD);
+    await page.getByTestId("signin-submit").click();
+    await page.unroute(/\.(js|mjs)(\?.*)?$/);
+    await page.waitForURL(`${base}/admin`);
+    await expect(page.getByTestId("admin-heading")).toHaveText("Admin");
+    noSecret(urls);
+  });
+
+  test("hydrated flow still works and sends no credentials in any URL", async ({ page, request }) => {
+    const email = `e2e-hydrated-${run}@example.test`;
+    await signUp(request, email);
+    await flags(request, email, { role: "admin" });
+    const urls = watch(page);
+    await signInViaForm(page, email);
+    await page.waitForURL(`${base}/admin`);
+    noSecret(urls);
+  });
+
+  test("a hostile next is ignored (falls back to /admin)", async ({ browser, request }) => {
+    const email = `e2e-next-${run}@example.test`;
+    await signUp(request, email);
+    await flags(request, email, { role: "admin" });
+    const ctx = await browser.newContext({ javaScriptEnabled: false });
+    const page = await ctx.newPage();
+    await page.goto(`${base}/sign-in?next=${encodeURIComponent("//evil.example/x")}`);
+    await page.getByTestId("signin-email").fill(email);
+    await page.getByTestId("signin-password").fill(PASSWORD);
+    await page.getByTestId("signin-submit").click();
+    await page.waitForURL(`${base}/admin`);
+    await ctx.close();
+  });
+
+  test("GET /sign-in with credentials in the query signs nobody in, is bounced to the clean URL and never echoed", async ({ page, request }) => {
+    const email = `e2e-get-${run}@example.test`;
+    await signUp(request, email);
+    const res = await request.get(`${base}/sign-in?email=${encodeURIComponent(email)}&password=${PASSWORD}&next=%2Fadmin`, { maxRedirects: 0 });
+    expect(res.status()).toBe(303);
+    const loc = res.headers()["location"] ?? "";
+    expect(loc).toBe("/sign-in?next=%2Fadmin");
+    expect(res.headers()["set-cookie"] ?? "").toBe("");
+    expect(await res.text()).not.toContain(PASSWORD);
+    await page.goto(`${base}/sign-in?email=${encodeURIComponent(email)}&password=${PASSWORD}&next=%2Fadmin`);
+    await expect(page).toHaveURL(/\/sign-in\?next=%2Fadmin$/);
+    expect(await page.content()).not.toContain(PASSWORD);
+    const me = await page.request.get(`${base}/api/dash/me`);
+    expect(me.status()).toBe(401); // not signed in
+    // the API itself also refuses it
+    const api = await request.get(`${base}/api/auth/sign-in/email?email=${encodeURIComponent(email)}&password=${PASSWORD}`);
+    expect(api.status()).toBe(400);
+  });
+
+  test("a cross-origin form POST to /sign-in is refused (403)", async ({ request }) => {
+    const r = await request.post(`${base}/sign-in`, { headers: { origin: "https://evil.example", "content-type": "application/x-www-form-urlencoded" }, data: "email=a@b.c&password=x" });
+    expect(r.status()).toBe(403);
+  });
+});
