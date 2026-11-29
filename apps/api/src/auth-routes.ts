@@ -28,6 +28,12 @@ export function mountAuth(app: Hono<any>, getHandler: () => (req: Request) => Pr
     const post = c.req.method === "POST";
     const signIn = post && path.startsWith("/api/auth/sign-in/");
     const signUp = post && path.startsWith("/api/auth/sign-up/");
+    // A credential in a URL lands in history, access logs and Referer. Never let one reach the library on any method, and never echo it.
+    const q = new URL(c.req.url).searchParams;
+    if (q.has("password") || q.has("newPassword") || q.has("currentPassword")) {
+      c.header("Cache-Control", "no-store");
+      return c.json({ error: "credentials are never accepted in the URL", code: "credentials_in_url" }, 400);
+    }
     const ip = clientIp(c);
     const failCfg = RATES.authFail();
     const refuse = (retryAfterSec: number) => {

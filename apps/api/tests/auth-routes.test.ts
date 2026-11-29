@@ -31,6 +31,21 @@ describe("auth routes", () => {
     expect((await signIn(a, "198.51.100.9")).status).toBe(401);
   });
 
+  test("credentials in a query string are refused on every method, never reach the library, and are not echoed", async () => {
+    let reached = 0;
+    const a = new Hono();
+    mountAuth(a, () => async () => { reached++; return new Response("{}", { status: 200, headers: { "set-cookie": "session=x" } }); });
+    for (const [method, path] of [["GET", "/api/auth/sign-in/email?email=a@b.c&password=hunter2-hunter2"], ["POST", "/api/auth/sign-in/email?password=hunter2-hunter2"], ["GET", "/api/auth/sign-up/email?password=hunter2-hunter2&name=x"]] as const) {
+      const r = await a.request(path, { method, headers: { "x-real-client-ip": "203.0.113.9" } });
+      expect(r.status).toBe(400);
+      expect(r.headers.get("set-cookie")).toBeNull();
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(await r.text()).not.toContain("hunter2");
+    }
+    expect(reached).toBe(0);
+    expect((await a.request("/api/auth/get-session", { headers: { "x-real-client-ip": "203.0.113.9" } })).status).toBe(200); // ordinary GETs still pass
+  });
+
   test("successful sign-ins do not spend the failure budget", async () => {
     const a = mk(200);
     for (let i = 0; i < 10; i++) expect((await signIn(a)).status).toBe(200);
