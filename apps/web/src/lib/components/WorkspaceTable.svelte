@@ -1,0 +1,250 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import {
+    ariaSort, buildQuery, DEFAULT_VIEW, fmtDuration, fmtExpiry, nextSort, ownerLabel, pollDelay, PAGE_SIZE, STATUS_OPTIONS,
+    type AdminListResponse, type SortKey, type View,
+  } from "$lib/admin-table";
+
+  // The admin workspace table (#72). Rendered only inside /admin, after the server-side gate passed; it fetches the
+  // session-only /api/dash/workspaces with the browser's cookie. Polls every few seconds, pauses while the tab is
+  // hidden, backs off after errors, and aborts whatever is in flight when it goes away.
+  let view = $state<View>({ ...DEFAULT_VIEW });
+  let data = $state<AdminListResponse | null>(null);
+  let error = $state<string | null>(null);
+  let sessionLost = $state(false);
+  let loaded = $state(false);
+  let updatedAt = $state<number | null>(null);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let debounce: ReturnType<typeof setTimeout> | undefined;
+  let ctrl: AbortController | undefined;
+  let failures = 0;
+  let stopped = false;
+  let seq = 0;
+
+  function schedule() {
+    clearTimeout(timer);
+    if (stopped || sessionLost || document.hidden) return;
+    timer = setTimeout(load, pollDelay(failures));
+  }
+
+  async function load() {
+    clearTimeout(timer);
+    ctrl?.abort();
+    const mine = ++seq;
+    const c = (ctrl = new AbortController());
+    try {
+      const res = await fetch(`/api/dash/workspaces?${buildQuery(view)}`, { signal: c.signal, headers: { accept: "application/json" }, cache: "no-store" });
+      if (mine !== seq) return;
+      if (res.status === 401 || res.status === 403) {
+        sessionLost = true;
+        error = res.status === 401 ? "Your session ended. Sign in again to keep watching." : "This account is no longer allowed to see this page.";
+        return;
+      }
+      if (!res.ok) throw new Error(`The server answered ${res.status}`);
+      data = (await res.json()) as AdminListResponse;
+      failures = 0;
+      error = null;
+      updatedAt = Date.now();
+      loaded = true;
+    } catch (e) {
+      if ((e as Error).name === "AbortError" || mine !== seq) return;
+      failures += 1;
+      error = `Could not refresh (${(e as Error).message}). Showing the last data; retrying.`;
+      loaded = true;
+    } finally {
+      if (mine === seq) schedule();
+    }
+  }
+
+  function change(next: Partial<View>, immediate = true) {
+    view = { ...view, offset: 0, ...next };
+    clearTimeout(debounce);
+    if (immediate) load();
+    else debounce = setTimeout(load, 300);
+  }
+  const sortBy = (k: SortKey) => { view = nextSort(view, k); load(); };
+  const page = (delta: number) => { view = { ...view, offset: Math.max(0, view.offset + delta * PAGE_SIZE) }; load(); };
+
+  function onVisibility() {
+    if (document.hidden) {
+      clearTimeout(timer);
+      ctrl?.abort();
+    } else load();
+  }
+
+  onMount(() => {
+    document.addEventListener("visibilitychange", onVisibility);
+    load();
+    return () => {
+      stopped = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      clearTimeout(timer);
+      clearTimeout(debounce);
+      ctrl?.abort();
+    };
+  });
+
+  const COLS: { key: SortKey; label: string; cls?: string }[] = [
+    { key: "created", label: "Workspace", cls: "c-id" },
+    { key: "status", label: "Status", cls: "c-status" },
+    { key: "owner", label: "Owner", cls: "c-owner" },
+    { key: "seat", label: "Seat", cls: "c-seat" },
+    { key: "lesson", label: "Lesson", cls: "c-lesson" },
+    { key: "age", label: "Age", cls: "c-num" },
+    { key: "expires", label: "Expires", cls: "c-num" },
+    { key: "idle", label: "Idle", cls: "c-num" },
+    { key: "activity", label: "Last activity", cls: "c-time" },
+  ];
+  const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const first = $derived(data && data.total ? data.offset + 1 : 0);
+  const last = $derived(data ? data.offset + data.workspaces.length : 0);
+</script>
+
+<section class="ws" aria-labelledby="ws-h">
+  <div class="head">
+    <h2 id="ws-h">Workspaces</h2>
+    <p class="meta" data-testid="admin-ws-count">
+      {#if data}{data.total} {data.total === 1 ? "workspace" : "workspaces"}{#if data.includeEnded} (recently ended included, last {data.endedCap} kept until restart){/if}{/if}
+      {#if updatedAt}<span class="upd">· updated {clock(new Date(updatedAt).toISOString())}</span>{/if}
+    </p>
+  </div>
+
+  <form class="controls" role="search" aria-label="Filter workspaces" onsubmit={(e) => e.preventDefault()}>
+    <label>Search
+      <input type="search" placeholder="id, owner email or seat label" value={view.q} oninput={(e) => change({ q: e.currentTarget.value }, false)} data-testid="admin-ws-search" autocomplete="off" />
+    </label>
+    <label>Status
+      <select value={view.status} onchange={(e) => change({ status: e.currentTarget.value })} data-testid="admin-ws-status">
+        <option value="">All</option>
+        {#each STATUS_OPTIONS as s}<option value={s}>{s}</option>{/each}
+      </select>
+    </label>
+    <label>Lesson
+      <select value={view.lesson} onchange={(e) => change({ lesson: e.currentTarget.value })} data-testid="admin-ws-lesson">
+        <option value="">All</option>
+        {#each data?.facets.lessons ?? [] as l}<option value={l}>{l}</option>{/each}
+        {#if view.lesson && !(data?.facets.lessons ?? []).includes(view.lesson)}<option value={view.lesson}>{view.lesson}</option>{/if}
+      </select>
+    </label>
+    <label>Seat
+      <select value={view.seat} onchange={(e) => change({ seat: e.currentTarget.value })} data-testid="admin-ws-seat">
+        <option value="">All</option>
+        {#each data?.facets.seats ?? [] as s}<option value={s.id}>{s.label ?? s.id.slice(0, 8)}</option>{/each}
+        {#if view.seat && !(data?.facets.seats ?? []).some((s) => s.id === view.seat)}<option value={view.seat}>{view.seat.slice(0, 8)}</option>{/if}
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" checked={view.includeEnded} onchange={(e) => change({ includeEnded: e.currentTarget.checked })} data-testid="admin-ws-ended" /> Include ended</label>
+  </form>
+
+  {#if error}
+    <p class="banner" class:fatal={sessionLost} role="alert" data-testid="admin-ws-error">
+      {error}
+      {#if sessionLost}<a href="/sign-in?next=%2Fadmin">Sign in</a>{/if}
+    </p>
+  {/if}
+
+  <div class="scroll">
+    <table data-testid="admin-ws-table" aria-busy={!loaded}>
+      <caption class="sr">Workspaces, one row each. Column headers are buttons that sort the table.</caption>
+      <colgroup><col class="w-id" /><col class="w-status" /><col class="w-owner" /><col class="w-seat" /><col class="w-lesson" /><col class="w-num" /><col class="w-num" /><col class="w-num" /><col class="w-time" /><col class="w-flags" /></colgroup>
+      <thead>
+        <tr>
+          {#each COLS as c}
+            <th scope="col" class={c.cls} aria-sort={ariaSort(view, c.key)}>
+              <button type="button" onclick={() => sortBy(c.key)} data-testid={`admin-ws-sort-${c.key}`}>
+                {c.label}<span class="arrow" aria-hidden="true">{view.sort === c.key ? (view.dir === "asc" ? "▲" : "▼") : ""}</span>
+              </button>
+            </th>
+          {/each}
+          <th scope="col" class="c-flags">Live</th>
+        </tr>
+      </thead>
+      <tbody>
+        {#if !loaded}
+          <tr><td colspan="10" class="state" data-testid="admin-ws-loading">Loading workspaces…</td></tr>
+        {:else if !data || data.workspaces.length === 0}
+          <tr><td colspan="10" class="state" data-testid="admin-ws-empty">
+            {view.q || view.status || view.lesson || view.seat ? "No workspaces match these filters." : view.includeEnded ? "No workspaces yet." : "No active workspaces. Tick “Include ended” to see recent ones."}
+          </td></tr>
+        {:else}
+          {#each data.workspaces as w (w.id)}
+            <tr data-testid="admin-ws-row" data-id={w.id} data-status={w.status} class:ended={!!w.endedAt}>
+              <td class="c-id"><code title={w.id}>{w.id.slice(0, 8)}</code><span class="sub" title={w.labId}>{w.labId}</span></td>
+              <td class="c-status">
+                <span class={`pill s-${w.status}`}>{w.status}</span>
+                {#if w.lostReason}<span class="sub warn" title={w.lostReason}>{w.lostReason}</span>{/if}
+              </td>
+              <td class="c-owner" title={ownerLabel(w.owner)}>{ownerLabel(w.owner)}</td>
+              <td class="c-seat" title={w.seat?.label ?? ""}>{w.seat ? (w.seat.label ?? w.seat.id.slice(0, 8)) : "—"}</td>
+              <td class="c-lesson" title={w.lessonId ?? ""}>{w.lessonId ?? "—"}</td>
+              <td class="c-num">{fmtDuration(w.ageSec)}</td>
+              <td class="c-num">{w.endedAt ? "ended" : fmtExpiry(w.expiresInSec)}</td>
+              <td class="c-num">{fmtDuration(w.idleSec)}</td>
+              <td class="c-time">{w.endedAt ? clock(w.endedAt) + " (ended)" : clock(w.lastSeenAt)}</td>
+              <td class="c-flags">
+                <span class="dot" class:on={w.previewActive} title={w.previewActive ? "Preview active" : "No preview"} aria-label={w.previewActive ? "Preview active" : "No preview"}>P</span>
+                <span class="dot" class:on={w.agentActive} title={w.agentActive ? "Agent active" : "No agent"} aria-label={w.agentActive ? "Agent active" : "No agent"}>A</span>
+              </td>
+            </tr>
+          {/each}
+        {/if}
+      </tbody>
+    </table>
+  </div>
+
+  {#if data && data.total > PAGE_SIZE}
+    <nav class="pager" aria-label="Workspace pages">
+      <button type="button" onclick={() => page(-1)} disabled={view.offset === 0}>Previous</button>
+      <span>{first}–{last} of {data.total}</span>
+      <button type="button" onclick={() => page(1)} disabled={last >= data.total}>Next</button>
+    </nav>
+  {/if}
+</section>
+
+<style>
+  .ws { display: grid; gap: 12px; }
+  .head { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  h2 { font-family: var(--display); font-size: 17px; margin: 0; }
+  .meta { margin: 0; color: var(--muted); font-size: 13px; min-height: 1.3em; }
+  .upd { font-variant-numeric: tabular-nums; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+  .controls label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+  .controls label.check { display: flex; align-items: center; gap: 6px; padding-bottom: 7px; color: var(--text); font-size: 13px; }
+  input[type="search"], select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; font-size: 13px; min-width: 130px; }
+  input[type="search"] { min-width: 230px; }
+  input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .banner { margin: 0; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--warn); background: var(--surface); border-radius: 6px; font-size: 13px; }
+  .banner.fatal { border-left-color: var(--danger); }
+  .banner a { color: var(--link); margin-left: 8px; }
+  .scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+  table { width: 100%; min-width: 980px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+  col.w-id { width: 120px; } col.w-status { width: 110px; } col.w-owner { width: 19%; } col.w-seat { width: 11%; } col.w-lesson { width: 11%; }
+  col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 66px; }
+  th { text-align: left; padding: 0; border-bottom: 1px solid var(--border); background: var(--surface2); }
+  th button { all: unset; box-sizing: border-box; width: 100%; padding: 9px 10px; cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); display: flex; gap: 4px; align-items: center; }
+  th button:hover { color: var(--text); }
+  th button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+  th[aria-sort="ascending"] button, th[aria-sort="descending"] button { color: var(--text); }
+  .arrow { font-size: 9px; width: 10px; }
+  th.c-flags { padding: 9px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  td { padding: 8px 10px; border-top: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: top; height: 36px; }
+  tbody tr:first-child td { border-top: 0; }
+  td.state { text-align: center; color: var(--muted); padding: 28px 10px; white-space: normal; }
+  .c-num, .c-time { font-variant-numeric: tabular-nums; }
+  code { font-family: var(--mono); font-size: 12px; }
+  .sub { display: block; font-size: 11px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
+  .sub.warn { color: var(--warn); }
+  tr.ended td { color: var(--muted); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; background: var(--accent-soft); color: var(--text); }
+  .pill.s-active { background: var(--ok-soft); color: var(--ok-text); }
+  .pill.s-lost { background: var(--danger-soft); color: var(--danger); }
+  .pill.s-destroyed, .pill.s-sleeping { background: var(--term-btn); color: var(--muted); }
+  .dot { display: inline-grid; place-items: center; width: 20px; height: 20px; margin-right: 4px; border-radius: 50%; font-size: 10px; border: 1px solid var(--border); color: var(--faint); }
+  .dot.on { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok); }
+  .pager { display: flex; gap: 12px; align-items: center; font-size: 13px; color: var(--muted); }
+  .pager button { color: var(--link); background: none; border: 1px solid var(--border); border-radius: 6px; padding: 4px 12px; font: inherit; cursor: pointer; }
+  .pager button:disabled { opacity: .4; cursor: default; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  @media (max-width: 640px) { input[type="search"] { min-width: 0; width: 100%; } .controls label { flex: 1 1 140px; } }
+</style>
