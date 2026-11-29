@@ -22,6 +22,8 @@ async function accountKey(req: Request): Promise<string | null> {
   }
 }
 
+const QUERY_CREDENTIAL_KEYS = new Set(["password", "newpassword", "currentpassword", "pass", "pwd"]);
+
 export function mountAuth(app: Hono<any>, getHandler: () => (req: Request) => Promise<Response> | Response) {
   app.all("/api/auth/*", async (c) => {
     const path = c.req.path;
@@ -30,7 +32,7 @@ export function mountAuth(app: Hono<any>, getHandler: () => (req: Request) => Pr
     const signUp = post && path.startsWith("/api/auth/sign-up/");
     // A credential in a URL lands in history, access logs and Referer. Never let one reach the library on any method, and never echo it.
     const q = new URL(c.req.url).searchParams;
-    if (q.has("password") || q.has("newPassword") || q.has("currentPassword")) {
+    if ([...q.keys()].some((k) => QUERY_CREDENTIAL_KEYS.has(k.toLowerCase()))) {
       c.header("Cache-Control", "no-store");
       return c.json({ error: "credentials are never accepted in the URL", code: "credentials_in_url" }, 400);
     }

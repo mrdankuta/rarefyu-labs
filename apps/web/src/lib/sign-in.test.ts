@@ -20,6 +20,11 @@ describe("stripCredentialParams", () => {
   test("removes credentials, keeps next", () => {
     expect(stripCredentialParams(new URL("http://h/sign-in?email=a@b.c&password=hunter2&next=%2Fadmin"))).toBe("/sign-in?next=%2Fadmin");
     expect(stripCredentialParams(new URL("http://h/sign-in?password=x"))).toBe("/sign-in");
+    expect(stripCredentialParams(new URL("http://h/sign-in?newPassword=x&currentPassword=y"))).toBe("/sign-in");
+  });
+  test("strips next if next itself carries a credential query param", () => {
+    expect(stripCredentialParams(new URL("http://h/sign-in?next=%2Fadmin%3Fpassword%3Dhunter2"))).toBe("/sign-in");
+    expect(stripCredentialParams(new URL("http://h/sign-in?next=%2Fadmin%3FPWD%3Dhunter2"))).toBe("/sign-in");
   });
   test("null when clean", () => expect(stripCredentialParams(new URL("http://h/sign-in?next=%2Fadmin"))).toBeNull());
 });

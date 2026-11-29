@@ -28,13 +28,28 @@ export function formOriginAllowed(h: { origin?: string | null; host?: string | n
 }
 
 /** Query parameters that must never carry credentials: if present on a GET, the request is bounced to the clean URL. */
-export const CREDENTIAL_PARAMS = ["password", "email", "name", "pass", "pwd"];
+export const CREDENTIAL_PARAMS = ["password", "newpassword", "currentpassword", "pass", "pwd", "email", "name"];
+const CREDENTIAL_PARAM_SET = new Set(CREDENTIAL_PARAMS);
 
-/** The sign-in URL with credential params removed (keeps `next`), or null when there is nothing to strip. */
+function hasCredentialQueryParam(rawNext: string): boolean {
+  try {
+    const u = new URL(rawNext, "https://safe.invalid");
+    return [...u.searchParams.keys()].some((k) => CREDENTIAL_PARAM_SET.has(k.toLowerCase()));
+  } catch {
+    return false;
+  }
+}
+
+/** The sign-in URL with credential params removed (keeps `next` unless it carries credentials), or null when clean. */
 export function stripCredentialParams(url: URL): string | null {
   let hit = false;
   const p = new URLSearchParams(url.search);
-  for (const k of [...p.keys()]) if (CREDENTIAL_PARAMS.includes(k.toLowerCase())) { p.delete(k); hit = true; }
+  for (const k of [...p.keys()]) if (CREDENTIAL_PARAM_SET.has(k.toLowerCase())) { p.delete(k); hit = true; }
+  const next = p.get("next");
+  if (next && hasCredentialQueryParam(next)) {
+    p.delete("next");
+    hit = true;
+  }
   if (!hit) return null;
   const s = p.toString();
   return url.pathname + (s ? `?${s}` : "");

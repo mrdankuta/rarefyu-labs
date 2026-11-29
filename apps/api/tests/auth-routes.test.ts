@@ -35,15 +35,25 @@ describe("auth routes", () => {
     let reached = 0;
     const a = new Hono();
     mountAuth(a, () => async () => { reached++; return new Response("{}", { status: 200, headers: { "set-cookie": "session=x" } }); });
-    for (const [method, path] of [["GET", "/api/auth/sign-in/email?email=a@b.c&password=hunter2-hunter2"], ["POST", "/api/auth/sign-in/email?password=hunter2-hunter2"], ["GET", "/api/auth/sign-up/email?password=hunter2-hunter2&name=x"]] as const) {
+    for (const [method, path] of [
+      ["GET", "/api/auth/sign-in/email?email=a@b.c&password=hunter2-hunter2"],
+      ["GET", "/api/auth/sign-in/email?email=a@b.c&Password=hunter2-hunter2"],
+      ["GET", "/api/auth/sign-in/email?email=a@b.c&PASSWORD=hunter2-hunter2"],
+      ["POST", "/api/auth/sign-in/email?password=hunter2-hunter2"],
+      ["GET", "/api/auth/sign-up/email?password=hunter2-hunter2&name=x"],
+      ["GET", "/api/auth/change-password?newPassword=hunter2-hunter2&currentPassword=old"],
+      ["GET", "/api/auth/sign-in/email?pass=hunter2-hunter2"],
+      ["GET", "/api/auth/sign-in/email?pwd=hunter2-hunter2"],
+    ] as const) {
       const r = await a.request(path, { method, headers: { "x-real-client-ip": "203.0.113.9" } });
-      expect(r.status).toBe(400);
+      expect(r.status, `${method} ${path}`).toBe(400);
       expect(r.headers.get("set-cookie")).toBeNull();
       expect(r.headers.get("cache-control")).toBe("no-store");
       expect(await r.text()).not.toContain("hunter2");
     }
     expect(reached).toBe(0);
     expect((await a.request("/api/auth/get-session", { headers: { "x-real-client-ip": "203.0.113.9" } })).status).toBe(200); // ordinary GETs still pass
+    expect((await a.request("/api/auth/callback/google?code=123&state=abc", { headers: { "x-real-client-ip": "203.0.113.9" } })).status).toBe(200);
   });
 
   test("successful sign-ins do not spend the failure budget", async () => {
