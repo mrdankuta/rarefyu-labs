@@ -153,3 +153,34 @@ describe("grade route hook", () => {
     await driver.destroy(id);
   });
 });
+
+describe("review fixes", () => {
+  test("a parallel burst of wrong codes cannot overshoot the per-IP miss budget", async () => {
+    process.env.RATE_CLAIM_MISS_BURST = "10";
+    const ip = { "x-real-client-ip": "198.51.100.80" };
+    const rs = await Promise.all(Array.from({ length: 150 }, (_, i) => post({ seatCode: `PP${i}P-${i}PPP` }, ip)));
+    const reached = rs.filter((r) => r.status === 403).length;
+    expect(reached).toBeLessThanOrEqual(10);
+    expect(rs.filter((r) => r.status === 429).length).toBe(150 - reached);
+  });
+
+  test("the operator's CORRECT token still works while a student on the same NAT IP is hammering wrong ones", async () => {
+    process.env.RATE_ADMIN_FAIL_BURST = "2";
+    const ip = { "x-real-client-ip": "198.51.100.81" };
+    const bad = { ...ip, authorization: "Bearer wrong-wrong-wrong-wrong-wrong" };
+    const rs = [];
+    for (let i = 0; i < 4; i++) rs.push((await app.request("/api/admin/seats", { headers: bad })).status);
+    expect(rs).toEqual([401, 401, 429, 429]);
+    expect((await app.request("/api/admin/seats", { headers: { ...ip, ...ADMIN_AUTH } })).status).toBe(200);
+    // ...and the operator's good requests do not refill the attacker's budget
+    expect((await app.request("/api/admin/seats", { headers: bad })).status).toBe(429);
+  });
+
+  test("case, spacing and dashes in a code are the same bucket; varying them does not dodge the per-code cap", async () => {
+    process.env.RATE_CLAIM_CODE_BURST = "2";
+    const ip = { "x-real-client-ip": "198.51.100.82" };
+    const rs = [];
+    for (const c of ["abcd-efgh", "ABCD EFGH", "AbCdEfGh", "abcd-efgh"]) rs.push((await post({ seatCode: c }, ip)).status);
+    expect(rs).toEqual([403, 403, 429, 429]);
+  });
+});

@@ -309,20 +309,24 @@ app.post("/api/playgrounds", async (c) => {
       [`claim-code:${ip}:${codeKey}`, RATES.claimCode(), "claim"],
     ]);
     if (claimHit) return rateLimited(c, claimHit);
-    const missWait = limiter.peek(`claim-miss:${ip}`, RATES.claimMiss());
-    if (!missWait.ok) return rateLimited(c, { retryAfterSec: missWait.retryAfterSec, scope: "claim" });
+    // Reserve a wrong-guess token BEFORE the (async) lookup so a parallel burst cannot all pass a peek; it is handed back
+    // below unless the code turned out to be unknown.
+    const missCfg = RATES.claimMiss(), missKey = `claim-miss:${ip}`;
+    const missHit = limiter.take(missKey, missCfg);
+    if (!missHit.ok) return rateLimited(c, { retryAfterSec: missHit.retryAfterSec, scope: "claim" });
     let redeemed: Awaited<ReturnType<typeof redeemSeatCode>>;
     try {
       redeemed = await redeemSeatCode(String(body.seatCode));
     } catch (e) {
+      limiter.refund(missKey, missCfg);
       if (e instanceof SeatThrottled) return rateLimited(c, { retryAfterSec: 60, scope: "claim" });
       if (e instanceof SeatBackendError) return c.json({ error: "the class service is unreachable right now — try again in a moment" }, 503);
       throw e;
     }
+    if (redeemed.ok || redeemed.reason !== "unknown") limiter.refund(missKey, missCfg); // a real code is not a guess
     if (!redeemed.ok) {
       if (redeemed.reason === "expired") return c.json({ error: "this class code has expired — ask your instructor for a new one", code: "seat_expired" }, 403);
       if (redeemed.reason === "revoked") return c.json({ error: "this class code is no longer valid — ask your instructor", code: "seat_revoked" }, 403);
-      limiter.take(`claim-miss:${ip}`, RATES.claimMiss());
       return c.json({ error: "unknown class code — check it and try again" }, 403);
     }
     seat = redeemed.seat;
@@ -1026,11 +1030,12 @@ app.get("/api/playgrounds/:id/notices", (c) => {
 // --- Operator controls (kill switch, pause, reconcile). A strong ADMIN_TOKEN is required; without one these routes are disabled (503). ---
 function adminDeny(c: Parameters<typeof clientIp>[0]) {
   const ip = clientIp(c);
-  // Too many wrong tokens from this IP: refuse before looking at the token (slows guessing; keyed by the REAL client IP).
-  const wait = limiter.peek(`admin:${ip}`, RATES.adminFail());
-  if (!wait.ok) return { status: 429 as const, body: rateLimitedBody(wait.retryAfterSec, "admin"), retryAfterSec: wait.retryAfterSec };
-  const d = adminDenied((h) => c.req.header(h));
-  if (d?.status === 401) limiter.take(`admin:${ip}`, RATES.adminFail());
+    const d = adminDenied((h) => c.req.header(h));
+  if (d?.status !== 401) return d; // correct token (null) or admin disabled (503): never counted, never throttled
+  // Wrong token: counted per real IP; over budget answers 429. The correct token is checked FIRST, so a classmate on the
+  // same NAT IP spraying wrong tokens can never lock the operator out of the kill switch.
+  const hit = limiter.take(`admin:${ip}`, RATES.adminFail());
+  if (!hit.ok) return { status: 429 as const, body: rateLimitedBody(hit.retryAfterSec, "admin"), retryAfterSec: hit.retryAfterSec };
   return d;
 }
 function denied(c: any, d: NonNullable<ReturnType<typeof adminDeny>>) {

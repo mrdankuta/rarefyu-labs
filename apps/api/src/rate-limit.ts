@@ -38,6 +38,11 @@ export class RateLimiter {
     while (this.buckets.size > this.maxBuckets) this.buckets.delete(this.buckets.keys().next().value as string);
     return r;
   }
+  /** Give back one token (a reservation that turned out not to be needed). No-op for an evicted key. */
+  refund(key: string, cfg: RateCfg) {
+    const b = this.buckets.get(key);
+    if (b) b.tokens = Math.min(cfg.burst, b.tokens + 1);
+  }
   /** Would a token be available? Spends nothing. */
   peek(key: string, cfg: RateCfg, now = Date.now()): RateResult {
     return this.result(this.fill(key, cfg, now), cfg);
