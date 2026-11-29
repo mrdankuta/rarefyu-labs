@@ -402,7 +402,11 @@ export class DockerDriver implements ExecDriver {
   private endpoint: Promise<string | null> | null = null;
   private engineHost(): Promise<string | null> {
     this.endpoint ??= this.docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { timeoutMs: 5000 })
-      .then((r) => (r.exitCode === 0 ? r.stdout.trim() || null : null), () => null);
+      .then((r) => {
+        const h = r.exitCode === 0 ? r.stdout.trim() || null : null;
+        if (!h) this.endpoint = null;
+        return h;
+      }, () => { this.endpoint = null; return null; });
     return this.endpoint;
   }
 

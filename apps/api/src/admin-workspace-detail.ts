@@ -1,5 +1,6 @@
 import { projectAdminWorkspace, type AdminWorkspace } from "./admin-workspaces";
 import { getAudit, redact, type AuditRecord } from "./agent";
+import { scrubString } from "./agent-redact";
 import { getAttempts } from "./checks";
 import { driver as defaultDriver } from "./drivers";
 import type { ContainerStats, ExecDriver } from "./drivers/types";
@@ -62,7 +63,8 @@ function cleanStats(s: ContainerStats | undefined) {
 const EXTRA_SECRETS: [RegExp, string][] = [
   [/authorization["']?\s*[:=]\s*["']?[^\s"',;}]+(\s+[^\s"',;}]+)?/gi, "authorization: [REDACTED]"],
   [/\bbearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"],
-  [/\b[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Za-z0-9_]*\s*=\s*\S+/gi, "[REDACTED]"],
+  [/\b[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|URL|URI|DSN|COOKIE|SESSION|PAT|JWT)[A-Za-z0-9_]*\s*=\s*\S+/gi, "[REDACTED]"],
+  [/\b[A-Z][A-Z0-9_]{2,}\s*=\s*(?:"[^"]*"|'[^']*'|\S+)/g, "[REDACTED]"],
   [/\bsk-[A-Za-z0-9_-]{6,}/g, "[REDACTED]"],
   [/\b[A-Za-z0-9_-]{32,}\b/g, "[REDACTED]"], // long opaque runs: keys, tokens, hashes
 ];
@@ -71,7 +73,7 @@ const CONTROL = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+", "g
 const printable = (s: string) => s.replace(CONTROL, " ");
 
 export function scrubAuditText(text: string, known: string[] = []): string {
-  let out = redact(text);
+  let out = scrubString(redact(text));
   for (const [re, to] of EXTRA_SECRETS) out = out.replace(re, to);
   for (const k of known) if (k.length >= 4) out = out.split(k).join("[REDACTED]");
   return out;
@@ -116,7 +118,17 @@ export async function adminWorkspaceDetail(id: string, now = Date.now()): Promis
   const sid = p.rec.id;
   // Exact secrets of THIS workspace are scrubbed from the audit text on top of the patterns (a seat key has no fixed shape).
   const seat = p.rec.seatId ? await getSeat(p.rec.seatId).catch(() => undefined) : undefined;
-  const known = [seat?.key, seat?.code, p.rec.ownerKey].filter((x): x is string => typeof x === "string" && x.length > 0);
+  const ownerSuffix = p.rec.ownerKey?.includes("::") ? p.rec.ownerKey.split("::").slice(1).join("::") : undefined;
+  const known = [
+    seat?.key,
+    seat?.code,
+    p.rec.ownerKey,
+    ownerSuffix,
+    ...(p.rec.movedSids ?? []),
+    ...[process.env.PREVIEW_SECRET, process.env.ADMIN_TOKEN, process.env.BETTER_AUTH_SECRET].filter(
+      (s): s is string => typeof s === "string" && s.length >= 6,
+    ),
+  ].filter((x): x is string => typeof x === "string" && x.length > 0);
   const stats = !p.ended && w.status === "active" ? await liveStats(sid, now) : undefined;
   const ago = Date.parse(w.lastSeenAt);
   return {

@@ -12,6 +12,7 @@ import { LocalDriver } from "../src/drivers/local";
 import type { ContainerStats, ExecDriver } from "../src/drivers/types";
 import { clearGrading, gradeWorkspace } from "../src/grading";
 import { clearPlaygrounds, createPlayground, destroyPlayground } from "../src/playgrounds";
+import { signPreview } from "../src/preview";
 import { addSeats, resetSeatsCache } from "../src/seats";
 import { ADMIN_AUTH } from "./setup";
 
@@ -192,15 +193,16 @@ describe("agent audit tail: redacted, short, no contents", () => {
   test("canary secrets in commands and paths never appear; file contents and outputs never appear", async () => {
     const [seat] = await addSeats([{ label: "Ada", key: SEAT_KEY }]);
     const rec = createPlayground({ ownerKey: `seat:${seat!.id}::sidX`, seatId: seat!.id });
+    const previewTok = signPreview(rec.id, 3000);
     process.env.CANARY_ENV_VALUE = "env-value-canary-zzz9";
     await submitRun(rec.id, [
       { tool: "fs.write", args: { path: "notes.txt", content: `${FILE_BODY} ${CANARY_SK}` } },
       { tool: "exec", args: { cmd: `curl -H "Authorization: Bearer ${CANARY_BEARER}" http://169.254.169.254/ --key ${SEAT_KEY}` } }, // forbidden: logged "blocked"
-      { tool: "exec", args: { cmd: `OPENCODE_API_KEY=${CANARY_GH} MY_SECRET=hunter2hunter2 ls` } },
+      { tool: "exec", args: { cmd: `OPENCODE_API_KEY=${CANARY_GH} MY_SECRET=hunter2hunter2 CANARY_ENV_VALUE=env-value-canary-zzz9 DATABASE_URL=postgres://user:dbpass99@host/db echo https://api.example/wrk_CanaryOrg99/billing /preview/${previewTok}/` } },
     ], { allowed: ["fs.write", "exec"], approvalRequired: [], forbidden: [] });
     const { body, text } = await get(rec.id);
     expect(body.agentAudit.length).toBeGreaterThanOrEqual(2);
-    for (const s of [CANARY_SK, CANARY_GH, CANARY_BEARER, FILE_BODY, SEAT_KEY, seat!.code, "hunter2hunter2"]) expect(text).not.toContain(s);
+    for (const s of [CANARY_SK, CANARY_GH, CANARY_BEARER, FILE_BODY, SEAT_KEY, seat!.code, "hunter2hunter2", "env-value-canary-zzz9", "dbpass99", "wrk_CanaryOrg99", previewTok]) expect(text).not.toContain(s);
     // the write is summarised by its path only
     const w = body.agentAudit.find((a: any) => a.tool === "fs.write");
     expect(w.summary).toBe("notes.txt");
@@ -221,8 +223,19 @@ describe("agent audit tail: redacted, short, no contents", () => {
   });
 
   test("scrubAuditText patterns", () => {
-    const cases = ["Authorization: Bearer abc.def.ghi", "authorization=Basic dXNlcjpwYXNz", "export ANTHROPIC_API_KEY=abc123", "DB_PASSWORD=p@ss", "sk-live-abcdef123456", "ghp_0123456789abcdef", "x".repeat(40)];
+    const cases = [
+      "Authorization: Bearer abc.def.ghi",
+      "authorization=Basic dXNlcjpwYXNz",
+      "export ANTHROPIC_API_KEY=abc123",
+      "DB_PASSWORD=p@ss",
+      "DATABASE_URL=postgres://u:p@h/db",
+      "CANARY_ENV=val123",
+      "sk-live-abcdef123456",
+      "ghp_0123456789abcdef",
+      "x".repeat(40),
+    ];
     for (const c of cases) expect(scrubAuditText(c)).toContain("[REDACTED]");
+    expect(scrubAuditText("https://x.test/wrk_abc123/billing")).not.toContain("wrk_abc123");
     expect(scrubAuditText("ls -la src")).toBe("ls -la src");
     expect(scrubAuditText("cat my-seat-key-123456", ["my-seat-key-123456"])).toBe("cat [REDACTED]");
   });
