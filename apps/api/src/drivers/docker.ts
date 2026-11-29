@@ -382,8 +382,12 @@ export class DockerDriver implements ExecDriver {
 
   /** `du` inside the container over the home volume (the root fs is read-only, /tmp is RAM). Stopped workspaces keep their last figure. */
   async diskUsageBytes(sessionId: string): Promise<number> {
-    const r = await this.exec(sessionId, ["du", "-sxk", HOME], { cwd: HOME, timeoutMs: 30_000 });
+    // `timeout` runs INSIDE the container: killing only the docker CLI on our side would leave a stuck du running in the
+    // sandbox, and every reaper pass would stack another one. 124 (timeout) / 137 (-k) = the tree is too big to walk.
+    const r = await this.exec(sessionId, ["timeout", "-k", "1", "25", "du", "-sxk", HOME], { cwd: HOME, timeoutMs: 35_000 });
     const kb = Number(/^(\d+)/.exec(r.stdout.trim())?.[1]);
+    if (r.exitCode === 124 || r.exitCode === 137 || r.exitCode === -1 || r.exitCode === 143)
+      throw Object.assign(new Error("workspace disk usage could not be measured in time"), { code: "timeout" });
     if (r.exitCode !== 0 && !Number.isFinite(kb)) throw new Error("cannot measure workspace disk usage");
     return kb * 1024;
   }

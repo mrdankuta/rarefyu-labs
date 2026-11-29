@@ -149,3 +149,51 @@ describe("global free-disk guard", () => {
     expect(JSON.stringify(view)).not.toMatch(/ownerKey|seatId/);
   });
 });
+
+describe("review fixes: runaway trees and overlapping passes", () => {
+  test("a tree too big to walk in time counts as over quota (it must not escape the reaper by timing out)", async () => {
+    const { id, h } = await make();
+    setUsageMeter(async () => { throw Object.assign(new Error("du timed out"), { code: "timeout" }); });
+    await reapDisk();
+    expect(diskStatus(id)).toMatchObject({ over: true });
+    expect((await upload(id, h)).status).toBe(413);
+  });
+
+  test("an ordinary meter failure still just skips that workspace", async () => {
+    const { id } = await make();
+    setUsageMeter(async () => { throw new Error("container busy"); });
+    const r = await reapDisk();
+    expect(r.measured).toBe(0);
+    expect(diskStatus(id)).toBeUndefined();
+  });
+
+  test("passes never overlap: a second pass while one is running measures nothing", async () => {
+    await make();
+    let calls = 0, release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    setUsageMeter(async () => { calls++; await gate; return 1; });
+    const first = reapDisk();
+    const second = await reapDisk();
+    expect(second.measured).toBe(0);
+    release();
+    expect((await first).measured).toBe(1);
+    expect(calls).toBe(1);
+  });
+
+  test("docker driver: du runs under `timeout` inside the container (killing the CLI would leave it running) and a timeout is reported as such", async () => {
+    const { mkdtempSync, writeFileSync, chmodSync, readFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { DockerDriver } = await import("../src/drivers/docker");
+    const dir = mkdtempSync(join(tmpdir(), "fakedocker-"));
+    const bin = join(dir, "docker");
+    writeFileSync(bin, `#!/bin/sh\necho "$@" > ${dir}/argv\nexit 124\n`);
+    chmodSync(bin, 0o755);
+    try {
+      const d = new DockerDriver({ bin, backend: "docker" });
+      const err = await d.diskUsageBytes("abc").catch((e) => e);
+      expect((err as any).code).toBe("timeout");
+      expect(readFileSync(join(dir, "argv"), "utf8")).toMatch(/\btimeout -k 1 \d+ du -sxk\b/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

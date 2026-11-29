@@ -114,7 +114,15 @@ async function stop(id: string, why: string) {
 }
 
 /** One reaper pass. Safe to run concurrently with traffic; a failing meter skips that workspace only. */
+let reaping = false;
 export async function reapDisk(now = Date.now()): Promise<{ measured: number; over: string[]; stopped: string[] }> {
+  // Never overlap: a slow pass (60 workspaces x du) must not stack a second wave of du's on the host.
+  if (reaping) return { measured: 0, over: [], stopped: [] };
+  reaping = true;
+  try { return await reapPass(now); } finally { reaping = false; }
+}
+
+async function reapPass(now: number): Promise<{ measured: number; over: string[]; stopped: string[] }> {
   const cfg = quotaConfig();
   const meter: Meter = meterOverride ?? ((id) => driver.diskUsageBytes(id));
   const ids = getAllPlaygroundIds().filter((id) => getPlayground(id)?.status === "active");
@@ -125,7 +133,12 @@ export async function reapDisk(now = Date.now()): Promise<{ measured: number; ov
   await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
     for (let id = queue.shift(); id; id = queue.shift()) {
       let bytes: number;
-      try { bytes = await meter(id); } catch { continue; }
+      try { bytes = await meter(id); } catch (e) {
+        // Too big to walk in time (millions of inodes, a runaway writer): that IS the case the quota exists for, so it counts
+        // as over the soft limit (uploads/saves paused, student told) rather than escaping measurement forever.
+        if ((e as { code?: string }).code !== "timeout") continue;
+        bytes = Math.max(usage.get(id)?.usedBytes ?? 0, cfg.softBytes + 1);
+      }
       measured++;
       const prev = usage.get(id);
       const isOver = bytes > cfg.softBytes, hard = bytes > cfg.hardBytes;
