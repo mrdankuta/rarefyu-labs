@@ -4,7 +4,7 @@ import { clearPlaygrounds } from "../src/playgrounds";
 import { clearChecks, runCheck } from "../src/checks";
 import { clearTeach } from "../src/teach";
 
-const T = { "content-type": "application/json", "x-test-user": "instructor_1" };
+const T = { "content-type": "application/json", "x-test-user": "instructor_1", "x-test-owner": "1" };
 const S = (k: string) => ({ "content-type": "application/json", "x-session-key": k });
 
 async function makePlayground(key: string): Promise<string> {

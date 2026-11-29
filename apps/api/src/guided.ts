@@ -1,8 +1,9 @@
 /**
  * Guided-session claims (issue #3). Auth resolution + quota accounting.
- * Production: Better-Auth session token → user; counts from Postgres.
- * Bench/dev without Postgres: LABS_TEST_USER stub, ONLY when NODE_ENV=test.
+ * Production: Better-Auth session cookie → user. Tests: header stub, ONLY when NODE_ENV=test.
  */
+
+import { headersFrom, identityOf } from "./admin-guard";
 
 export interface GuidedRecord {
   id: string;
@@ -64,25 +65,11 @@ export function getGuided(id: string) {
 }
 
 /**
- * Resolve the caller. Test stub (header x-test-user) is honored ONLY under
- * NODE_ENV=test so it can never slip into production. Otherwise a Bearer
- * Better-Auth session token is validated against the configured auth service.
+ * Resolve the caller's user id from the Better-Auth session cookie (what the web app's sign-in sets). The test stub
+ * (header x-test-user) is honoured ONLY under NODE_ENV=test (admin-guard.ts), so it can never slip into production.
  */
 export async function resolveUser(
   c: { req: { header: (h: string) => string | undefined } },
 ): Promise<string | null> {
-  if (process.env.NODE_ENV === "test") {
-    const stub = c.req.header("x-test-user");
-    if (stub) return stub;
-  }
-  const authz = c.req.header("authorization");
-  if (!authz?.startsWith("Bearer ")) return null;
-  if (!process.env.POSTGRES_URL) return null;
-  try {
-    const { auth } = await import("@rarefyu/auth");
-    const s = await auth.api.getSession({ headers: { authorization: authz } });
-    return s?.user?.id ?? null;
-  } catch {
-    return null;
-  }
+  return (await identityOf(headersFrom((n) => c.req.header(n))))?.id ?? null;
 }

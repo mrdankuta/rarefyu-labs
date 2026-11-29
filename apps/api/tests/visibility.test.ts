@@ -48,7 +48,7 @@ describe("ops visibility", () => {
     await create();
     await app.request("/api/playgrounds?pause=1", { method: "DELETE", headers: ADMIN_AUTH });
     await app.request("/api/admin/creation", { method: "POST", headers: { "content-type": "application/json", ...ADMIN_AUTH }, body: '{"paused":false}' });
-    const ops = getAudit().filter((a) => a.actor === "operator").map((a) => a.action);
+    const ops = getAudit().filter((a) => a.actor === "token").map((a) => a.action);
     expect(ops).toEqual(["kill-switch", "resume-creation"]);
   });
 

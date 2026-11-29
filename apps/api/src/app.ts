@@ -45,6 +45,8 @@ import { dropConns } from "./conns";
 import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
+import { ACTOR_TOKEN, DASHBOARD_API_PREFIX, requireAdminSession, requireInstructorSession } from "./admin-guard";
+import { mountAuth } from "./auth-routes";
 import { clientIp } from "./client-ip";
 import { DISK_LOW_RETRY_SEC, diskLowBody, diskQuotaBody, diskView, hostDisk, isOverQuota, listUsage, quotaConfig } from "./disk-quota";
 import { RATES, limiter, rateLimitedBody, takeAll } from "./rate-limit";
@@ -109,6 +111,14 @@ app.use("*", async (c, next) => {
   // /preview/* has its own rule (preview-guard.ts): the sandboxed preview page legitimately sends Origin "null".
   if (!c.req.path.startsWith("/preview/") && isStateChanging(c.req.method) && !requestOriginAllowed(c.req.raw)) return c.json(BAD_ORIGIN, 403);
   await next();
+});
+
+// Admin surfaces and sign-in are never cached (shared caches, browsers, Cloudflare): stale admin data or a cached
+// session response is worse than a slow page. Headers are set after the route runs, so errors carry them too.
+app.use("*", async (c, next) => {
+  await next();
+  const p = c.req.path;
+  if (p.startsWith("/api/admin/") || p.startsWith(DASHBOARD_API_PREFIX) || p.startsWith("/api/auth/") || p.startsWith("/api/teach/")) c.res.headers.set("Cache-Control", "no-store");
 });
 
 // Preview isolation stopgap (#60): cross-site rules in front, lab policy headers on every response (errors included).
@@ -908,24 +918,50 @@ app.delete("/api/guided-sessions/:id", async (c) => {
   return c.json({ ok: true });
 });
 
+// --- Sign-in (better-auth) and the admin dashboard API (spec #70/#71) ---
+// /api/auth/*: email + password sign-in, rate limited per IP, never cached (auth-routes.ts). Needs POSTGRES_URL and the
+// migration (packages/auth/src/migrate.ts); without a database it answers 503 instead of crashing.
+mountAuth(app, () => async (req) => {
+  if (!process.env.POSTGRES_URL) return Response.json({ error: "sign-in is not configured on this server", code: "auth_unavailable" }, { status: 503 });
+  try {
+    const { auth } = await import("@rarefyu/auth");
+    return await auth.handler(req);
+  } catch (e) {
+    console.error("[auth]", (e as Error).message);
+    return Response.json({ error: "sign-in is unavailable right now", code: "auth_unavailable" }, { status: 503 });
+  }
+});
+
+// Dashboard routes live under /api/dash/* and accept ONLY a signed-in admin session: the legacy ADMIN_TOKEN is not read
+// here, and the Origin check gives the token no exemption on this prefix (origin.ts). Later tickets add their routes below.
+app.use(`${DASHBOARD_API_PREFIX}*`, async (c, next) => {
+  const g = await requireAdminSession(c.req.raw.headers);
+  if (!g.ok) return c.json(g.body, g.status);
+  c.set("admin" as never, g as never);
+  await next();
+});
+/** Who am I: the admin shell shows this identity. Safe fields only. */
+app.get(`${DASHBOARD_API_PREFIX}me`, (c) => {
+  const g = c.get("admin" as never) as unknown as Awaited<ReturnType<typeof requireAdminSession>> & { ok: true };
+  return c.json({ id: g.user.id, email: g.user.email, role: g.user.role, via: g.via });
+});
+
 // --- Teach console (issue #8): presence, assist, stats, notices ---
-// Bench rule: any signed-in caller may instruct (production: org owner only).
-async function requireInstructor(c: {
-  req: { header: (h: string) => string | undefined };
-}) {
-  const userId = await resolveUser(c);
-  if (!userId) return null;
-  return userId;
+// Owner-or-admin rule: an org owner (instructor) or an admin session. 401 when not signed in, 403 for a plain member.
+async function requireInstructor(c: { req: { raw: Request } }) {
+  return requireInstructorSession(c.req.raw.headers);
 }
 
 app.get("/api/teach/presence", async (c) => {
-  if (!(await requireInstructor(c))) return c.json({ error: "sign-in required" }, 401);
+  const gate = await requireInstructor(c);
+  if (!gate.ok) return c.json(gate.body, gate.status);
   return c.json({ presence: getPresence() });
 });
 
 app.post("/api/teach/reset", async (c) => {
-  const actor = await requireInstructor(c);
-  if (!actor) return c.json({ error: "sign-in required" }, 401);
+  const gate = await requireInstructor(c);
+  if (!gate.ok) return c.json(gate.body, gate.status);
+  const actor = gate.actor;
   const body = await c.req.json().catch(() => ({}));
   if (!body.sessionId) return c.json({ error: "need {sessionId}" }, 400);
   const ok = await resetSession(actor, String(body.sessionId));
@@ -934,8 +970,9 @@ app.post("/api/teach/reset", async (c) => {
 });
 
 app.post("/api/teach/extend", async (c) => {
-  const actor = await requireInstructor(c);
-  if (!actor) return c.json({ error: "sign-in required" }, 401);
+  const gate = await requireInstructor(c);
+  if (!gate.ok) return c.json(gate.body, gate.status);
+  const actor = gate.actor;
   const body = await c.req.json().catch(() => ({}));
   if (!body.sessionId || body.minutes === undefined)
     return c.json({ error: "need {sessionId, minutes}" }, 400);
@@ -945,21 +982,24 @@ app.post("/api/teach/extend", async (c) => {
 });
 
 app.post("/api/teach/announce", async (c) => {
-  const actor = await requireInstructor(c);
-  if (!actor) return c.json({ error: "sign-in required" }, 401);
+  const gate = await requireInstructor(c);
+  if (!gate.ok) return c.json(gate.body, gate.status);
+  const actor = gate.actor;
   const body = await c.req.json().catch(() => ({}));
   if (!body.message) return c.json({ error: "need {message}" }, 400);
   return c.json({ ok: true, notice: announce(actor, String(body.message)) });
 });
 
 app.get("/api/teach/stats", async (c) => {
-  if (!(await requireInstructor(c))) return c.json({ error: "sign-in required" }, 401);
+  const gate = await requireInstructor(c);
+  if (!gate.ok) return c.json(gate.body, gate.status);
   const track = c.req.query("track") ?? "demo-agent";
   return c.json({ track, ...labStats(track) });
 });
 
 app.get("/api/teach/audit", async (c) => {
-  if (!(await requireInstructor(c))) return c.json({ error: "sign-in required" }, 401);
+  const gate = await requireInstructor(c);
+  if (!gate.ok) return c.json(gate.body, gate.status);
   return c.json({ audit: getAudit() });
 });
 
@@ -1104,7 +1144,7 @@ app.post("/api/admin/seats", async (c) => {
   if (body.expiresInMin !== undefined && !(Number.isInteger(body.expiresInMin) && body.expiresInMin >= 1 && body.expiresInMin <= MAX_SEAT_CODE_TTL_MIN))
     return c.json({ error: `expiresInMin must be a whole number of minutes, 1-${MAX_SEAT_CODE_TTL_MIN}` }, 400);
   const made = await addSeats(items.map((s: any) => ({ label: s.label.trim(), key: s.key.trim() })), { expiresInMin: body.expiresInMin });
-  auditEvent("operator", "seats-add", "-", String(made.length));
+  auditEvent(ACTOR_TOKEN, "seats-add", "-", String(made.length));
   return c.json({ seats: made.map(({ id, code, label, expiresAt, batch }) => ({ id, code, label, expiresAt, batch })) }, 201);
 });
 app.get("/api/admin/seats", async (c) => {
@@ -1122,7 +1162,7 @@ async function endRevoked(seatIds: string[]) {
   for (const id of seatIds) {
     const live = liveSessionForSeat(id);
     if (live) await endSeatWorkspace(live.id, "revoked");
-    auditEvent("operator", "seat-revoke", live?.id, `seat=${id}`);
+    auditEvent(ACTOR_TOKEN, "seat-revoke", live?.id, `seat=${id}`);
     console.log(`[audit] operator seat-revoke seat=${id} workspace=${live?.id ?? "-"}`);
   }
 }
@@ -1168,7 +1208,7 @@ app.post("/api/admin/seats/:id/expiry", async (c) => {
   // The live workspace follows: it never outlives the code, and an extension lifts a workspace that was clamped to the old expiry.
   const live = liveSessionForSeat(id);
   if (live) retimeSeatWorkspace(live, at, seatTtlMin());
-  auditEvent("operator", "seat-expiry", live?.id, `seat=${id} in=${m}m`);
+  auditEvent(ACTOR_TOKEN, "seat-expiry", live?.id, `seat=${id} in=${m}m`);
   await enforceSeatLifecycle();
   return c.json({ ok: true, expiresAt: new Date(at).toISOString() });
 });
@@ -1183,7 +1223,7 @@ app.delete("/api/playgrounds", async (c) => {
   const held = new Set([...getAllPlaygroundIds(), ...(await driver.list().catch(() => []))]);
   await Promise.all([...held].map((id) => driver.destroy(id).catch(() => {})));
   noteKill(result.destroyed);
-  auditEvent("operator", "kill-switch", undefined, `${result.destroyed} destroyed${isCreationPaused() ? ", creation paused" : ""}`);
+  auditEvent(ACTOR_TOKEN, "kill-switch", undefined, `${result.destroyed} destroyed${isCreationPaused() ? ", creation paused" : ""}`);
   return c.json({ ok: true, ...result, paused: isCreationPaused() });
 });
 
@@ -1193,7 +1233,7 @@ app.post("/api/admin/creation", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   if (typeof body.paused !== "boolean") return c.json({ error: "need {paused: boolean}" }, 400);
   setCreationPaused(body.paused);
-  auditEvent("operator", body.paused ? "pause-creation" : "resume-creation");
+  auditEvent(ACTOR_TOKEN, body.paused ? "pause-creation" : "resume-creation");
   return c.json({ paused: isCreationPaused() });
 });
 

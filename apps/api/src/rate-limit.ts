@@ -63,6 +63,7 @@ export function rateConfig(name: string, burst: number, perMin: number): RateCfg
  *  CLAIM_CODE      15 burst,  15/min  per (IP, code): a student retrying their own code; also caps one-code hammering.
  *  CLAIM_MISS     120 burst,  30/min  wrong codes per IP: 60 students x 2 typos fit; a guesser is then held to 30/min.
  *  ADMIN_FAIL      20 burst,  10/min  wrong admin tokens per IP (the token is 24+ random chars; this is noise control).
+ *  AUTH_FAIL      10 burst,   6/min   failed sign-ins per IP (people, not scripts); AUTH_SIGNUP 10 burst, 3/min sign-ups per IP.
  *  GRADE_IP       300 burst, 300/min (a NAT: 60 students x ~5 step checks); GRADE_WS 3 burst, 6/min per workspace (grading is off; this is the hook).
  */
 export const RATES = {
@@ -72,6 +73,8 @@ export const RATES = {
   claimCode: () => rateConfig("CLAIM_CODE", 15, 15),
   claimMiss: () => rateConfig("CLAIM_MISS", 120, 30),
   adminFail: () => rateConfig("ADMIN_FAIL", 20, 10),
+  authFail: () => rateConfig("AUTH_FAIL", 10, 6),
+  authSignup: () => rateConfig("AUTH_SIGNUP", 10, 3),
   gradeIp: () => rateConfig("GRADE_IP", 300, 300),
   gradeWs: () => rateConfig("GRADE_WS", 3, 6),
 };

@@ -1,4 +1,5 @@
 import { adminTokenProblem, tokensEqual } from "./admin";
+import { DASHBOARD_API_PREFIX } from "./admin-guard";
 
 /**
  * Cross-site request protection (CSRF and cross-site websocket hijacking).
@@ -10,7 +11,7 @@ import { adminTokenProblem, tokensEqual } from "./admin";
  *   - neither header (curl, server-to-server, Playwright requests)   -> allowed (not a browser cross-site request)
  * An Origin is allowed when it is listed in PUBLIC_ORIGINS, or its host:port equals the request's Host header
  * (same-origin, as behind Caddy), or both it and the Host are loopback (local dev: vite on :5173 -> API on :3000).
- * A valid admin bearer token exempts a request: browsers never attach it by themselves.
+ * A valid admin bearer token exempts a request on script routes (never on /api/dash/*): browsers never attach it by themselves.
  */
 const UNSAFE = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
@@ -39,12 +40,14 @@ export function publicOrigins(env: string | undefined = process.env.PUBLIC_ORIGI
     .map((o) => o.origin);
 }
 
-export type OriginHeaders = { origin?: string | null; host?: string | null; secFetchSite?: string | null; authorization?: string | null };
+export type OriginHeaders = { origin?: string | null; host?: string | null; secFetchSite?: string | null; authorization?: string | null; path?: string };
 
 /** True when the request may proceed as far as Origin/CSRF protection is concerned. */
 export function originAllowed(h: OriginHeaders): boolean {
   const m = /^Bearer (.+)$/.exec(h.authorization ?? "");
-  if (m && !adminTokenProblem() && tokensEqual(m[1]!, process.env.ADMIN_TOKEN!)) return true;
+  // The token exempts script routes only. Dashboard routes (session cookie) get no exemption: a browser request there must
+  // pass the Origin rule even if it also happens to carry the token.
+  if (m && !h.path?.startsWith(DASHBOARD_API_PREFIX) && !adminTokenProblem() && tokensEqual(m[1]!, process.env.ADMIN_TOKEN!)) return true;
   if (h.secFetchSite?.toLowerCase() === "cross-site") return false;
   const origin = h.origin;
   if (origin === undefined || origin === null || origin === "") return true;
@@ -67,5 +70,6 @@ export function requestOriginAllowed(req: Request): boolean {
     host: req.headers.get("host") ?? new URL(req.url).host,
     secFetchSite: req.headers.get("sec-fetch-site"),
     authorization: req.headers.get("authorization"),
+    path: new URL(req.url).pathname,
   });
 }
