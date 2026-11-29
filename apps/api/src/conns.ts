@@ -14,6 +14,14 @@ const conns = new Map<string, Set<Conn>>();
 /** Register a connection that was just admitted for this workspace. Returns the unregister function. */
 export function trackConn(workspaceId: string, close: () => void, sid?: string): () => void {
   const rec = getPlayground(workspaceId);
+  // Admitted a moment ago by an async gate: the seat may have ended or moved since. Such a connection never stays open
+  // (it would be missed by the dropConns that already ran).
+  const gone = rec?.status === "destroyed";
+  const movedAway = !!rec?.seatId && !!sid && cookieOfKey(rec.ownerKey) !== sid;
+  if (gone || movedAway) {
+    try { close(); } catch { /* already gone */ }
+    return () => {};
+  }
   // `sid`: the session cookie the connection was admitted under. Defaults to the workspace's current owner (only right
   // when called in the same tick as the gate check).
   const c: Conn = { sid: sid ?? (rec ? cookieOfKey(rec.ownerKey) : ""), close };

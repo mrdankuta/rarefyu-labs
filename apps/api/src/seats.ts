@@ -73,7 +73,9 @@ function load() {
   if (!existsSync(f)) return;
   for (const s of JSON.parse(readFileSync(f, "utf8")) as Seat[]) {
     // Seats written before expiry existed get one counted from their creation, so old codes do not live forever.
-    s.expiresAt ??= new Date(Date.parse(s.createdAt) + seatCodeTtlMin() * 60_000).toISOString();
+    // (A row with no usable creation time counts from now rather than breaking the whole store.)
+    const created = Date.parse(s.createdAt);
+    s.expiresAt ??= new Date((Number.isFinite(created) ? created : Date.now()) + seatCodeTtlMin() * 60_000).toISOString();
     seats.set(s.id, s);
     byCode.set(normalizeCode(s.code), s.id);
   }

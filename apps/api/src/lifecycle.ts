@@ -1,3 +1,4 @@
+import { readdirSync, statSync, unlinkSync } from "node:fs";
 import { driver } from "./drivers";
 import {
   SNAPSHOT_RETENTION_DAYS,
@@ -108,7 +109,32 @@ export async function runLifecycle(now?: number): Promise<SweepResult> {
       await Bun.$`rm -f ${snapPath(id)}`.quiet();
     }
   }
+  purgeStaleSnapshots(t);
   return r;
+}
+
+const SNAPSHOT_FILE = /^[0-9a-f-]{36}\.tar\.gz$/;
+
+/**
+ * Snapshot tarballs older than the retention period are deleted by file age, whether or not any record remembers them:
+ * destroyed records do not survive an API restart, and without this their snapshots (written at class end) would pile up
+ * on the disk forever.
+ */
+export function purgeStaleSnapshots(now = Date.now()): number {
+  let n = 0;
+  try {
+    for (const f of readdirSync(SNAPSHOT_DIR())) {
+      if (!SNAPSHOT_FILE.test(f)) continue;
+      const path = `${SNAPSHOT_DIR()}/${f}`;
+      try {
+        if (now - statSync(path).mtimeMs > SNAPSHOT_RETENTION_DAYS * 86_400_000) {
+          unlinkSync(path);
+          n++;
+        }
+      } catch { /* raced with another delete */ }
+    }
+  } catch { /* no snapshot directory yet */ }
+  return n;
 }
 
 export { SNAPSHOT_RETENTION_DAYS };

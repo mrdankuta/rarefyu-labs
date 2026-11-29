@@ -142,6 +142,18 @@ export function rotateSeatOwner(rec: PlaygroundRecord, newSid: string): void {
   rec.gen = (rec.gen ?? 0) + 1;
 }
 
+/**
+ * The seat's expiry moved: a live workspace ends at the earlier of (creation + the class workspace lifetime) and the seat's
+ * new expiry, so shortening a class pulls it in (the 15-minute warning still fires) and extending one lifts a workspace
+ * that had been clamped to the old expiry.
+ */
+export function retimeSeatWorkspace(rec: PlaygroundRecord, seatExpiryMs: number, workspaceTtlMin: number): void {
+  if (rec.status === "destroyed") return;
+  const next = Math.min(Date.parse(rec.createdAt) + workspaceTtlMin * 60_000, seatExpiryMs);
+  rec.expiresAt = new Date(next).toISOString();
+  rec.warned = false;
+}
+
 /** The seat's current workspace, if any (anything not destroyed or lost). */
 export function liveSessionForSeat(seatId: string): PlaygroundRecord | undefined {
   for (const p of playgrounds.values())

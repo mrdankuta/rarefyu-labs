@@ -12,6 +12,7 @@ import {
   heartbeat,
   identityKey,
   liveSessionForSeat,
+  retimeSeatWorkspace,
   rotateSeatOwner,
   CAPACITY_RETRY_SEC,
   liveSessionFor,
@@ -390,7 +391,14 @@ app.post("/api/playgrounds", async (c) => {
   } catch (err) {
     // No orphan records: failed provisioning releases the quota slot.
     destroyPlayground(rec.id);
+    // The seat was revoked/expired while this workspace was being built (which tore it down under us): say so.
+    if (rec.endedReason) return seatEndedOnClaim(c, rec.endedReason);
     return c.json({ error: `exec provisioning failed: ${(err as Error).message}` }, 500 as 500);
+  }
+  if (rec.status === "destroyed" && rec.endedReason) {
+    // Revoked/expired right as provisioning finished: the key may have landed after the teardown. Remove it again.
+    await driver.destroy(rec.id).catch(() => {});
+    return seatEndedOnClaim(c, rec.endedReason);
   }
   void runLifecycle(); // opportunistic lifecycle pass on each create
   return c.json(publicRec(rec as unknown as Record<string, unknown>), 201);
@@ -447,7 +455,7 @@ app.get("/metrics", (c) =>
 app.get("/api/playgrounds/:id/snapshot", (c) => {
   const rec = getPlayground(c.req.param("id"));
   if (!rec) return c.json({ error: "playground not found" }, 404);
-  if (!rec.snapshotAt)
+  if (!rec.snapshotAt || rec.endedReason === "revoked")
     return c.json({ error: "no snapshot yet — taken on expiry" }, 404);
   // Metadata; bytes stream from /snapshot.tar (workspace-t tarball).
   return c.json({
@@ -978,6 +986,12 @@ function seatTtlMin() {
   return Number.isFinite(n) && n >= 1 ? n : 480;
 }
 
+function seatEndedOnClaim(c: { json: (b: unknown, s: 403) => Response }, reason: "expired" | "revoked") {
+  return reason === "expired"
+    ? c.json({ error: "this class code has expired — ask your instructor for a new one", code: "seat_expired" }, 403)
+    : c.json({ error: "this class code is no longer valid — ask your instructor", code: "seat_revoked" }, 403);
+}
+
 function seatWorkspaceTtlMin(seat: Seat) {
   const left = Math.floor((Date.parse(seat.expiresAt) - Date.now()) / 60_000);
   return Math.max(1, Math.min(seatTtlMin(), left));
@@ -1059,7 +1073,10 @@ app.post("/api/admin/seats/:id/expiry", async (c) => {
   if (seat.revokedAt) return c.json({ error: "seat is revoked" }, 409);
   const at = Date.now() + m * 60_000;
   await setSeatExpiry(id, at);
-  auditEvent("operator", "seat-expiry", liveSessionForSeat(id)?.id, `seat=${id} in=${m}m`);
+  // The live workspace follows: it never outlives the code, and an extension lifts a workspace that was clamped to the old expiry.
+  const live = liveSessionForSeat(id);
+  if (live) retimeSeatWorkspace(live, at, seatTtlMin());
+  auditEvent("operator", "seat-expiry", live?.id, `seat=${id} in=${m}m`);
   await enforceSeatLifecycle();
   return c.json({ ok: true, expiresAt: new Date(at).toISOString() });
 });
