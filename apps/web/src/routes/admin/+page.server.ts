@@ -15,7 +15,14 @@ export const load: PageServerLoad = async ({ request, url }) => {
   let body: unknown = null;
   try {
     const res = await fetch(`${apiOrigin()}/api/dash/me`, {
-      headers: { cookie: request.headers.get("cookie") ?? "", accept: "application/json" },
+      // Caddy sets X-Real-Client-IP (the real visitor, #64) on the request to this server. Passing it on lets the API's
+      // admin rate limits (#74) see the visitor, not this process's loopback address (one shared bucket for everyone).
+      // The API honours it only from a loopback peer, i.e. from here or Caddy.
+      headers: {
+        cookie: request.headers.get("cookie") ?? "",
+        accept: "application/json",
+        ...(request.headers.get("x-real-client-ip") ? { "x-real-client-ip": request.headers.get("x-real-client-ip")! } : {}),
+      },
       redirect: "manual",
       signal: AbortSignal.timeout(5000),
     });
