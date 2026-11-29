@@ -71,6 +71,28 @@ export async function endSeatWorkspace(id: string, reason: "revoked" | "expired"
   else await driver.destroy(id).catch(() => {});
 }
 
+/**
+ * Admin destroy (#76). The same teardown as a revoke: every open socket and stream is closed first, the record is marked
+ * destroyed (which also records the ended-workspace entry, once), then the container and volume go. NO snapshot: an
+ * administrator destroying a workspace is a trust or ops action (abuse, runaway load, wrong class), and a snapshot would
+ * keep the very files being removed. The owner's own "stop" and the TTL expiry still snapshot.
+ * Idempotent: "already" when the record is already destroyed (the driver is still told, to finish a half-done teardown);
+ * "unknown" when this API has no record of the id.
+ */
+export async function adminDestroyWorkspace(id: string): Promise<"destroyed" | "already" | "unknown"> {
+  const rec = getPlayground(id);
+  if (!rec) return "unknown";
+  if (rec.status === "destroyed") {
+    dropConns(id);
+    await driver.destroy(id).catch(() => {});
+    return "already";
+  }
+  dropConns(id);
+  destroyPlayground(id);
+  await driver.destroy(id).catch(() => {});
+  return "destroyed";
+}
+
 /** End the workspace of every seat that is no longer active. Backend errors are skipped (the request gate fails closed). */
 export async function enforceSeatLifecycle(): Promise<number> {
   let n = 0;

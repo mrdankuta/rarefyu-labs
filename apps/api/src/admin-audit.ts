@@ -130,7 +130,8 @@ export function recordAdminAction(actor: AuditActor, action: string, target: Aud
   };
   // The existing trails: the process log (one greppable line, ids only) and the instructor-visible teach audit list.
   console.log(`[audit] admin ${entry.action} actor=${entry.actor} workspace=${entry.workspaceId ?? "-"}${entry.seatId ? ` seat=${entry.seatId}` : ""}${entry.detail.result ? ` result=${entry.detail.result}` : ""}`);
-  auditEvent(entry.actor, entry.action, entry.workspaceId ?? undefined, entry.detail.result !== undefined ? String(entry.detail.result) : undefined);
+  const brief = [entry.seatId ? `seat=${entry.seatId}` : "", ...Object.entries(entry.detail).map(([k, v]) => `${k}=${v}`)].filter(Boolean).join(" ");
+  auditEvent(entry.actor, entry.action, entry.workspaceId ?? undefined, brief || undefined);
   try {
     const path = file();
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });

@@ -55,7 +55,8 @@ import { createHash } from "node:crypto";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
-import { endSeatWorkspace, enforceSeatLifecycle, lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
+import { DEFAULT_AUDIT_LIMIT, readAdminAudit, recordAdminAction, type AuditActor } from "./admin-audit";
+import { adminDestroyWorkspace, endSeatWorkspace, enforceSeatLifecycle, lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
 import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
 import { ensurePreview } from "./preview-start";
@@ -1004,6 +1005,36 @@ app.get(`${DASHBOARD_API_PREFIX}me`, (c) => {
   return c.json({ id: g.user.id, email: g.user.email, role: g.user.role, via: g.via });
 });
 
+const adminOf = (c: { get: (k: never) => unknown }) => c.get("admin" as never) as unknown as Awaited<ReturnType<typeof requireAdminSession>> & { ok: true };
+/** The audit identity of a signed-in admin: their account id and the email the dashboard shows. */
+export const auditActorOf = (g: { user: { id: string; email?: string | null } }): AuditActor => ({ id: `user:${g.user.id}`, email: g.user.email });
+
+/**
+ * Destroy a workspace (#76). Session-admin only (the /api/dash guard above; the token is refused), state-changing so the
+ * Origin/CSRF rule applies with no exemption. Idempotent: an already ended workspace answers 200 {already:true}. An id
+ * this API never held answers 404 (admins can list every id, so that reveals nothing). Every real or repeated destroy is
+ * audited with the admin's identity; a 404 is not (nothing happened).
+ */
+app.post(`${DASHBOARD_API_PREFIX}workspaces/:id/destroy`, async (c) => {
+  const g = adminOf(c);
+  const id = c.req.param("id");
+  const result = await adminDestroyWorkspace(id);
+  if (result === "unknown") return c.json({ error: "no such workspace", code: "not_found" }, 404);
+  const audited = recordAdminAction(auditActorOf(g), "destroy", { workspaceId: id, seatId: getPlayground(id)?.seatId }, { result });
+  return c.json({ ok: true, already: result === "already", audited });
+});
+
+/** The admin audit log, newest first, allowlisted fields, bounded pages (?limit=1-200&before=<next>). */
+app.get(`${DASHBOARD_API_PREFIX}audit`, (c) => {
+  const q = new URL(c.req.url).searchParams;
+  const raw = q.get("limit");
+  const limit = raw === null || raw === "" ? DEFAULT_AUDIT_LIMIT : Number(raw);
+  if (!Number.isInteger(limit) || limit < 1) return c.json({ error: "limit must be an integer >= 1", code: "bad_query" }, 400);
+  const before = q.get("before");
+  if (before !== null && !/^[0-9]{13}-[0-9]{6}$/.test(before)) return c.json({ error: "before must be a cursor from a previous page", code: "bad_query" }, 400);
+  return c.json(readAdminAudit({ limit, before }));
+});
+
 // --- Teach console (issue #8): presence, assist, stats, notices ---
 // Owner-or-admin rule: an org owner (instructor) or an admin session. 401 when not signed in, 403 for a plain member.
 async function requireInstructor(c: { req: { raw: Request } }) {
@@ -1202,7 +1233,7 @@ app.post("/api/admin/seats", async (c) => {
   if (body.expiresInMin !== undefined && !(Number.isInteger(body.expiresInMin) && body.expiresInMin >= 1 && body.expiresInMin <= MAX_SEAT_CODE_TTL_MIN))
     return c.json({ error: `expiresInMin must be a whole number of minutes, 1-${MAX_SEAT_CODE_TTL_MIN}` }, 400);
   const made = await addSeats(items.map((s: any) => ({ label: s.label.trim(), key: s.key.trim() })), { expiresInMin: body.expiresInMin });
-  auditEvent(ACTOR_TOKEN, "seats-add", "-", String(made.length));
+  recordAdminAction({ id: ACTOR_TOKEN }, "seats-add", {}, { count: made.length });
   return c.json({ seats: made.map(({ id, code, label, expiresAt, batch }) => ({ id, code, label, expiresAt, batch })) }, 201);
 });
 app.get("/api/admin/seats", async (c) => {
@@ -1220,8 +1251,7 @@ async function endRevoked(seatIds: string[]) {
   for (const id of seatIds) {
     const live = liveSessionForSeat(id);
     if (live) await endSeatWorkspace(live.id, "revoked");
-    auditEvent(ACTOR_TOKEN, "seat-revoke", live?.id, `seat=${id}`);
-    console.log(`[audit] operator seat-revoke seat=${id} workspace=${live?.id ?? "-"}`);
+    recordAdminAction({ id: ACTOR_TOKEN }, "seat-revoke", { workspaceId: live?.id, seatId: id }, { result: live ? "destroyed" : "no live workspace" });
   }
 }
 
@@ -1266,7 +1296,7 @@ app.post("/api/admin/seats/:id/expiry", async (c) => {
   // The live workspace follows: it never outlives the code, and an extension lifts a workspace that was clamped to the old expiry.
   const live = liveSessionForSeat(id);
   if (live) retimeSeatWorkspace(live, at, seatTtlMin());
-  auditEvent(ACTOR_TOKEN, "seat-expiry", live?.id, `seat=${id} in=${m}m`);
+  recordAdminAction({ id: ACTOR_TOKEN }, "seat-expiry", { workspaceId: live?.id, seatId: id }, { minutes: m });
   await enforceSeatLifecycle();
   return c.json({ ok: true, expiresAt: new Date(at).toISOString() });
 });
@@ -1281,7 +1311,7 @@ app.delete("/api/playgrounds", async (c) => {
   const held = new Set([...getAllPlaygroundIds(), ...(await driver.list().catch(() => []))]);
   await Promise.all([...held].map((id) => driver.destroy(id).catch(() => {})));
   noteKill(result.destroyed);
-  auditEvent(ACTOR_TOKEN, "kill-switch", undefined, `${result.destroyed} destroyed${isCreationPaused() ? ", creation paused" : ""}`);
+  recordAdminAction({ id: ACTOR_TOKEN }, "kill-switch", {}, { count: result.destroyed, paused: isCreationPaused() });
   return c.json({ ok: true, ...result, paused: isCreationPaused() });
 });
 
@@ -1291,7 +1321,7 @@ app.post("/api/admin/creation", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   if (typeof body.paused !== "boolean") return c.json({ error: "need {paused: boolean}" }, 400);
   setCreationPaused(body.paused);
-  auditEvent(ACTOR_TOKEN, body.paused ? "pause-creation" : "resume-creation");
+  recordAdminAction({ id: ACTOR_TOKEN }, body.paused ? "pause-creation" : "resume-creation", {}, { paused: body.paused });
   return c.json({ paused: isCreationPaused() });
 });
 
