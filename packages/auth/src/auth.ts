@@ -18,6 +18,27 @@ import * as schema from "./schema";
  * mail, so it stays false until an operator flips it (the admin guard only honours the email allowlist for verified
  * accounts: apps/api/src/admin-guard.ts).
  */
+/** Why BETTER_AUTH_SECRET cannot be used (missing, short, or still the .env.example placeholder), or null. Never includes the secret. */
+export function authSecretProblem(secret: string | undefined): string | null {
+  if (!secret) return "BETTER_AUTH_SECRET is not set";
+  if (secret.length < 32) return "BETTER_AUTH_SECRET is shorter than 32 characters";
+  if (secret.trim().toLowerCase().startsWith("replace-with")) return "BETTER_AUTH_SECRET is still the placeholder from .env.example";
+  return null;
+}
+const secretProblem = authSecretProblem(process.env.BETTER_AUTH_SECRET);
+if (secretProblem) throw new Error(`sign-in is disabled: ${secretProblem}`);
+
+/** Sign-up is closed unless the operator opens it (ENABLE_SIGNUP=1): see docs/labs-platform/vps-deploy-notes.md. */
+export const signupOpen = () => process.env.ENABLE_SIGNUP === "1";
+
+/** ADMIN_EMAILS entries, lower-cased (same rule as the API's admin guard: plain local@domain only). */
+const adminEmails = () =>
+  (process.env.ADMIN_EMAILS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter((s) => /^[^\s@*]+@[^\s@*]+$/.test(s));
+
+/** Only admins make cohorts (organizations): an owner is an instructor and may act on every workspace, so it is never self-service. */
+export const mayCreateOrganization = (u: { role?: unknown; email?: unknown; emailVerified?: unknown }) =>
+  u.role === "admin" || (u.emailVerified === true && adminEmails().includes(String(u.email ?? "").toLowerCase()));
+
 const pool = new Pool({ connectionString: process.env.POSTGRES_URL });
 const db = drizzle(pool, { schema });
 
@@ -26,12 +47,12 @@ const extraOrigins = () =>
 
 export const auth = betterAuth({
   database: drizzleAdapter(db, { provider: "pg" }),
-  emailAndPassword: { enabled: true, minPasswordLength: 10, maxPasswordLength: 128 },
+  emailAndPassword: { enabled: true, minPasswordLength: 10, maxPasswordLength: 128, disableSignUp: !signupOpen() },
   user: { additionalFields: { role: { type: "string", required: false, defaultValue: "user", input: false } } },
   // The API's own Origin check (apps/api/src/origin.ts, spec #59) already refuses cross-site state-changing requests;
   // trust the request's own origin here so a Host that differs from BETTER_AUTH_URL (local ports, previews) still works.
   trustedOrigins: (request) => [...extraOrigins(), ...(request ? [new URL(request.url).origin] : [])],
-  plugins: [organization()],
+  plugins: [organization({ allowUserToCreateOrganization: async (user) => mayCreateOrganization(user) })],
 });
 
 export type Auth = typeof auth;
