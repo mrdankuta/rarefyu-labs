@@ -12,7 +12,7 @@ Refresh the ranges (operator, never at runtime): `infra/refresh-cloudflare-ips.s
 Sized for 60 students behind ONE NAT IP claiming in the same minute. Over limit: 429 `{code:"rate_limited", retryAfterSec}` + `Retry-After`.
 | Name | Key | Burst | Per min |
 |---|---|---|---|
-| CREATE_IP | real IP | 150 | 90 |
+| CREATE_IP | real IP | 240 | 120 |
 | CREATE_SESSION | session/user | 6 | 6 |
 | CLAIM_IP | real IP | 300 | 200 |
 | CLAIM_CODE | (IP, code) | 15 | 15 |

@@ -57,7 +57,7 @@ export function rateConfig(name: string, burst: number, perMin: number): RateCfg
 
 /**
  * Defaults, sized for ONE school NAT: 60 students share a single public IP and all claim a seat in the same minute.
- *  CREATE_IP      150 burst, 90/min   one POST per student, ~2.5x headroom for retries; sustained 90/min.
+ *  CREATE_IP      240 burst, 120/min  ~4 POSTs per student (typo, right code, a double click, one retry) in the first seconds; 2/min sustained per student.
  *  CREATE_SESSION   6 burst,  6/min   one browser/user/seat cannot hammer create (it needs 1).
  *  CLAIM_IP       300 burst, 200/min  ceiling on class-code attempts per IP (5 tries each for 60 students).
  *  CLAIM_CODE      15 burst,  15/min  per (IP, code): a student retrying their own code; also caps one-code hammering.
@@ -66,7 +66,7 @@ export function rateConfig(name: string, burst: number, perMin: number): RateCfg
  *  GRADE_IP       300 burst, 300/min (a NAT: 60 students x ~5 step checks); GRADE_WS 3 burst, 6/min per workspace (grading is off; this is the hook).
  */
 export const RATES = {
-  createIp: () => rateConfig("CREATE_IP", 150, 90),
+  createIp: () => rateConfig("CREATE_IP", 240, 120),
   createSession: () => rateConfig("CREATE_SESSION", 6, 6),
   claimIp: () => rateConfig("CLAIM_IP", 300, 200),
   claimCode: () => rateConfig("CLAIM_CODE", 15, 15),

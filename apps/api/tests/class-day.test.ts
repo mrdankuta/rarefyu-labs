@@ -32,17 +32,22 @@ describe("60 students behind one NAT", () => {
   test("every student claims a seat (one typo each, then the right code) and nobody is rate limited; a guesser is", async () => {
     const seats = await addSeats(Array.from({ length: 60 }, (_, i) => ({ label: `s${i}`, key: `sk-key-number-${i}-padding` })));
     const statuses: number[] = [];
+    const why: string[] = [];
     const ids: string[] = [];
     // All 60 in the same minute, each with one wrong code first (typo) and one repeated click on the right one.
     await Promise.all(seats.map(async (s) => {
       const typo = await post({ seatCode: `2${s.code.slice(1, -1)}2` === s.code ? "2222-2222" : `2${s.code.slice(1, -1)}2` });
       statuses.push(typo.status);
+      if (typo.status === 429) why.push(JSON.stringify(await typo.clone().json()));
       const ok = await post({ seatCode: s.code });
       statuses.push(ok.status);
+      if (ok.status === 429) why.push(JSON.stringify(await ok.clone().json()));
       if (ok.status === 201) ids.push((await ok.json()).id);
       const again = await post({ seatCode: s.code }, { cookie: /rfy_sid=[\w-]+/.exec(ok.headers.get("set-cookie") ?? "")?.[0] ?? "" });
       statuses.push(again.status);
+      if (again.status === 429) why.push("again " + JSON.stringify(await again.clone().json()));
     }));
+    expect(why.slice(0, 2)).toEqual([]);
     expect(statuses.filter((s) => s === 429)).toEqual([]);
     expect(ids).toHaveLength(60);
     // The guesser behind the same NAT burns through the miss budget (120 default) and is slowed to 429...
