@@ -52,3 +52,56 @@ terminal websocket, agent routes and preview start) but does not cut off student
 the kill switch is the tool that destroys everything.
 A seat removed in the seat store behind the API's back is noticed within ~5 s and its workspace is destroyed.
 No deploy change needed. The web client already creates through the creation route and then connects.
+
+## Network egress lockdown (security hardening #56/#61)
+
+Goal: a workspace reaches DNS and the PUBLIC internet (model provider, npm/pip, git hosts) and nothing else: not the cloud metadata address, not private/CGNAT ranges, not the host, not other workspaces.
+
+### Topology (why the API bind change is safe)
+
+`api` and `caddy` both use `network_mode: host`; Caddy proxies to `127.0.0.1:3000` (api) and `127.0.0.1:3001` (web, published on loopback only). So the API now listens on `API_HOST` (default `127.0.0.1`, also pinned in `infra/compose.yaml`) and Caddy still reaches it over loopback. Nothing is published for the api. Local dev and Playwright are unchanged: Vite already proxies to `127.0.0.1`. Set `API_HOST=0.0.0.0` only if you deliberately run the api in a non-host container. Check after deploy: `ss -ltnp | grep :3000` must show `127.0.0.1:3000`, and `curl http://<public-ip>:3000` must fail.
+
+### The rules (`infra/egress-lockdown.sh`)
+
+Own chains, hooked at position 1, so Docker's rules are untouched:
+
+- `DOCKER-USER -> RFY-EGRESS` (forwarded workspace traffic), for each pool in `RFY_POOLS`: DROP to any pool (other workspaces and gateways), and DROP to `0/8, 10/8, 100.64/10, 127/8, 169.254/16 (metadata), 172.16/12, 192.0.0/24, 192.168/16, 198.18/15, 224/4, 240/4`. Public DNS (`RFY_DNS_SERVERS`, default 1.1.1.1 / 9.9.9.9 on tcp+udp 53) is explicitly returned; everything else RETURNs to Docker's own rules (public internet allowed).
+- `INPUT -> RFY-INPUT` (workspace -> host itself: loopback services, Docker gateways, the public IP): replies to host-initiated flows (conntrack ESTABLISHED/RELATED, e.g. API -> workspace agent/preview) are allowed, everything else from a pool is DROPPED.
+- IPv6: `ip6tables` chains drop all v6 forwarded from/to and input from `br-+` and `docker0`. Docker's default is IPv6 off for containers (keep `"ipv6": false` in daemon.json); the rules are defence in depth if it is ever enabled.
+
+### Address pools
+
+`RFY_POOLS` must cover every subnet Docker can assign a workspace network, i.e. equal the `base` entries of `default-address-pools` in `/etc/docker/daemon.json`. Default (no daemon.json entry) is Docker's built-ins: `172.16.0.0/12 192.168.0.0/16`. Recommended: give workspaces a dedicated pool so non-workspace containers are not locked down, e.g.
+
+```json
+{ "default-address-pools": [ { "base": "10.200.0.0/16", "size": 24 } ] }
+```
+
+and run `RFY_POOLS=10.200.0.0/16 infra/egress-lockdown.sh` (also set `Environment=RFY_POOLS=...` in the unit). When #64 enlarges the pools, change both together and re-run the script; existing networks keep their old subnets until recreated. Containers on the compose network or `docker0` that fall inside a pool (the default pool covers them) are also locked down: set `RFY_EXEMPT_SRC=<their subnet>` or use the dedicated pool above. The web container does not call the host.
+
+### Apply / verify / undo
+
+```sh
+infra/egress-lockdown.sh --check            # print rules, change nothing
+sudo infra/egress-lockdown.sh               # apply (idempotent)
+sudo EXPECT_EGRESS_LOCKDOWN=1 RUNTIME=runsc images/base-lab/verify.sh   # EGRESS section must be all PASS
+sudo iptables -S RFY-EGRESS; sudo iptables -S RFY-INPUT
+sudo infra/egress-lockdown.sh --remove      # undo completely
+```
+
+Also from a real workspace: `npm i left-pad`, `pip install six`, `git clone https://github.com/...`, and an agent turn must still work.
+
+### Boot persistence
+
+`install -m 0644 infra/egress-lockdown.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now egress-lockdown`. It is `PartOf=docker.service`, so a Docker restart re-runs the script. (Docker only recreates its own chains; ours are separate and re-hooked on each run.) If you use `iptables-persistent`/`netfilter-persistent`, do not save these rules there; the unit owns them.
+
+### Operator questions to confirm on the box
+
+- Is `ufw` active (`ufw status`)? It also uses iptables; our rules sit in front of both ufw and Docker, but ufw's default INPUT policy still applies to non-workspace traffic.
+- `iptables --version` should say `(nf_tables)` or `(legacy)`; Docker and this script must use the same backend (stock Ubuntu 24.04/Debian 12: nf_tables). Mixed backends hide rules from each other.
+- Optional second layer: a Hetzner Cloud Firewall (inbound only 22/80/443) protects the host but does not stop workspace -> metadata/host traffic, which never leaves the box.
+- IPv6: confirm `docker info` shows no IPv6 and `ip -6 addr show` for the bridges is empty.
+
+### NOT covered
+
+Anything the public internet allows (exfiltration to public hosts, abuse of allowed hosts, port scans of public IPs, mail/SSH to public servers); DNS tunnelling via 1.1.1.1/9.9.9.9; the Docker socket and API bearer endpoints (separate findings); host-network containers; rate limiting and bandwidth caps; Hetzner's own private networks if they use public-looking ranges (add to the deny list). Traffic between a workspace and the host's public IP is dropped by INPUT, but a workspace could still reach other tenants' services on the public internet by design.
