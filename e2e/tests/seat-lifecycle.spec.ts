@@ -7,6 +7,12 @@ const base = process.env.E2E_BASE_URL;
 const token = process.env.E2E_ADMIN_TOKEN;
 test.skip(!base || !token, "set E2E_BASE_URL and E2E_ADMIN_TOKEN to a running web+api with SEATS_REQUIRED=1");
 
+// The landing page only has the class-code form when the API runs with SEATS_REQUIRED=1.
+test.beforeAll(async ({ request }) => {
+  const cfg = await request.get(`${base}/api/config`).then((r) => r.json()).catch(() => ({}));
+  test.skip(!cfg.seatsRequired, "API must run with SEATS_REQUIRED=1");
+});
+
 const admin = { authorization: `Bearer ${token}` };
 async function newSeat(request: APIRequestContext, label: string) {
   const res = await request.post(`${base}/api/admin/seats`, { headers: admin, data: { seats: [{ label, key: "sk-e2e-lifecycle-key-0001" }] } });
@@ -28,12 +34,12 @@ test("opening the seat on a second device moves it: the first sees a clear messa
 
   const id = await openWithCode(laptop, seat.code);
   await expect(laptop.getByTestId("seat-ended")).toHaveCount(0);
-  await expect(laptop.getByText(id.slice(0, 8))).toBeVisible();
+  await expect(laptop.getByText(id.slice(0, 8), { exact: true })).toBeVisible();
 
   // The same code on another device lands in the same workspace...
   expect(await openWithCode(phone, seat.code)).toBe(id);
   await expect(phone.getByTestId("seat-ended")).toHaveCount(0);
-  await expect(phone.getByText(id.slice(0, 8))).toBeVisible();
+  await expect(phone.getByText(id.slice(0, 8), { exact: true })).toBeVisible();
 
   // ...and the first device is told, not left spinning.
   await laptop.reload();
@@ -59,7 +65,7 @@ test("two tabs in one browser keep working", async ({ browser, request }) => {
   expect(await openWithCode(b, seat.code)).toBe(id);
   await a.reload();
   await expect(a.getByTestId("seat-ended")).toHaveCount(0);
-  await expect(a.getByText(id.slice(0, 8))).toBeVisible();
+  await expect(a.getByText(id.slice(0, 8), { exact: true })).toBeVisible();
 });
 
 test("an expired class shows 'Your class has ended', and the code no longer opens anything", async ({ page, request }) => {
