@@ -68,3 +68,31 @@ describe("PreviewController", () => {
     expect(calls.length).toBe(1);
   });
 });
+
+import { previewFrameSrc, previewMessageOk, previewSandbox, previewTargetOrigin } from "./preview";
+
+describe("preview URLs and sandbox by isolation mode (#66)", () => {
+  test("the iframe src is the API's url plus the tab path, relative or on the separate origin", () => {
+    expect(previewFrameSrc("/preview/tok/", "/")).toBe("/preview/tok/");
+    expect(previewFrameSrc("/preview/tok/", "/a/b?x=1")).toBe("/preview/tok/a/b?x=1");
+    expect(previewFrameSrc("https://p-abc.example.com/preview/tok/", undefined)).toBe("https://p-abc.example.com/preview/tok/");
+    expect(previewFrameSrc("https://p-abc.example.com/preview/tok/", "page.html")).toBe("https://p-abc.example.com/preview/tok/page.html");
+  });
+  test("sandbox: opaque-origin default and shared host never get allow-same-origin; a per-workspace origin does, and never top-navigation", () => {
+    for (const iso of [undefined, "off", "shared"] as const) expect(previewSandbox(iso)).toBe("allow-scripts allow-forms allow-popups allow-modals");
+    const o = previewSandbox("origin");
+    expect(o).toBe("allow-scripts allow-same-origin allow-forms allow-popups allow-modals");
+    expect(o).not.toContain("top-navigation");
+  });
+  test("messages go to / are accepted from exactly the preview origin when it is a real origin", () => {
+    const u = "https://p-abc.example.com/preview/tok/";
+    expect(previewTargetOrigin("origin", u)).toBe("https://p-abc.example.com");
+    expect(previewTargetOrigin("off", "/preview/tok/")).toBe("*");
+    expect(previewTargetOrigin("shared", u)).toBe("*");
+    expect(previewMessageOk("origin", u, "https://p-abc.example.com")).toBe(true);
+    expect(previewMessageOk("origin", u, "null")).toBe(false);
+    expect(previewMessageOk("origin", u, "https://evil.example")).toBe(false);
+    expect(previewMessageOk("off", "/preview/tok/", "null")).toBe(true);
+    expect(previewMessageOk("shared", u, "null")).toBe(true);
+  });
+});

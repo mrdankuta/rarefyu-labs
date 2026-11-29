@@ -14,7 +14,7 @@
   import PreviewStatus from "$lib/components/PreviewStatus.svelte";
   import Gutter from "$lib/components/Gutter.svelte";
   import { isCustom, paneVars, readPanes, resetPane, setWidth, storePanes, toggleCollapsed, emptyPanes, type PaneKey, type PaneState } from "$lib/panes";
-  import { PreviewController, type PreviewUi } from "$lib/preview";
+  import { PreviewController, previewFrameSrc, previewMessageOk, previewSandbox, previewTargetOrigin, type PreviewIsolation, type PreviewUi } from "$lib/preview";
   import { EditorState, Compartment } from "@codemirror/state";
   import { EditorView, keymap } from "@codemirror/view";
   import { basicSetup } from "codemirror";
@@ -102,7 +102,8 @@
     const w = previewFrame?.contentWindow;
     if (!w) { if (previewTab) void checkBrowser(previewTab.id, true); return; }
     reloadAcked = false;
-    w.postMessage("rfy:reload", "*");
+    const b = previewTab ? bstate[previewTab.id] : undefined;
+    w.postMessage("rfy:reload", previewTargetOrigin(b?.iso, b?.url ?? ""));
     // No listener answered (a page the API could not add it to: JSON, an image, an app CSP that blocks inline script): re-sign and reload the frame instead.
     setTimeout(() => { if (!reloadAcked && previewTab) void checkBrowser(previewTab.id, true); }, 1200);
   }
@@ -111,9 +112,11 @@
   let previewScroll: { x: number; y: number } | null = null;
   function onPreviewMessage(e: MessageEvent) {
     if (!previewFrame || e.source !== previewFrame.contentWindow) return;
+    const b = previewTab ? bstate[previewTab.id] : undefined;
+    if (!previewMessageOk(b?.iso, b?.url ?? "", e.origin)) return; // exactly the origin the preview is served from
     const d = e.data as { rfy?: string; x?: number; y?: number } | null;
     if (d?.rfy === "scroll") { reloadAcked = true; previewScroll = { x: Number(d.x) || 0, y: Number(d.y) || 0 }; }
-    else if (d?.rfy === "loaded" && previewScroll) { previewFrame.contentWindow?.postMessage({ rfy: "scrollto", ...previewScroll }, "*"); previewScroll = null; }
+    else if (d?.rfy === "loaded" && previewScroll) { previewFrame.contentWindow?.postMessage({ rfy: "scrollto", ...previewScroll }, previewTargetOrigin(b?.iso, b?.url ?? "")); previewScroll = null; }
   }
   onMount(() => { window.addEventListener("message", onPreviewMessage); return () => window.removeEventListener("message", onPreviewMessage); });
   function setShell(l: ShellLayout) {
@@ -1026,7 +1029,7 @@
   let checkOk = $state<boolean | null>(null);
   // Browser tabs: one live/waiting state per tab (spec #30). The iframe URL is signed once and kept
   // stable (re-signing would reload the page); it is refreshed on reload, port change, or before expiry.
-  interface BState { ready: boolean; url?: string; hint?: string; signedAt?: number }
+  interface BState { ready: boolean; url?: string; iso?: PreviewIsolation; hint?: string; signedAt?: number }
   let bstate = $state<Record<string, BState>>({});
   const PREVIEW_REFRESH_MS = 25 * 60_000; // tokens live 30 min
   async function loadTrack() {
@@ -1136,7 +1139,7 @@
       const b = await r.json();
       if (!b.ready) { bstate[tabId] = { ready: false, hint: b.hint }; return; }
       if (cur?.ready && !force && !stale) return;
-      bstate[tabId] = { ready: true, url: b.url, signedAt: Date.now() };
+      bstate[tabId] = { ready: true, url: b.url, iso: b.isolation, signedAt: Date.now() };
     } catch { /* retry next tick */ }
   }
   function setBrowserPort(tab: Tab, v: string) {
@@ -1493,7 +1496,7 @@
             <input class="path" aria-label="preview path" value={String(previewTab.params.path ?? "/")} onchange={(e) => setBrowserPath(previewTab!, e.currentTarget.value)} />
           </div>
           {#if bstate[previewTab.id]?.ready}
-            <iframe bind:this={previewFrame} title="preview" src={`${bstate[previewTab.id].url}${String(previewTab.params.path ?? "/").replace(/^\//, "")}`} style="flex:1;border:0;background:#fff" sandbox="allow-scripts allow-forms allow-popups allow-modals"></iframe>
+            <iframe bind:this={previewFrame} title="preview" src={previewFrameSrc(bstate[previewTab.id].url ?? "", previewTab.params.path)} style="flex:1;border:0;background:#fff" sandbox={previewSandbox(bstate[previewTab.id].iso)}></iframe>
           {:else if shell === "chat"}
             <PreviewStatus ui={pv.ui} hint={pv.hint} onretry={() => void previewCtl?.ensure({ retry: true })} />
           {:else}
@@ -1569,7 +1572,7 @@
             <input class="path" aria-label="preview path" value={String(t.params.path ?? "/")} onchange={(e) => setBrowserPath(t, e.currentTarget.value)} />
           </div>
           {#if bstate[t.id]?.ready}
-            <iframe title="{t.title} preview" src={`${bstate[t.id].url}${String(t.params.path ?? "/").replace(/^\//, "")}`} style="flex:1;border:0;background:#fff" sandbox="allow-scripts allow-forms allow-popups allow-modals"></iframe>
+            <iframe title="{t.title} preview" src={previewFrameSrc(bstate[t.id].url ?? "", t.params.path)} style="flex:1;border:0;background:#fff" sandbox={previewSandbox(bstate[t.id].iso)}></iframe>
           {:else}
             <div class="prev">◷ {bstate[t.id]?.hint ?? `waiting for :${t.params.port ?? 3000}`}</div>
           {/if}

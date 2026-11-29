@@ -100,3 +100,28 @@ export class PreviewController {
   }
   dispose() { this.disposed = true; if (this.timer) clearTimeout(this.timer); }
 }
+
+// Where the preview is served from, as the API reports it (#66): "off" = the lab's own origin under a CSP sandbox,
+// "shared" = one separate preview origin (still sandboxed, all students share it), "origin" = one origin per workspace.
+export type PreviewIsolation = "off" | "shared" | "origin";
+
+/** The iframe/new-tab URL: the API's signed `url` (a path, or absolute on the preview origin) plus the tab's own path. */
+export function previewFrameSrc(base: string, path: unknown): string {
+  return `${base}${String(path ?? "/").replace(/^\//, "")}`;
+}
+
+/** iframe sandbox attribute. allow-same-origin is safe only when the page's origin is not the lab's: per-workspace origins only. Never allow-top-navigation. */
+export function previewSandbox(iso: PreviewIsolation | undefined): string {
+  return iso === "origin" ? "allow-scripts allow-same-origin allow-forms allow-popups allow-modals" : "allow-scripts allow-forms allow-popups allow-modals";
+}
+
+/** postMessage target for the preview frame: the exact origin when it has a real one, "*" for an opaque (sandboxed) page. */
+export function previewTargetOrigin(iso: PreviewIsolation | undefined, url: string): string {
+  if (iso !== "origin") return "*";
+  try { return new URL(url).origin; } catch { return "*"; }
+}
+
+/** Accept a message from the preview frame only from the origin it should have. */
+export function previewMessageOk(iso: PreviewIsolation | undefined, url: string, origin: string): boolean {
+  return iso === "origin" ? origin === previewTargetOrigin(iso, url) : origin === "null";
+}
