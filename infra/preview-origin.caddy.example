@@ -1,0 +1,26 @@
+# Preview origin site block (spec #56/#66). OFF until you copy this to preview-origin.d/preview.caddy (the Caddyfile
+# imports preview-origin.d/*.caddy) AND set PREVIEW_ORIGIN_TEMPLATE for the api. See docs/labs-platform/vps-deploy-notes.md.
+#
+# .env:  PREVIEW_SITE_ADDRESS=*.rarefytech.com          (wildcard, matches p-<label>.rarefytech.com)
+#        PREVIEW_TLS=/etc/caddy/preview-origin/origin.pem /etc/caddy/preview-origin/origin.key   (Cloudflare Origin CA cert; default "internal")
+#
+# This host serves ONLY /preview/*. It deliberately has none of the lab's headers: no X-Frame-Options: DENY (the api sets
+# CSP frame-ancestors to the lab origin instead; XFO cannot allow a different origin) and no Permissions-Policy. The api
+# sets nosniff, Referrer-Policy and the CSP itself. The Host header reaches the api unchanged (reverse_proxy keeps it),
+# which is how the api tells the preview host from the lab host. The real client IP is the same {client_ip} as the lab
+# block (the Cloudflare trusted_proxies in the global options apply to every site).
+{$PREVIEW_SITE_ADDRESS} {
+  tls {$PREVIEW_TLS:internal}
+  header {
+    X-Content-Type-Options nosniff
+    -Server
+  }
+  request_header X-Real-Client-IP {client_ip}
+  @preview path /preview/*
+  handle @preview {
+    reverse_proxy 127.0.0.1:3000
+  }
+  handle {
+    respond `{"error":"not found"}` 404
+  }
+}

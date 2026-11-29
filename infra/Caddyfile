@@ -43,3 +43,7 @@
   reverse_proxy /preview/* 127.0.0.1:3000
   reverse_proxy 127.0.0.1:3001
 }
+
+# Separate preview origin (spec #56/#66): OFF unless a file ending in .caddy is placed in preview-origin.d/
+# (copy preview-origin.caddy.example). With no file this import matches nothing and changes nothing.
+import preview-origin.d/*.caddy

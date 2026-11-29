@@ -20,7 +20,12 @@ services:
     # Set SITE_ADDRESS=labs.example.com in .env for automatic HTTPS; default is plain :80.
     environment:
       SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      # Separate preview origin (#66), only read when preview-origin.d/preview.caddy exists.
+      PREVIEW_SITE_ADDRESS: ${PREVIEW_SITE_ADDRESS:-}
+      PREVIEW_TLS: ${PREVIEW_TLS:-internal}
     volumes:
+      - ./preview-origin.d:/etc/caddy/preview-origin.d:ro
+      - ./preview-origin:/etc/caddy/preview-origin:ro   # optional: the Cloudflare Origin CA cert/key for the preview host
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./cloudflare-ips.caddy:/etc/caddy/cloudflare-ips.caddy:ro
       - caddy-data:/data
@@ -89,6 +94,7 @@ services:
       SEAT_DEFAULT_MODEL: ${SEAT_DEFAULT_MODEL:-opencode-go/muse-spark-1.3-contributor}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env (protects kill switch / reconcile)}
       PREVIEW_SECRET: ${PREVIEW_SECRET:?set PREVIEW_SECRET in .env}
+      PREVIEW_ORIGIN_TEMPLATE: ${PREVIEW_ORIGIN_TEMPLATE:-}   # separate preview origin (#66), e.g. https://p-{label}.rarefytech.com; empty = previews stay on the lab origin under the CSP sandbox
       PUBLIC_ORIGINS: ${PUBLIC_ORIGINS:-}      # extra browser origins allowed to make state-changing requests (default: same host only)
       GRADING_ENABLED: ${GRADING_ENABLED:-0}   # default OFF. On = checks run ONLY in a throwaway runsc sandbox (no network). Also needs the Caddyfile @grade block removed (vps-deploy-notes.md). Never set GRADING_UNSAFE_LOCAL here.
       MAX_WORKSPACES_GLOBAL: ${MAX_WORKSPACES_GLOBAL:-20}
