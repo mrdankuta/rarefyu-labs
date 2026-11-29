@@ -9,7 +9,7 @@
 #  3. the blocked grade route (#57) and the X-Frame-Options rules (#60) are unchanged.
 # usage: infra/check-caddy-admin.sh [api-port] [listen-port]   (needs docker, bun, curl; uses --network host; starts and stops its own API)
 set -uo pipefail
-API=${1:-39021}; L1=${2:-39022}; L2=$((L1+1)); WEB=$((L1+2)); SAPI=$((L1+3)); SWEB=$((L1+4))
+API=${1:-29021}; L1=${2:-29022}; L2=$((L1+1)); WEB=$((L1+2)); SAPI=$((L1+3)); SWEB=$((L1+4))
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/.." && pwd); TMP=$(mktemp -d)
 N1=rfy-adm-a-$$; N2=rfy-adm-b-$$; PIDS=()
 trap 'docker rm -f $N1 $N2 >/dev/null 2>&1 || true; for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$TMP"' EXIT
@@ -54,14 +54,14 @@ for p in /admin /admin/ /admin/__data.json "/admin/__data.json?x-sveltekit-inval
   grep -qi '^set-cookie: sid=abc' <<<"$h" || bad "$p: Set-Cookie was dropped by the proxy"
   echo "  $p -> cache-control: $cc"
 done
-# odd spellings of the same path must either reach the upstream with no-store or never reach it
-for p in //admin /admin/../admin /api//dash/me /%61dmin /admin%2f__data.json; do
+# odd spellings that can still reach the same SvelteKit/API handler (case, slashes, dot segments, percent-encoding, encoded slash):
+# EVERY one must answer exactly one no-store, whatever the upstream sent (a path the matcher misses is a cacheable admin response)
+for p in //admin ///admin /admin// /./admin /admin/../admin /Admin /%61dmin /%41dmin /admin%2f__data.json /admin/x/__data.json /api//dash/me /api/./dash/me /api/%64ash/me /api/dash%2fme /API/DASH/me /api/%61uth/get-session /api/auth//get-session /api/%74each/x /Sign-In; do
   h=$(hdrs --path-as-is "$S$p"); st=$(head -1 <<<"$h" | awk '{print $2}'); seen=$(curl -s --path-as-is "$S$p")
-  if [[ "$st" == 200 ]] && ! grep -qi '^cache-control: no-store$' <<<"$h"; then
-    # reached an upstream without no-store: only acceptable if the upstream saw a non-admin path (Caddy cleaned it away from the admin set)
-    [[ "$seen" =~ ^stub\ /(admin|sign-in|api/(dash|admin|auth|teach)) ]] && bad "$p reached the upstream as '$seen' WITHOUT no-store"
-  fi
-  echo "  $p -> HTTP $st ($seen)"
+  n=$(grep -ic '^cache-control:' <<<"$h"); cc=$(grep -i '^cache-control:' <<<"$h" | cut -d: -f2- | tr -d ' ')
+  [[ "$cc" == "no-store" && "$n" == 1 ]] || bad "$p reached the upstream as '$seen' with Cache-Control '$cc' ($n lines), want exactly no-store"
+  grep -qi '^cdn-cache-control: no-store$' <<<"$h" || bad "$p: CDN-Cache-Control not no-store"
+  echo "  $p -> HTTP $st ($seen) no-store"
 done
 echo "== routes outside the admin set are not touched"
 cc=$(hdr cache-control "$S/api/config"); [[ "$cc" == "public, max-age=3600" ]] || bad "/api/config Cache-Control was rewritten to '$cc'"
