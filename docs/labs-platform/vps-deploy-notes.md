@@ -81,12 +81,12 @@ Goal: a workspace reaches DNS and the PUBLIC internet (model provider, npm/pip, 
 
 ### Topology (why the API bind change is safe)
 
-`api` and `caddy` both use `network_mode: host`; Caddy proxies to `127.0.0.1:3000` (api) and `127.0.0.1:3001` (web, published on loopback only). So the API now listens on `API_HOST` (default `127.0.0.1`, also pinned in `infra/compose.yaml`) and Caddy still reaches it over loopback. Nothing is published for the api. Local dev and Playwright are unchanged: Vite already proxies to `127.0.0.1`. Set `API_HOST=0.0.0.0` only if you deliberately run the api in a non-host container. Check after deploy: `ss -ltnp | grep :3000` must show `127.0.0.1:3000`, and `curl http://<public-ip>:3000` must fail.
+`api` and `caddy` both use `network_mode: host`; Caddy proxies to `127.0.0.1:3000` (api) and `127.0.0.1:3001` (web, host network but bound to loopback by `HOST=127.0.0.1` since #71). So the API now listens on `API_HOST` (default `127.0.0.1`, also pinned in `infra/compose.yaml`) and Caddy still reaches it over loopback. Nothing is published for the api. Local dev and Playwright are unchanged: Vite already proxies to `127.0.0.1`. Set `API_HOST=0.0.0.0` only if you deliberately run the api in a non-host container. Check after deploy: `ss -ltnp | grep :3000` must show `127.0.0.1:3000`, and `curl http://<public-ip>:3000` must fail.
 
 ### What is on which network
 
-- `api`, `caddy`: host network. Caddy -> api over `127.0.0.1:3000`, -> web over `127.0.0.1:3001`.
-- `web`, `postgres`: the compose bridge network (172.x), published on `127.0.0.1` only. api -> postgres goes through the published loopback port (docker-proxy / DNAT, source = the compose bridge gateway, which is inside Docker's default pool).
+- `api`, `caddy`, `web`: host network. Caddy -> api over `127.0.0.1:3000`, -> web over `127.0.0.1:3001` (web listens on loopback only, `HOST=127.0.0.1`; it moved to the host network in #71 so the admin page can call the API on loopback).
+- `postgres`: the compose bridge network (172.x), published on `127.0.0.1` only. api -> postgres goes through the published loopback port (docker-proxy / DNAT, source = the compose bridge gateway, which is inside Docker's default pool).
 - Workspaces: one Docker network + container each. The API reaches a workspace by its container IP on its own bridge (host -> bridge, source = that bridge's gateway). Nothing is published.
 
 A rule that matched on the Docker address pools (172.16/12, 192.168/16) would also match the compose network and the API's own access to workspaces (source = a gateway inside the pool), so it could cut off postgres/web. So the rules do NOT match subnets.
@@ -179,7 +179,45 @@ Bump deliberately and re-test. Before `up -d` on the VPS: `docker inspect` the r
 
 ### Database compatibility of the better-auth / drizzle bump (verified)
 
-No migration and no operator step is needed. What was resolved before the bump was better-auth 1.7.5 + drizzle-orm 0.36.4 (the lockfile, not the `^1.1` / `^0.36` floor); after: 1.7.29 + 0.45.4. Tested against one Postgres 16 container, old and new code on the same database: both expect the identical table set (`user, session, account, verification, organization, member, invitation`), report the identical schema mismatch, and create/alter nothing. Nothing in the repo creates these tables (no migration, no `auth generate`), and `packages/auth/src/schema.ts` lacks columns better-auth needs (`user.emailVerified/image/updatedAt`, `session.token`, the `account` and `verification` tables), so `auth.api.getSession` fails with "Drizzle schema mismatch" on old and new alike. `resolveUser` (`apps/api/src/guided.ts`) catches that and returns no user, so the guided-session route answers 401 exactly as before. Real student sign-in is the class code (seats, JSON file or Convex), which never touches Postgres, so the deploy cannot affect sign-in, sessions or workspace creation. If better-auth sign-in is ever turned on, generate the schema first (`npx auth generate`, additive) and add a migration step then.
+No migration and no operator step is needed. What was resolved before the bump was better-auth 1.7.5 + drizzle-orm 0.36.4 (the lockfile, not the `^1.1` / `^0.36` floor); after: 1.7.29 + 0.45.4. Tested against one Postgres 16 container, old and new code on the same database: both expect the identical table set (`user, session, account, verification, organization, member, invitation`), report the identical schema mismatch, and create/alter nothing. Nothing in the repo creates these tables (no migration, no `auth generate`), and `packages/auth/src/schema.ts` lacks columns better-auth needs (`user.emailVerified/image/updatedAt`, `session.token`, the `account` and `verification` tables), so `auth.api.getSession` fails with "Drizzle schema mismatch" on old and new alike. `resolveUser` (`apps/api/src/guided.ts`) catches that and returns no user, so the guided-session route answers 401 exactly as before. Real student sign-in is the class code (seats, JSON file or Convex), which never touches Postgres, so the deploy cannot affect sign-in, sessions or workspace creation. **Superseded by #71:** sign-in is now used (admin page), so the migration exists and IS an operator step: see "Admin sign-in and the admin page (#71)" below.
+
+## Admin sign-in and the admin page (#71)
+
+Admins sign in at `/sign-in` with an ordinary account (email + password) and open `/admin` (an empty shell for now; the table, overview and actions are #72-#77, the full runbook is #74). Students keep using class codes and never need an account.
+
+**What was wrong before.** The auth tables were never created anywhere (no migration, no `auth generate`) and the Drizzle schema lacked columns better-auth needs, so on a database made by the repo's code `getSession` failed with "Drizzle schema mismatch" (checked on a throwaway `postgres:16.16-alpine`). #71 completes the schema and adds an idempotent, additive migration.
+
+**Operator step: migrate the database (once, before the first sign-in; safe to repeat).** The migration only runs `CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` (no drops, renames or rewrites), so the existing `infra_pgdata` volume and its data are untouched:
+
+```sh
+# 1. back up first (cheap insurance, the volume may hold data)
+docker compose --env-file .env -f infra/compose.yaml exec postgres pg_dump -U labs labs > labs-before-71.sql
+# 2. deploy the new images, then apply the migration from the api container
+docker compose --env-file .env -f infra/compose.yaml up -d --build
+docker compose --env-file .env -f infra/compose.yaml exec api bun packages/auth/src/migrate.ts     # prints: applied 0001_auth_and_guided.sql
+# 3. check
+docker compose --env-file .env -f infra/compose.yaml exec postgres psql -U labs -c '\dt'            # user, session, account, verification, organization, member, invitation, ...
+```
+Rollback: the migration adds objects only; nothing needs undoing, and the previous images simply ignore the extra tables and columns. Without the migration the API still runs: sign-in answers an error, `/admin` shows "unavailable", and class codes, workspaces and the legacy token routes are unaffected.
+
+**`.env` values.**
+- `BETTER_AUTH_URL` must be the public origin, `https://ailabs.rarefytech.com` (it sets the session cookie's `Secure` flag; the compose default `http://localhost` is wrong in production). `BETTER_AUTH_SECRET` is already required.
+- `ADMIN_EMAILS` (optional): comma list of emails that count as admins. Exact match, case-insensitive; no wildcards or domains.
+- `web` now runs on the host network, bound to `127.0.0.1:3001` (`HOST` and `PORT` in `infra/compose.yaml`); after `up -d` check `ss -ltnp | grep :3001` shows `127.0.0.1:3001` only (`preclass-check.sh` also fails on a public bind).
+
+**Who is an admin.** A signed-in user whose `role` is `admin`, OR whose email is in `ADMIN_EMAILS` **and whose email is verified**. Nothing in this stack sends verification mail, and anyone can register any address, so the allowlist alone would let whoever signs up first with an allowlisted address become admin. "Verified" therefore means the operator vouched for the account:
+
+```sh
+# bootstrap the first admin: (1) sign up at /sign-in with the allowlisted email, (2) mark it verified (and/or give the role)
+docker compose --env-file .env -f infra/compose.yaml exec postgres psql -U labs -c "UPDATE \"user\" SET email_verified = true WHERE email = 'you@example.com';"
+docker compose --env-file .env -f infra/compose.yaml exec postgres psql -U labs -c "UPDATE \"user\" SET role = 'admin' WHERE email = 'you@example.com';"   # optional: role works without the allowlist
+# demote: SET role = 'user' (and remove the address from ADMIN_EMAILS, then `up -d api`)
+```
+Sign-up can never set `role` or `emailVerified` (not client-writable), so an attacker's own account is never admin. A locked-out operator needs only shell access to the box: the SQL above works with no admin session. Residual: until an operator marks the account verified there is no admin, by design.
+
+**Tokens.** `ADMIN_TOKEN` still works on the script routes (`/api/admin/*`, kill switch) and is recorded in the audit trail as actor `token`; the dashboard (`/admin`, `/api/dash/*`) never accepts it. The teach console routes now need an org owner or an admin session. Failed sign-ins are rate limited per client IP (`RATE_AUTH_FAIL_BURST` / `RATE_AUTH_FAIL_PER_MIN`, default 10 burst, 6/min; sign-ups `RATE_AUTH_SIGNUP_*`, 10 burst, 3/min), and `/admin`, `/sign-in`, `/api/auth/*`, `/api/admin/*`, `/api/dash/*` answer `Cache-Control: no-store`.
+
+**Not verified without the real VPS:** the migration against the live volume, the `Secure` cookie through Cloudflare + Caddy, and web on the host network.
 
 ## Capacity: client IP, rate limits, disk, address pools (security hardening #56/#64)
 

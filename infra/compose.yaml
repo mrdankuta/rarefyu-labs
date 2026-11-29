@@ -36,9 +36,13 @@ services:
       context: ..
       dockerfile: apps/web/Dockerfile
     restart: unless-stopped
-    ports: ["127.0.0.1:3001:3000"]   # loopback only; caddy proxies to it
+    # Host network (like api and caddy), loopback only: the admin page's server-side gate calls the API on 127.0.0.1:3000
+    # (spec #71), which a bridge-network container cannot reach. HOST pins the listener to loopback; caddy proxies to it.
+    network_mode: host
     environment:
-      PORT: "3000"
+      HOST: 127.0.0.1
+      PORT: "3001"
+      API_ORIGIN: http://127.0.0.1:3000
       PUBLIC_DEFAULT_LAYOUT: ${PUBLIC_DEFAULT_LAYOUT:-}   # "classic" forces the Classic layout (kill switch for Chat)
 
   # The ONLY service that mounts the Docker socket (spec #67). It has no network at all (unix sockets only),
@@ -93,6 +97,7 @@ services:
       SEAT_CODE_TTL_MIN: ${SEAT_CODE_TTL_MIN:-1440}  # class code validity after issue (minutes, absolute)
       SEAT_DEFAULT_MODEL: ${SEAT_DEFAULT_MODEL:-opencode-go/muse-spark-1.3-contributor}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env (protects kill switch / reconcile)}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}          # comma list of emails that count as admins once their email is verified (bootstrap / break-glass); see vps-deploy-notes.md
       PREVIEW_SECRET: ${PREVIEW_SECRET:?set PREVIEW_SECRET in .env}
       PREVIEW_ORIGIN_TEMPLATE: ${PREVIEW_ORIGIN_TEMPLATE:-}   # separate preview origin (#66), e.g. https://p-{label}.rarefytech.com; empty = previews stay on the lab origin under the CSP sandbox
       PUBLIC_ORIGINS: ${PUBLIC_ORIGINS:-}      # extra browser origins allowed to make state-changing requests (default: same host only)
@@ -112,6 +117,10 @@ services:
       RATE_CLAIM_MISS_PER_MIN: ${RATE_CLAIM_MISS_PER_MIN:-}
       RATE_ADMIN_FAIL_BURST: ${RATE_ADMIN_FAIL_BURST:-}
       RATE_ADMIN_FAIL_PER_MIN: ${RATE_ADMIN_FAIL_PER_MIN:-}
+      RATE_AUTH_FAIL_BURST: ${RATE_AUTH_FAIL_BURST:-}
+      RATE_AUTH_FAIL_PER_MIN: ${RATE_AUTH_FAIL_PER_MIN:-}
+      RATE_AUTH_SIGNUP_BURST: ${RATE_AUTH_SIGNUP_BURST:-}
+      RATE_AUTH_SIGNUP_PER_MIN: ${RATE_AUTH_SIGNUP_PER_MIN:-}
       RATE_GRADE_IP_BURST: ${RATE_GRADE_IP_BURST:-}
       RATE_GRADE_IP_PER_MIN: ${RATE_GRADE_IP_PER_MIN:-}
       RATE_GRADE_WS_BURST: ${RATE_GRADE_WS_BURST:-}
