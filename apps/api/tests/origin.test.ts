@@ -1,6 +1,8 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { app } from "../src/app";
+import { driver } from "../src/drivers";
 import { clearPlaygrounds } from "../src/playgrounds";
+import { signPreview } from "../src/preview";
 import { startServer } from "../src/server";
 import { ADMIN_AUTH } from "./setup";
 
@@ -60,6 +62,32 @@ describe("Origin check on state-changing HTTP", () => {
     expect((await create({ origin: "https://evil.example" })).status).toBe(403);
   });
 
+  test("malformed or tricky Origins never match the Host (userinfo, path, scheme, trailing dot, port)", async () => {
+    for (const origin of [
+      "https://evil.example@labs.example.com",
+      "https://labs.example.com@evil.example",
+      "https://labs.example.com/path",
+      "https://labs.example.com?x=1",
+      "ftp://labs.example.com",
+      "chrome-extension://labs.example.com",
+      "https://labs.example.com.",
+      "https://labs.example.com:8443",
+      "https://labs.example.com:443@evil.example",
+      "https://labs.example.com\\@evil.example",
+      "labs.example.com",
+      "*",
+    ]) expect([origin, (await create({ origin })).status]).toEqual([origin, 403]);
+  });
+
+  test("PUBLIC_ORIGINS entries are strict: wildcards, paths and junk trust nothing", async () => {
+    process.env.PUBLIC_ORIGINS = "*, https://wild.example/anything, https://*.example.com, not a url, https://ok.example/";
+    for (const origin of ["https://wild.example", "https://x.example.com", "*", "https://wild.example/anything"]) {
+      expect([origin, (await create({ origin })).status]).toEqual([origin, 403]);
+    }
+    expect((await create({ origin: "https://ok.example" })).status).toBe(201);
+    expect((await create({ origin: "HTTPS://OK.EXAMPLE" })).status).toBe(201);
+  });
+
   test("the admin token on admin routes is exempt from the Origin rule", async () => {
     const res = await app.request("/api/admin/creation", { method: "POST", headers: { ...json, ...ADMIN_AUTH, host: "labs.example.com", origin: "https://evil.example" }, body: '{"paused":false}' });
     expect(res.status).toBe(200);
@@ -73,7 +101,7 @@ describe("Origin check on websocket upgrades", () => {
   const upgrade = async (path: string, headers: Record<string, string>) =>
     (await fetch(`http://localhost:${api.port}${path}`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", ...headers } })).status;
 
-  test.each(["/ws/terminal?session=x&term=t1", "/api/playgrounds/x/agent/api/pty/1", "/preview/sometoken/hmr"])("%s refuses a foreign Origin with 403", async (p) => {
+  test.each(["/ws/terminal?session=x&term=t1", "/api/playgrounds/x/agent/api/pty/1"])("%s refuses a foreign Origin with 403", async (p) => {
     expect(await upgrade(p, { origin: "https://evil.example" })).toBe(403);
     expect(await upgrade(p, { "sec-fetch-site": "cross-site" })).toBe(403);
   });
@@ -82,5 +110,31 @@ describe("Origin check on websocket upgrades", () => {
     // not 403 "bad_origin": an unknown workspace is a plain 404 from the ownership gate
     expect(await upgrade("/ws/terminal?session=missing&term=t1", { origin: `http://localhost:${api.port}` })).toBe(404);
     expect(await upgrade("/ws/terminal?session=missing&term=t1", {})).toBe(404);
+  });
+
+  // An unsigned/unknown preview token is refused with 403 whatever the Origin, so it cannot show that the Origin rule
+  // works. Use a REAL signed token in front of a live websocket (the HMR shape) and compare the outcomes.
+  test("preview websocket (HMR): a real signed preview socket opens same-origin and is refused cross-site", async () => {
+    const hmr = Bun.serve({ port: 0, fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response("no"); }, websocket: { message(ws, m) { ws.send(`echo:${m}`); } } });
+    const created = await app.request("/api/playgrounds", { method: "POST", headers: { ...json, "x-session-key": "hmr-k" }, body: "{}" });
+    const { id } = await created.json();
+    const orig = driver.address.bind(driver);
+    (driver as any).address = async () => ({ host: "127.0.0.1", port: hmr.port });
+    const open = (origin?: string) =>
+      new Promise<string>((resolve) => {
+        const ws = new WebSocket(`ws://localhost:${api.port}/preview/${signPreview(id, 5173)}/hmr`, origin ? ({ headers: { origin } } as any) : undefined);
+        ws.onmessage = (e) => { ws.close(); resolve(String(e.data)); };
+        ws.onopen = () => ws.send("hi");
+        ws.onerror = () => resolve("refused");
+      });
+    try {
+      expect(await open()).toBe("echo:hi"); // no Origin (tooling)
+      expect(await open(`http://localhost:${api.port}`)).toBe("echo:hi"); // the lab's own page
+      expect(await open("https://evil.example")).toBe("refused");
+    } finally {
+      (driver as any).address = orig;
+      hmr.stop(true);
+      await driver.destroy(id);
+    }
   });
 });

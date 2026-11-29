@@ -15,17 +15,28 @@ import { adminTokenProblem, tokensEqual } from "./admin";
 const UNSAFE = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
 
-export function publicOrigins(env = process.env.PUBLIC_ORIGINS): string[] {
-  return (env ?? "").split(",").map((s) => s.trim().replace(/\/+$/, "").toLowerCase()).filter(Boolean);
-}
-
-function parts(origin: string): { host: string; hostname: string } | null {
+/**
+ * Strict origin parse: only a bare http(s) `scheme://host[:port]` (what a browser sends) is an origin. Userinfo, paths,
+ * queries, other schemes, trailing dots and anything that does not round-trip through URL unchanged are rejected.
+ */
+function parts(origin: string): { origin: string; host: string; hostname: string } | null {
   try {
     const u = new URL(origin);
-    return { host: u.host.toLowerCase(), hostname: u.hostname.toLowerCase() };
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (u.origin !== origin.trim().toLowerCase() || u.hostname.endsWith(".")) return null;
+    return { origin: u.origin, host: u.host.toLowerCase(), hostname: u.hostname.toLowerCase() };
   } catch {
     return null;
   }
+}
+
+/** PUBLIC_ORIGINS: comma list of bare origins. Wildcards, paths and junk entries are dropped (they trust nothing). */
+export function publicOrigins(env = process.env.PUBLIC_ORIGINS): string[] {
+  return (env ?? "")
+    .split(",")
+    .map((s) => parts(s.trim().replace(/\/+$/, "")))
+    .filter((o): o is NonNullable<typeof o> => !!o)
+    .map((o) => o.origin);
 }
 
 export type OriginHeaders = { origin?: string | null; host?: string | null; secFetchSite?: string | null; authorization?: string | null };
@@ -37,9 +48,9 @@ export function originAllowed(h: OriginHeaders): boolean {
   if (h.secFetchSite?.toLowerCase() === "cross-site") return false;
   const origin = h.origin;
   if (origin === undefined || origin === null || origin === "") return true;
-  if (publicOrigins().includes(origin.replace(/\/+$/, "").toLowerCase())) return true;
   const o = parts(origin);
-  if (!o) return false; // "null" and anything unparseable
+  if (!o) return false; // "null" and anything unparseable or not a bare origin
+  if (publicOrigins().includes(o.origin)) return true;
   const host = (h.host ?? "").toLowerCase();
   if (host && o.host === host) return true;
   const hostName = host.replace(/:\d+$/, "");
