@@ -48,3 +48,7 @@ ADMIN_TOKEN=$(openssl rand -hex 16) BETTER_AUTH_SECRET=$(openssl rand -hex 24) B
 cd e2e && E2E_BASE_URL=http://localhost:5611 E2E_ADMIN_TOKEN=<the token> bunx playwright test admin-gate --workers=1
 ```
 `ENABLE_SIGNUP=1` is needed only because the spec registers its own accounts (sign-up is closed by default; a real admin comes from `packages/auth/src/create-admin.ts`). `E2E_TEST_HOOKS=1` adds `POST /api/_test/user-flags` (needs the admin token), which sets `emailVerified` / `role` on a user. Never set it in production (the API also refuses the hooks when `NODE_ENV=production` or `BETTER_AUTH_URL` is https). The auth package's own tests (migration idempotence, sign-up/sign-in/session, role and owner lookup) run against the same container: `TEST_POSTGRES_URL=postgres://labs:labs@127.0.0.1:55432/labs bun test` in `packages/auth` (skipped when unset).
+
+## Admin workspace table (#72)
+
+`e2e/tests/admin-table.spec.ts` runs on the same stack as the admin gate (Postgres, `E2E_TEST_HOOKS=1`, `ENABLE_SIGNUP=1`, `ADMIN_TOKEN`), with `SEATS_FILE` and `DATA_DIR` pointed at a throwaway folder: an admin sees workspaces created through the normal API (one under a class seat, one anonymous, one signed-in member), filters and searches find them, and a destroyed one leaves the active list and appears under "Include ended". `cd e2e && E2E_BASE_URL=http://localhost:5611 E2E_ADMIN_TOKEN=<token> bunx playwright test admin-table --workers=1`. Sign-ups are rate limited per IP (3/min after a burst of 10), so wait a minute between repeated runs of the admin specs.

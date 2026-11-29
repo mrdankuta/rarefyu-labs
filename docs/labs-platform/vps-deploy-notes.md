@@ -225,6 +225,15 @@ Set `ENABLE_SIGNUP=1` only on a trusted/local network (the Playwright admin-gate
 
 **Not verified without the real VPS:** the migration against the live volume, the `Secure` cookie through Cloudflare + Caddy, and web on the host network.
 
+### The workspace table (#72)
+
+`/admin` shows every workspace, polled from `GET /api/dash/workspaces` (admin session only; the legacy token gets 401 there). Every row is built field by field: id, status, owner, seat label, lesson/lab, age, time to expiry, idle, last activity, lost reason, preview and agent flags. Owner is the user's email, or for anonymous and class-seat owners a short hash (`anon·1a2b3c4d`) that tells them apart without exposing the IP or cookie. Seat codes, model keys, full owner keys and tab layouts are never in a response; `apps/api/tests/admin-workspaces.test.ts` plants them on a record and fails if any appears.
+
+- **Ended workspaces** (`include=ended`) are kept in API memory only, newest 200, oldest evicted first. They vanish when the API restarts or redeploys: this is a "what just happened" view, not history.
+- **Cost on the 1 vCPU box:** one pass over in-memory records per poll, the seat listing cached 15 s and owner emails cached 60 s (one batched query to the auth database), no docker calls. The page polls every 5 s, pauses while the tab is hidden, and backs off to 60 s after errors. Pages are capped at 200 rows (the page asks for 50).
+- "Preview active" means the preview was ready or starting the last time this API looked; "agent active" means this API has started an agent server for the workspace. Neither probes anything.
+
+
 ## Capacity: client IP, rate limits, disk, address pools (security hardening #56/#64)
 
 Full detail: `docs/labs-platform/capacity.md`. Summary:
