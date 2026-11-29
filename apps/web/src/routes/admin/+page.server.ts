@@ -13,6 +13,7 @@ const apiOrigin = () => env.API_ORIGIN || `http://127.0.0.1:${env.API_PORT || "3
 export const load: PageServerLoad = async ({ request, url }) => {
   let status = 0;
   let body: unknown = null;
+  let retryAfter: string | null = null;
   try {
     const res = await fetch(`${apiOrigin()}/api/dash/me`, {
       // Caddy sets X-Real-Client-IP (the real visitor, #64) on the request to this server. Passing it on lets the API's
@@ -27,13 +28,15 @@ export const load: PageServerLoad = async ({ request, url }) => {
       signal: AbortSignal.timeout(5000),
     });
     status = res.status;
+    retryAfter = res.headers.get("retry-after");
     body = status === 200 ? await res.json().catch(() => null) : null;
   } catch {
     status = 0;
   }
-  const out = gateOutcome(status, body, url.pathname);
+  const out = gateOutcome(status, body, url.pathname, retryAfter);
   if (out.kind === "redirect") redirect(303, out.to);
   if (out.kind === "forbidden") error(403, "This page is for administrators.");
+  if (out.kind === "rate_limited") error(429, `Too many requests. Wait ${out.retryAfterSec} second${out.retryAfterSec === 1 ? "" : "s"} and reload.`);
   if (out.kind === "unavailable") error(503, "The admin page is unavailable right now. Try again in a moment.");
   return { me: out.me };
 };

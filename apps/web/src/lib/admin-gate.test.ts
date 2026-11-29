@@ -43,7 +43,12 @@ describe("gateOutcome: what the admin page does with the API's answer", () => {
   test("a 200 with a malformed body is not trusted", () => {
     expect(gateOutcome(200, { nope: 1 }, "/admin").kind).toBe("unavailable");
   });
+  test("a 429 says so and when to retry (Retry-After, clamped), and never allows", () => {
+    expect(gateOutcome(429, null, "/admin", "7")).toEqual({ kind: "rate_limited", retryAfterSec: 7 });
+    expect(gateOutcome(429, { id: "u", email: "a", role: "admin", via: "role" }, "/admin", "999999")).toEqual({ kind: "rate_limited", retryAfterSec: 3600 });
+    for (const bad of [undefined, null, "", "soon", "0", "-3"]) expect(gateOutcome(429, null, "/admin", bad as never)).toEqual({ kind: "rate_limited", retryAfterSec: 30 });
+  });
   test("anything else (API down, 5xx, 429) is unavailable, never allow", () => {
-    for (const s of [0, 404, 429, 500, 502, 503]) expect(gateOutcome(s, { id: "u", email: "a", role: "admin", via: "role" }, "/admin").kind).toBe("unavailable");
+    for (const s of [0, 404, 500, 502, 503]) expect(gateOutcome(s, { id: "u", email: "a", role: "admin", via: "role" }, "/admin").kind).toBe("unavailable");
   });
 });
