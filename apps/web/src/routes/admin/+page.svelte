@@ -1,5 +1,6 @@
 <script lang="ts">
   import "../../app.css";
+  import HostOverview from "$lib/components/HostOverview.svelte";
   import WorkspaceTable from "$lib/components/WorkspaceTable.svelte";
   import AuditLog from "$lib/components/AuditLog.svelte";
   let { data } = $props();
@@ -18,8 +19,8 @@
   </div>
 </header>
 <main>
-  <!-- #73 host overview bar plugs in here -->
-  <section id="admin-overview" data-testid="admin-overview"></section>
+  <!-- #73 host overview bar -->
+  <HostOverview />
   <section id="admin-workspaces" data-testid="admin-workspaces">
     <WorkspaceTable />
   </section>
