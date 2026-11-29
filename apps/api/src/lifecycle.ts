@@ -2,12 +2,15 @@ import { driver } from "./drivers";
 import {
   SNAPSHOT_RETENTION_DAYS,
   getAllPlaygroundIds,
+  destroyPlayground,
   getPlayground,
   snapshotRetentionUntil,
   sweepPlaygrounds,
   type SweepResult,
 } from "./playgrounds";
 import { auditEvent, noticeFor } from "./teach";
+import { dropConns } from "./conns";
+import { seatState } from "./seats";
 
 /**
  * Workspace lifecycle policy applied to real workspaces (spec #30):
@@ -48,8 +51,47 @@ export async function lookupSnapshot(id: string, now = Date.now()): Promise<Snap
   return (await Bun.file(snapPath(id)).exists()) ? { kind: "file", path: snapPath(id) } : { kind: "none" };
 }
 
+/**
+ * A seat stopped being active (revoked, or its code expired): end its workspace now. Every open socket and stream goes
+ * first. Expiry means the class is over, so the work is snapshotted (kept for the usual retention) before the
+ * workspace goes; revocation means the instructor withdrew trust, so it is destroyed without a snapshot.
+ */
+export async function endSeatWorkspace(id: string, reason: "revoked" | "expired"): Promise<void> {
+  const rec = getPlayground(id);
+  if (!rec || rec.status === "destroyed") {
+    dropConns(id);
+    return;
+  }
+  rec.endedReason ??= reason;
+  dropConns(id);
+  destroyPlayground(id);
+  auditEvent("system", `seat-${reason}`, id, `seat=${rec.seatId ?? "-"}`);
+  if (reason === "expired") await retireWorkspace(id);
+  else await driver.destroy(id).catch(() => {});
+}
+
+/** End the workspace of every seat that is no longer active. Backend errors are skipped (the request gate fails closed). */
+export async function enforceSeatLifecycle(): Promise<number> {
+  let n = 0;
+  for (const id of getAllPlaygroundIds()) {
+    const rec = getPlayground(id);
+    if (!rec?.seatId || rec.status === "destroyed") continue;
+    try {
+      const st = await seatState(rec.seatId);
+      if (st !== "active") {
+        n++;
+        await endSeatWorkspace(id, st === "expired" ? "expired" : "revoked");
+      }
+    } catch {
+      /* seat backend unreachable: leave it to the gate */
+    }
+  }
+  return n;
+}
+
 /** One lifecycle pass: apply policy transitions to the real workspaces. */
 export async function runLifecycle(now?: number): Promise<SweepResult> {
+  await enforceSeatLifecycle();
   const r = sweepPlaygrounds(now);
   for (const id of r.hibernatedIds) auditEvent("system", "hibernate", id, "idle");
   for (const id of r.destroyedIds) auditEvent("system", "expire", id, "ttl reached; snapshot taken then destroyed");

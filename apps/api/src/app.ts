@@ -12,6 +12,7 @@ import {
   heartbeat,
   identityKey,
   liveSessionForSeat,
+  rotateSeatOwner,
   CAPACITY_RETRY_SEC,
   liveSessionFor,
   nukePlaygrounds,
@@ -22,14 +23,32 @@ import {
   sweepPlaygrounds,
   takeWoke,
 } from "./playgrounds";
-import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, seatIsValid, type Seat } from "./seats";
+import {
+  MAX_SEAT_CODE_TTL_MIN,
+  SeatBackendError,
+  SeatThrottled,
+  addSeats,
+  credentialFiles,
+  getSeat,
+  installSeatKey,
+  listSeats,
+  redeemSeatCode,
+  revokeAllSeats,
+  revokeBatch,
+  revokeSeat,
+  seatGuessBlocked,
+  seatState,
+  setSeatExpiry,
+  type Seat,
+} from "./seats";
+import { dropConns } from "./conns";
 import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile } from "./reconcile";
 import { auditEvent } from "./teach";
-import { lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
+import { endSeatWorkspace, enforceSeatLifecycle, lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
 import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
 import { ensurePreview } from "./preview-start";
@@ -169,11 +188,19 @@ export const agentServers = new AgentServers(driver);
 
 export type GateResult =
   | { ok: true; rec: PlaygroundRecord }
-  | { ok: false; status: 403 | 404 | 503; error: string };
+  | { ok: false; status: 403 | 404 | 503; error: string; code?: "seat_moved" | "seat_expired" | "seat_revoked" };
+
+const SEAT_ENDED = {
+  expired: { status: 404 as const, error: "this class has ended", code: "seat_expired" as const },
+  revoked: { status: 404 as const, error: "this class seat was ended by the instructor", code: "seat_revoked" as const },
+};
 
 /**
  * The one door to an existing workspace. RESUME-ONLY: the record must exist, not be destroyed, belong to the
- * caller, and (for class workspaces) its seat must still be valid; nothing here ever creates a workspace.
+ * caller, and (for class workspaces) its seat must still be active (not revoked, not expired); nothing here ever
+ * creates a workspace. A seat that stopped being active ends its workspace right here, on the request, without waiting
+ * for the sweep. A caller whose session was rotated away (the seat was reclaimed elsewhere) is told so with code
+ * `seat_moved`; anyone else who is not the owner just gets 403.
  * `resume` is for anything that starts or reattaches a process (terminal, agent, preview): it also honours
  * the admin pause, but only for a hibernated ("sleeping") workspace: pausing stops new work starting, it never
  * cuts off a student who is already running. `lenient` skips the destroyed/seat/pause checks for reading the record, its snapshot and
@@ -186,21 +213,28 @@ export async function workspaceGate(
 ): Promise<GateResult> {
   const rec = getPlayground(id);
   if (!rec) return { ok: false, status: 404, error: "playground not found" };
-  if (!(await canAccess(headers, rec))) return { ok: false, status: 403, error: "not your workspace" };
+  if (!(await canAccess(headers, rec))) {
+    const sid = cookieOf({ req: { header: (n: string) => headers.get(n) ?? undefined } });
+    if (sid && rec.movedSids?.includes(sid)) return { ok: false, status: 403, error: "this seat was opened on another device", code: "seat_moved" };
+    return { ok: false, status: 403, error: "not your workspace" };
+  }
   if (opts.lenient) return { ok: true, rec };
-  if (rec.status === "destroyed") return { ok: false, status: 404, error: "playground not found" };
+  if (rec.status === "destroyed") {
+    const ended = rec.endedReason && SEAT_ENDED[rec.endedReason];
+    return ended ? { ok: false, ...ended } : { ok: false, status: 404, error: "playground not found" };
+  }
   if (rec.seatId) {
-    let valid: boolean;
+    let state: Awaited<ReturnType<typeof seatState>>;
     try {
-      valid = await seatIsValid(rec.seatId);
+      state = await seatState(rec.seatId);
     } catch {
       return { ok: false, status: 503, error: "the class service is unreachable right now — try again in a moment" };
     }
-    if (!valid) {
-      // Seat revoked behind our back (e.g. in the seat backend): end the workspace, its key lives in it.
-      destroyPlayground(rec.id);
-      void driver.destroy(rec.id).catch(() => {});
-      return { ok: false, status: 404, error: "playground not found" };
+    if (state !== "active") {
+      // Seat revoked or expired: end the workspace now (its key lives in it) and close what is still connected.
+      const reason = state === "expired" ? "expired" : "revoked";
+      void endSeatWorkspace(rec.id, reason);
+      return { ok: false, ...SEAT_ENDED[reason] };
     }
   }
   if (opts.resume && isCreationPaused() && rec.status === "sleeping") return { ok: false, status: 503, error: "workspaces are paused right now" };
@@ -224,7 +258,7 @@ async function authz(c: any, next: () => Promise<void>) {
   const path = c.req.path as string;
   const lenient = LENIENT.test(path) && (c.req.method === "GET" || c.req.method === "DELETE");
   const g = await workspaceGate(c.req.raw.headers, c.req.param("id"), { lenient, resume: RESUMING.test(path) });
-  if (!g.ok) return c.json({ error: g.error }, g.status);
+  if (!g.ok) return c.json({ error: g.error, ...(g.code ? { code: g.code } : {}) }, g.status);
   await next();
 }
 app.use("/api/playgrounds/:id", authz);
@@ -256,21 +290,34 @@ app.post("/api/playgrounds", async (c) => {
   if (body.seatCode !== undefined && body.seatCode !== "") {
     const ip = clientIp(c);
     if (seatGuessBlocked(ip, false)) return c.json({ error: "too many wrong codes — wait a minute and try again" }, 429);
+    let redeemed: Awaited<ReturnType<typeof redeemSeatCode>>;
     try {
-      seat = await findSeatByCode(String(body.seatCode));
+      redeemed = await redeemSeatCode(String(body.seatCode));
     } catch (e) {
       if (e instanceof SeatThrottled) return c.json({ error: "too many wrong codes — wait a minute and try again" }, 429);
       if (e instanceof SeatBackendError) return c.json({ error: "the class service is unreachable right now — try again in a moment" }, 503);
       throw e;
     }
-    if (!seat) {
+    if (!redeemed.ok) {
+      if (redeemed.reason === "expired") return c.json({ error: "this class code has expired — ask your instructor for a new one", code: "seat_expired" }, 403);
+      if (redeemed.reason === "revoked") return c.json({ error: "this class code is no longer valid — ask your instructor", code: "seat_revoked" }, 403);
       seatGuessBlocked(ip, true);
       return c.json({ error: "unknown class code — check it and try again" }, 403);
     }
+    seat = redeemed.seat;
     const live = liveSessionForSeat(seat.id);
     if (live) {
-      // Reclaim: bind this browser to the seat's existing workspace (works from a new device too).
-      setCookie(c, "rfy_sid", cookieOfKey(live.ownerKey), { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 86_400, secure: c.req.header("x-forwarded-proto") === "https" });
+      // Reclaim. The same browser (it already holds this workspace's cookie: a second tab) just resumes. Any other
+      // browser or device takes the seat over: a fresh session id replaces the old one, so the previous device's
+      // cookie, sockets and preview links stop working. Same workspace, same files.
+      let sid = cookieOfKey(live.ownerKey);
+      if (!who.cookie || who.cookie !== sid) {
+        sid = crypto.randomUUID();
+        rotateSeatOwner(live, sid);
+        dropConns(live.id, sid);
+        auditEvent("student", "seat-rotate", live.id, `seat=${seat.id}`);
+      }
+      setCookie(c, "rfy_sid", sid, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 86_400, secure: c.req.header("x-forwarded-proto") === "https" });
       return c.json({ ...publicRec(live as unknown as Record<string, unknown>), resumed: true }, 200);
     }
   } else if (process.env.SEATS_REQUIRED === "1" && !who.userId) {
@@ -303,8 +350,9 @@ app.post("/api/playgrounds", async (c) => {
       mode,
       labId: body.labId ? String(body.labId) : undefined,
       // Class seats live for a class day (SEAT_TTL_MIN, default 8h) instead of the 2h playground default.
+      // Never past the seat's own expiry.
       ...(seat
-        ? { ttlMin: seatTtlMin(), maxTtlMin: seatTtlMin() }
+        ? { ttlMin: seatWorkspaceTtlMin(seat), maxTtlMin: seatTtlMin() }
         : { ttlMin: body.ttlMin ? Number(body.ttlMin) : undefined }),
     });
     if (layout) rec.layout = layout;
@@ -647,7 +695,7 @@ app.get("/api/playgrounds/:id/preview", async (c) => {
     ready = false;
   }
   if (!ready) return c.json({ ready: false, port, hint: `waiting for :${port} — start your app, this pane goes live` });
-  const token = signPreview(rec.id, port);
+  const token = signPreview(rec.id, port, undefined, rec.gen ?? 0);
   return c.json({ ready: true, port, url: `/preview/${token}/`, expiresInSec: PREVIEW_TTL_SEC });
 });
 
@@ -660,7 +708,7 @@ app.post("/api/playgrounds/:id/preview/ensure", async (c) => {
   try {
     const st = await ensurePreview(rec.id, { retry: body.retry === true });
     if (st.state !== "ready") return c.json(st);
-    const token = signPreview(rec.id, st.port);
+    const token = signPreview(rec.id, st.port, undefined, rec.gen ?? 0);
     return c.json({ ...st, url: `/preview/${token}/`, expiresInSec: PREVIEW_TTL_SEC });
   } catch (err) {
     return c.json({ error: `could not check the preview: ${(err as Error).message}` }, 502);
@@ -930,6 +978,14 @@ function seatTtlMin() {
   return Number.isFinite(n) && n >= 1 ? n : 480;
 }
 
+function seatWorkspaceTtlMin(seat: Seat) {
+  const left = Math.floor((Date.parse(seat.expiresAt) - Date.now()) / 60_000);
+  return Math.max(1, Math.min(seatTtlMin(), left));
+}
+
+/** Masked for listings: a class code is a bearer secret, shown in full only when it is issued. */
+const maskCode = (code: string) => `${code.slice(0, 2)}••-••••`;
+
 // --- Class seats (admin only; these hold model keys) ---
 app.post("/api/admin/seats", async (c) => {
   const deny = adminDeny(c);
@@ -939,30 +995,73 @@ app.post("/api/admin/seats", async (c) => {
   if (!items.length || items.length > 500) return c.json({ error: "send {seats:[{label,key}]} with 1-500 entries" }, 400);
   if (items.some((s: any) => typeof s?.key !== "string" || s.key.length < 8 || typeof s?.label !== "string" || !s.label.trim()))
     return c.json({ error: "every seat needs a label and a key" }, 400);
-  const made = await addSeats(items.map((s: any) => ({ label: s.label.trim(), key: s.key.trim() })));
+  if (body.expiresInMin !== undefined && !(Number.isInteger(body.expiresInMin) && body.expiresInMin >= 1 && body.expiresInMin <= MAX_SEAT_CODE_TTL_MIN))
+    return c.json({ error: `expiresInMin must be a whole number of minutes, 1-${MAX_SEAT_CODE_TTL_MIN}` }, 400);
+  const made = await addSeats(items.map((s: any) => ({ label: s.label.trim(), key: s.key.trim() })), { expiresInMin: body.expiresInMin });
   auditEvent("operator", "seats-add", "-", String(made.length));
-  return c.json({ seats: made.map(({ id, code, label }) => ({ id, code, label })) }, 201);
+  return c.json({ seats: made.map(({ id, code, label, expiresAt, batch }) => ({ id, code, label, expiresAt, batch })) }, 201);
 });
 app.get("/api/admin/seats", async (c) => {
   const deny = adminDeny(c);
   if (deny) return c.json(deny.body, deny.status);
   return c.json({
-    seats: (await listSeats()).map(({ id, code, label, createdAt }) => ({ id, code, label, createdAt, workspaceId: liveSessionForSeat(id)?.id ?? null })),
+    seats: (await listSeats()).map(({ id, code, label, createdAt, expiresAt, revokedAt, status, batch }) => ({
+      id, code: maskCode(code), label, createdAt, expiresAt, revokedAt, status, batch, workspaceId: liveSessionForSeat(id)?.id ?? null,
+    })),
   });
 });
+
+/** End the live workspace of each revoked seat and say so in the audit trail (ids and workspace ids only: no code, no key). */
+async function endRevoked(seatIds: string[]) {
+  for (const id of seatIds) {
+    const live = liveSessionForSeat(id);
+    if (live) await endSeatWorkspace(live.id, "revoked");
+    auditEvent("operator", "seat-revoke", live?.id, `seat=${id}`);
+    console.log(`[audit] operator seat-revoke seat=${id} workspace=${live?.id ?? "-"}`);
+  }
+}
+
+// Revoke one seat: immediate (cache dropped, sockets closed, workspace destroyed), idempotent, record kept as "revoked".
 app.delete("/api/admin/seats/:id", async (c) => {
   const deny = adminDeny(c);
   if (deny) return c.json(deny.body, deny.status);
   const id = c.req.param("id");
-  if (!(await removeSeat(id))) return c.json({ error: "no such seat" }, 404);
-  // Revoking a seat also removes its workspace: the key lives in that workspace's home.
-  const live = liveSessionForSeat(id);
-  if (live) {
-    destroyPlayground(live.id);
-    await driver.destroy(live.id).catch(() => {});
-  }
-  auditEvent("operator", "seat-revoke", live?.id ?? "-");
-  return c.json({ ok: true });
+  const r = await revokeSeat(id);
+  if (r === "unknown") return c.json({ error: "no such seat" }, 404);
+  if (r === "revoked") await endRevoked([id]);
+  else if (liveSessionForSeat(id)) await endRevoked([id]); // retry a half-finished revoke
+  return c.json({ ok: true, already: r === "already" });
+});
+
+// Revoke a whole batch (what one add call issued) or every seat.
+app.post("/api/admin/seats/revoke", async (c) => {
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
+  const body = await c.req.json().catch(() => ({}));
+  let ids: string[];
+  if (typeof body.batch === "string" && body.batch) ids = await revokeBatch(body.batch);
+  else if (body.all === true) ids = await revokeAllSeats();
+  else return c.json({ error: "send {batch} or {all:true}" }, 400);
+  await endRevoked(ids);
+  return c.json({ ok: true, revoked: ids.length });
+});
+
+// End a class early or extend it: sets the seat's absolute expiry to now + expiresInMin (0 = expire now).
+app.post("/api/admin/seats/:id/expiry", async (c) => {
+  const deny = adminDeny(c);
+  if (deny) return c.json(deny.body, deny.status);
+  const id = c.req.param("id");
+  const body = await c.req.json().catch(() => ({}));
+  const m = body.expiresInMin;
+  if (!(Number.isInteger(m) && m >= 0 && m <= MAX_SEAT_CODE_TTL_MIN)) return c.json({ error: `expiresInMin must be a whole number of minutes, 0-${MAX_SEAT_CODE_TTL_MIN}` }, 400);
+  const seat = await getSeat(id);
+  if (!seat) return c.json({ error: "no such seat" }, 404);
+  if (seat.revokedAt) return c.json({ error: "seat is revoked" }, 409);
+  const at = Date.now() + m * 60_000;
+  await setSeatExpiry(id, at);
+  auditEvent("operator", "seat-expiry", liveSessionForSeat(id)?.id, `seat=${id} in=${m}m`);
+  await enforceSeatLifecycle();
+  return c.json({ ok: true, expiresAt: new Date(at).toISOString() });
 });
 
 // Kill switch: one-button nuke of every workspace; ?pause=1 also stops new creation.
