@@ -90,10 +90,12 @@ export function previewRequestHeadersOf(req: Request): PreviewRequestHeaders {
 export const PREVIEW_REFUSED = { error: "cross-site request refused", code: "bad_origin" } as const;
 
 /**
+ * The hook also gives apps that expect storage (localStorage, sessionStorage, cookies) an in-memory stand-in when the opaque
+ * origin makes the real ones throw, so a todo app runs instead of crashing; nothing is persisted.
  * Lets the lab reload the page inside the (opaque-origin) iframe in place, which keeps the scroll position. The parent
  * cannot call location.reload() on a sandboxed frame, so the page listens for one message from its parent and the lab hands the scroll position back after the reload.
  */
-const RELOAD_HOOK = `<script>(function(){addEventListener("message",function(e){if(e.source!==parent)return;if(e.data==="rfy:reload"){parent.postMessage({rfy:"scroll",x:scrollX,y:scrollY},"*");location.reload()}else if(e.data&&e.data.rfy==="scrollto")scrollTo(e.data.x,e.data.y)});addEventListener("load",function(){parent.postMessage({rfy:"loaded"},"*")})})()</script>`;
+const RELOAD_HOOK = `<script>(function(){try{localStorage.length}catch(e){var mk=function(){var d={};return{getItem:function(k){return k in d?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}};try{Object.defineProperty(window,"localStorage",{value:mk(),configurable:true});Object.defineProperty(window,"sessionStorage",{value:mk(),configurable:true})}catch(_){}try{var ck={};Object.defineProperty(document,"cookie",{configurable:true,get:function(){return Object.keys(ck).map(function(k){return k+"="+ck[k]}).join("; ")},set:function(v){var p=String(v).split(";")[0],i=p.indexOf("=");if(i>0)ck[p.slice(0,i).trim()]=p.slice(i+1)}})}catch(_){}}addEventListener("message",function(e){if(e.source!==parent)return;if(e.data==="rfy:reload"){parent.postMessage({rfy:"scroll",x:scrollX,y:scrollY},"*");location.reload()}else if(e.data&&e.data.rfy==="scrollto")scrollTo(e.data.x,e.data.y)});addEventListener("load",function(){parent.postMessage({rfy:"loaded"},"*")})})()</script>`;
 /** The hook goes right after <head>; only this much of the start of a page is ever held back to find the spot. */
 export const HEAD_SCAN_BYTES = 64 * 1024;
 

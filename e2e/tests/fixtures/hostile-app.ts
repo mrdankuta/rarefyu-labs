@@ -45,6 +45,12 @@ Bun.serve({
     if (p === "/ws" && srv.upgrade(req)) return undefined as unknown as Response;
     if (p === "/" || p === "/index.html") return new Response(PROBE, { headers: h("text/html; charset=utf-8", { "set-cookie": "app=1; Path=/", "content-security-policy": "default-src *; sandbox allow-same-origin allow-scripts", "x-frame-options": "ALLOWALL" }) });
     if (p === "/data.json") return Response.json({ answer: 42 });
+    if (p === "/todo") return new Response(`<!doctype html><html><head><title>todo</title></head><body><h1 id=s>starting</h1><script>
+      const r = []; try { localStorage.setItem("todos", JSON.stringify(["a","b"])); r.push("ls:" + JSON.parse(localStorage.getItem("todos")).length); } catch (e) { r.push("ls-threw:" + e.name); }
+      try { sessionStorage.setItem("x", "1"); r.push("ss:" + sessionStorage.getItem("x")); } catch (e) { r.push("ss-threw:" + e.name); }
+      try { document.cookie = "theme=dark"; r.push("ck:" + document.cookie); } catch (e) { r.push("ck-threw:" + e.name); }
+      document.getElementById("s").textContent = r.join(" ");</script></body></html>`, { headers: h("text/html") });
+    if (p === "/nested") return new Response(`<!doctype html><title>nested</title><iframe id=in src="two" style="width:300px;height:100px"></iframe><form id=f method=post action="/api/playgrounds" target=_blank><button id=go>post</button></form>`, { headers: h("text/html") });
     if (p === "/two") return new Response("<!doctype html><title>two</title><h1 id=two>second page</h1>", { headers: h("text/html") });
     if (p === "/latin1") return new Response(new Uint8Array([...Buffer.from("<!doctype html><html><head><title>l</title></head><body><h1 id=w>caf"), 0xe9, ...Buffer.from("</h1></body></html>")]), { headers: h("text/html; charset=iso-8859-1") });
     if (p === "/notfound-html") return new Response("<!doctype html><html><head></head><body><h1 id=nf>custom 404</h1></body></html>", { status: 404, headers: h("text/html") });

@@ -244,3 +244,13 @@ describe("preview websocket (HMR) from a sandboxed page", () => {
     await driver.destroy(id);
   });
 });
+
+describe("storage stand-in", () => {
+  test("the hook carries an in-memory localStorage/sessionStorage/cookie fallback", async () => {
+    const { id, base } = await url();
+    const html = await (await get(base, "evil")).text();
+    expect(html).toContain('defineProperty(window,"localStorage"');
+    expect(html).toContain('defineProperty(document,"cookie"');
+    await driver.destroy(id);
+  });
+});

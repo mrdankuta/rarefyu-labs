@@ -45,7 +45,10 @@ async function plantLabSecrets(page: Page, context: BrowserContext) {
 
 const BLOCKED = /^blocked:/;
 function expectIsolated(out: Record<string, string>, where: string) {
-  for (const k of ["cookie", "localStorage", "sessionStorage", "indexedDB", "serviceWorker", "fetchApi", "xhrApi", "fetchPostApi", "parentDom", "topDom", "wsTerminal"]) expect(out[k], `${where}: ${k}`).toMatch(BLOCKED);
+  for (const k of ["cookie", "indexedDB", "serviceWorker", "fetchApi", "xhrApi", "fetchPostApi", "parentDom", "topDom", "wsTerminal"]) expect(out[k], `${where}: ${k}`).toMatch(BLOCKED);
+  // storage is an empty in-memory stand-in, never the lab's
+  expect(out.localStorage, where).toBe("GOT:0");
+  expect(out.sessionStorage, where).toBe("GOT:0");
   // "no-cors" requests may be sent but yield opaque, unreadable responses
   expect(out.fetchApiNoCors, `${where}: no-cors`).toMatch(/^(GOT:opaque:0|blocked:)/);
   expect(out.simplePostApi, `${where}: simple post`).toMatch(/^(GOT:opaque|blocked:)/);
@@ -135,4 +138,11 @@ test("another site cannot read a preview with fetch, and a page there cannot tal
   const r = await page.evaluate(async (u) => { try { const x = await fetch(u, { mode: "cors", credentials: "include" }); return `${x.status}:${await x.text()}`; } catch (e) { return "blocked"; } }, `${base}${url}`);
   expect(r).not.toContain("student");
   expect(r).not.toContain("ownData");
+});
+
+test("an app that uses localStorage / sessionStorage / cookies keeps running (in memory for the page's life) instead of crashing", async ({ page }) => {
+  await page.goto(`${base}${url}todo`);
+  await expect(page.locator("#s")).toHaveText("ls:2 ss:1 ck:theme=dark");
+  await page.goto(`${base}/`); // the lab's own origin never saw those writes
+  expect(await page.evaluate(() => [localStorage.getItem("todos"), sessionStorage.getItem("x"), document.cookie.includes("theme")])).toEqual([null, null, false]);
 });

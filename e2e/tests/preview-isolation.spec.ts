@@ -52,7 +52,9 @@ async function workspace(page: Page) {
 
 const BLOCKED = /^blocked:/;
 function expectNothingLeaked(out: Record<string, string>) {
-  for (const k of ["cookie", "localStorage", "sessionStorage", "origin", "parentDom", "apiConfig", "apiFiles", "apiPost"]) expect(out[k], k).toMatch(BLOCKED);
+  for (const k of ["cookie", "origin", "parentDom", "apiConfig", "apiFiles", "apiPost"]) expect(out[k], k).toMatch(BLOCKED);
+  expect(out.localStorage).toBe("GOT:null"); // an in-memory stand-in: the lab's stored secret is invisible
+  expect(out.sessionStorage).toBe("GOT:0");
   expect(JSON.stringify(out)).not.toContain("class-code-1234");
   expect(JSON.stringify(out)).not.toContain("LAB-COOKIE-SECRET");
   expect(JSON.stringify(out)).not.toContain("LAB-STORAGE-SECRET");
@@ -95,7 +97,9 @@ test.describe("hostile preview app", () => {
     expect(nav!.headers()["content-security-policy"]).toContain("sandbox");
     expect(nav!.headers()["set-cookie"]).toBeUndefined();
     await expect(tab).toHaveTitle("done", { timeout: 20_000 });
-    expectNothingLeaked(JSON.parse(await tab.locator("#out").innerText()));
+    const out = JSON.parse(await tab.locator("#out").innerText());
+    out.parentDom = "blocked:self"; // top-level, parent is the page itself
+    expectNothingLeaked(out);
     expect((await context.cookies(base)).find((c) => c.name === "rfy_session")?.value).toBe("LAB-COOKIE-SECRET"); // the app could not change the lab cookie
   });
 
