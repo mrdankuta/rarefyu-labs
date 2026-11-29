@@ -15,7 +15,7 @@ mk() { # <dir> <trust-file-content>
   if [[ -n "$2" ]]; then printf 'trusted_proxies static %s\n' "$2" > "$1/cloudflare-ips.caddy"; else cp "$HERE/cloudflare-ips.caddy" "$1/"; fi
 }
 mk "$TMP/real" ""; mk "$TMP/trusting" "127.0.0.0/8"
-run() { docker run -d --name "$1" --network host -e SITE_ADDRESS=":$3" -v "$TMP/$2/Caddyfile:/etc/caddy/Caddyfile:ro" -v "$TMP/$2/cloudflare-ips.caddy:/etc/caddy/cloudflare-ips.caddy:ro" caddy:2 >/dev/null; }
+run() { docker run -d --name "$1" --network host -e SITE_ADDRESS=":$3" -v "$TMP/$2/Caddyfile:/etc/caddy/Caddyfile:ro" -v "$TMP/$2/cloudflare-ips.caddy:/etc/caddy/cloudflare-ips.caddy:ro" caddy:2.11.9-alpine >/dev/null; }
 run $N1 real $LISTEN; run $N2 trusting $LISTEN2
 for p in $LISTEN $LISTEN2; do for i in $(seq 40); do curl -s -o /dev/null "http://127.0.0.1:$p/api/x" && break; sleep 0.25; done; done
 fail=0

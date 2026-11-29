@@ -18,3 +18,21 @@ describe("rateLimitMessage", () => {
     expect(isRateLimited(200, { code: "rate_limited" })).toBe(false);
   });
 });
+
+import { creationRefusal } from "./rate-limit";
+describe("creationRefusal (what the home page says for a refused create)", () => {
+  test("429s: rate limit, per-IP cap, own live workspace, and an unreadable body (e.g. a CDN's HTML 429)", () => {
+    expect(creationRefusal(429, { code: "rate_limited", retryAfterSec: 7 }, null).message).toBe("Slow down a little — please try again in 7 seconds.");
+    expect(creationRefusal(429, { code: "quota_ip" }, null).message).toMatch(/Too many workspaces/);
+    expect(creationRefusal(429, { code: "quota_owner", existingId: "abc" }, null)).toMatchObject({ existingId: "abc", message: "You already have a live workspace." });
+    const odd = creationRefusal(429, {}, "20");
+    expect(odd.message).toBe("Slow down a little — please try again in 20 seconds.");
+    expect(odd.existingId).toBeNull();
+  });
+  test("503s: paused, disk low (no doubled 'try again'), capacity", () => {
+    expect(creationRefusal(503, { code: "paused" }, null).message).toMatch(/paused/);
+    const d = creationRefusal(503, { code: "disk_low", error: "the lab's disk is nearly full", retryAfterSec: 60 }, null).message;
+    expect(d).toBe("The lab's disk is nearly full. Please try again in about 60 seconds.");
+    expect(creationRefusal(503, { error: "we're at capacity right now", retryAfterSec: 30 }, null).message).toBe("Sorry, we're at capacity right now. Please try again in about 30 seconds.");
+  });
+});
