@@ -30,8 +30,11 @@ describe("formOriginAllowed", () => {
     expect(formOriginAllowed({ origin: "https://ailabs.rarefytech.com, https://evil.example", host: "ailabs.rarefytech.com" })).toBe(false);
     expect(formOriginAllowed({ origin: "ftp://ailabs.rarefytech.com", host: "ailabs.rarefytech.com" })).toBe(false);
   });
-  test("loopback dev and no-Origin are fine", () => {
+  test("loopback dev and no-Origin are fine, cross-port loopback is refused", () => {
     expect(formOriginAllowed({ origin: "http://localhost:5611", host: "127.0.0.1:5611" })).toBe(true);
+    expect(formOriginAllowed({ origin: "http://[::1]:5611", host: "127.0.0.1:5611" })).toBe(true);
+    expect(formOriginAllowed({ origin: "http://127.0.0.1:9999", host: "127.0.0.1:3683" })).toBe(false);
+    expect(formOriginAllowed({ origin: "http://localhost:9999", host: "127.0.0.1:3683" })).toBe(false);
     expect(formOriginAllowed({ host: "x.example" })).toBe(true);
   });
 });

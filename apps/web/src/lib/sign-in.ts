@@ -23,9 +23,16 @@ export function formOriginAllowed(h: { origin?: string | null; host?: string | n
   try { u = new URL(h.origin); } catch { return false; }
   if ((u.protocol !== "http:" && u.protocol !== "https:") || u.origin !== h.origin.trim().toLowerCase() || u.hostname.endsWith(".")) return false;
   const host = (h.host ?? "").trim().toLowerCase();
-  if (host && u.host.toLowerCase() === host) return true;
+  if (!host) return false;
+  if (u.host.toLowerCase() === host) return true;
   const loop = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
-  return loop.test(u.hostname) && loop.test(host.replace(/:\d+$/, ""));
+  if (!loop.test(u.hostname)) return false;
+  try {
+    const hu = new URL(`${u.protocol}//${host}`);
+    return loop.test(hu.hostname) && u.port === hu.port;
+  } catch {
+    return false;
+  }
 }
 
 /** Query parameters that must never carry credentials: if present on a GET, the request is bounced to the clean URL. */
