@@ -932,7 +932,12 @@ app.post("/api/guided-sessions", async (c) => {
     organizationId: body.orgId ? String(body.orgId) : undefined,
     track: String(body.track),
   });
-  await driver.create(rec.id);
+  beginProvisioning(rec.id);
+  try {
+    await driver.create(rec.id);
+  } finally {
+    endProvisioning(rec.id);
+  }
   return c.json({ ...rec, mode: "guided", backend: "gvisor" }, 201);
 });
 
@@ -1425,6 +1430,6 @@ app.post("/api/admin/reconcile", async (c) => {
     return c.json(r);
   } catch (e) {
     if (e instanceof ReconcileBusy) return c.json({ error: "a reconcile run is already in progress", code: "reconcile_running" }, 409);
-    throw e;
+    return c.json({ error: "the workspace backend could not be read", code: "backend_unavailable" }, 502);
   }
 });

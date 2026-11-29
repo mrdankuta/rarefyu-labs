@@ -1,6 +1,7 @@
 import { getAllPlaygroundIds, getPlayground } from "./playgrounds";
 import { getAttempts } from "./checks";
 import { driver } from "./drivers";
+import { EXTEND_MAX_MINUTES, EXTEND_MIN_MINUTES, computeExtendedExpiry, validExtendMinutes } from "./admin-actions";
 
 /**
  * Teach console (issue #8). Instructor views derived from session + check
@@ -113,13 +114,14 @@ export async function extendSession(
 ): Promise<string | null> {
   const rec = getPlayground(sessionId);
   if (!rec || rec.status === "destroyed") return null;
-  if (!Number.isFinite(minutes) || minutes < 1 || minutes > 240) return null;
-  const next = new Date(Date.parse(rec.expiresAt!) + minutes * 60_000).toISOString();
+  if (!validExtendMinutes(minutes)) return null;
+  const next = new Date(computeExtendedExpiry(rec.expiresAt, minutes, Date.now())).toISOString();
   rec.expiresAt = next;
   pushNotice(sessionId, "extend", `Your session was extended by ${minutes} minutes.`);
   log(actor, "extend", sessionId, `+${minutes}m`);
   return next;
 }
+export { EXTEND_MIN_MINUTES, EXTEND_MAX_MINUTES };
 
 export function announce(actor: string, message: string): Notice {
   const n: Notice = { id: crypto.randomUUID(), kind: "announce", message, at: new Date().toISOString() };

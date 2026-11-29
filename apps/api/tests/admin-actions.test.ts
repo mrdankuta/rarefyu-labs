@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { app } from "../src/app";
@@ -7,7 +7,8 @@ import { driver } from "../src/drivers";
 import { readAdminAudit, resetAdminAuditClock } from "../src/admin-audit";
 import { clearAdminWorkspaceCaches, setOwnerEmailResolver } from "../src/admin-workspaces";
 import { clearEnded } from "../src/ended-workspaces";
-import { clearPlaygrounds, createPlayground, getAllPlaygroundIds, getPlayground, isCreationPaused, setCreationPaused } from "../src/playgrounds";
+import { clearGuided } from "../src/guided";
+import { clearPlaygrounds, createPlayground, getAllPlaygroundIds, getPlayground, isCreationPaused, isProvisioning, setCreationPaused } from "../src/playgrounds";
 import { reconcile } from "../src/reconcile";
 import { addSeats, resetSeatsCache, setSeatExpiry } from "../src/seats";
 import { clearTeach, takeNotices } from "../src/teach";
@@ -23,14 +24,18 @@ const ghost = () => `ghost-${crypto.randomUUID().slice(0, 8)}`;
 const minute = 60_000;
 
 let dir: string;
+let prevRoot: string | undefined;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "admin-actions-"));
+  prevRoot = process.env.PLAYGROUND_ROOT;
+  process.env.PLAYGROUND_ROOT = join(dir, "playgrounds");
   process.env.AUDIT_FILE = join(dir, "admin-audit.jsonl");
   process.env.SEATS_FILE = join(dir, "seats.json");
   process.env.SNAPSHOT_DIR = join(dir, "snaps");
   resetAdminAuditClock();
   resetSeatsCache();
   clearPlaygrounds();
+  clearGuided();
   clearEnded();
   clearTeach();
   clearAdminWorkspaceCaches();
@@ -38,7 +43,9 @@ beforeEach(() => {
 });
 afterEach(() => {
   setOwnerEmailResolver(null);
-  for (const k of ["AUDIT_FILE", "SEATS_FILE", "SNAPSHOT_DIR"]) delete process.env[k];
+  if (prevRoot === undefined) delete process.env.PLAYGROUND_ROOT;
+  else process.env.PLAYGROUND_ROOT = prevRoot;
+  for (const k of ["AUDIT_FILE", "SEATS_FILE", "SNAPSHOT_DIR", "RATE_DASH_ACCOUNT_BURST", "RATE_DASH_ACCOUNT_PER_MIN"]) delete process.env[k];
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -387,6 +394,7 @@ describe("reconcile safety: races and scope", () => {
       release();
       const res = await creating;
       expect(res.status).toBe(201);
+      expect(isProvisioning(id)).toBe(false);
       expect(getPlayground(id)!.status).toBe("active");
       expect(await driver.list()).toContain(id);
       await driver.destroy(id);
@@ -395,12 +403,106 @@ describe("reconcile safety: races and scope", () => {
       release();
     }
   });
-  test("a half-created container whose record exists is not an orphan; once provisioning ends the in-flight mark is gone", async () => {
+  test("a half-created container whose record exists is not an orphan; once provisioning ends (even on failure) the in-flight mark is gone", async () => {
     const live = createPlayground({ ownerKey: "a::b" });
     await driver.create(live.id);
     const plan = await reconcile({ dryRun: true });
-    expect(plan.orphansDestroyed).not.toContain(live.id);
+    expect(plan.orphans).not.toContain(live.id);
     await driver.destroy(live.id);
+
+    const orig = driver.create.bind(driver);
+    (driver as any).create = async () => { throw new Error("boom"); };
+    try {
+      const res = await app.request("/api/playgrounds", { method: "POST", headers: { ...json, "x-session-key": "fail-prov", "x-real-client-ip": "192.0.2.78" }, body: "{}" });
+      expect(res.status).toBe(500);
+      for (const id of getAllPlaygroundIds()) expect(isProvisioning(id)).toBe(false);
+    } finally {
+      (driver as any).create = orig;
+    }
+  });
+  test("provisioning that finishes while reconcile destroys another orphan is never falsely marked lost against a stale list", async () => {
+    const g = ghost();
+    await driver.create(g);
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((r) => (releaseCreate = r));
+    let releaseDestroy!: () => void;
+    const destroyGate = new Promise<void>((r) => (releaseDestroy = r));
+    let destroyStarted!: () => void;
+    const onDestroy = new Promise<void>((r) => (destroyStarted = r));
+    const origCreate = driver.create.bind(driver);
+    const origDestroy = driver.destroy.bind(driver);
+    let id = "";
+    (driver as any).create = async (wsId: string, o?: unknown) => {
+      if (wsId === id || id === "") { await createGate; }
+      return (origCreate as any)(wsId, o);
+    };
+    (driver as any).destroy = async (wsId: string) => {
+      if (wsId === g) { destroyStarted(); await destroyGate; }
+      return origDestroy(wsId);
+    };
+    try {
+      const creating = app.request("/api/playgrounds", { method: "POST", headers: { ...json, "x-session-key": "race-create", "x-real-client-ip": "192.0.2.79" }, body: "{}" });
+      await Bun.sleep(20);
+      id = getAllPlaygroundIds()[0]!;
+      getPlayground(id)!.createdAt = new Date(Date.now() - 5 * minute).toISOString();
+      const recRun = reconcile();
+      await onDestroy;
+      // Now provisioning finishes while reconcile is mid-destroy on `g`:
+      releaseCreate();
+      const createRes = await creating;
+      expect(createRes.status).toBe(201);
+      releaseDestroy();
+      const r = await recRun;
+      expect(r.orphansDestroyed).toContain(g);
+      expect(r.lost).not.toContain(id);
+      expect(getPlayground(id)!.status).toBe("active");
+      await origDestroy(id);
+    } finally {
+      (driver as any).create = origCreate;
+      (driver as any).destroy = origDestroy;
+      releaseCreate();
+      releaseDestroy();
+    }
+  });
+  test("a guided session holds a workspace without a playground record and is never reaped as an orphan", async () => {
+    const gRes = await app.request("/api/guided-sessions", {
+      method: "POST",
+      headers: { ...json, "x-test-user": "learner-1", "x-real-client-ip": "192.0.2.80" },
+      body: JSON.stringify({ track: "demo-agent" }),
+    });
+    expect(gRes.status).toBe(201);
+    const gId = (await gRes.json()).id as string;
+    const dry = await reconcile({ dryRun: true });
+    expect(dry.orphans).not.toContain(gId);
+    const real = await reconcile();
+    expect(real.orphansDestroyed).not.toContain(gId);
+    expect(await driver.list()).toContain(gId);
+    await driver.destroy(gId);
+  });
+  test("backend list() failure fails closed (502 backend_unavailable, live workspaces untouched, lock released)", async () => {
+    const live = createPlayground({ ownerKey: "a::b" });
+    live.createdAt = new Date(Date.now() - 5 * minute).toISOString();
+    await driver.create(live.id);
+    const origList = driver.list.bind(driver);
+    (driver as any).list = async () => { throw new Error("docker proxy down"); };
+    try {
+      const r = await post("/api/dash/reconcile", { confirm: true });
+      expect(r.status).toBe(502);
+      expect((await r.json()).code).toBe("backend_unavailable");
+      expect(getPlayground(live.id)!.status).toBe("active");
+    } finally {
+      (driver as any).list = origList;
+    }
+    expect((await post("/api/dash/reconcile", { confirm: true })).status).toBe(200);
+    await driver.destroy(live.id);
+  });
+  test("local driver ignores internal underscore directories such as _grading and _grading-unsafe", async () => {
+    mkdirSync(join(process.env.PLAYGROUND_ROOT!, "_grading"), { recursive: true });
+    mkdirSync(join(process.env.PLAYGROUND_ROOT!, "_grading-unsafe"), { recursive: true });
+    const dry = await reconcile({ dryRun: true });
+    expect(dry.orphans).toEqual([]);
+    const real = await reconcile();
+    expect(real.orphansDestroyed).toEqual([]);
   });
   test("a lost record is reported in the dry run and only marked on the real run", async () => {
     const live = createPlayground({ ownerKey: "a::b" }); // no workspace in the backend
@@ -411,10 +513,68 @@ describe("reconcile safety: races and scope", () => {
     await reconcile();
     expect(getPlayground(live.id)!.status).toBe("destroyed");
   });
-  test("docker list is scoped to rfy.workspace-labelled resources (never touches other containers)", async () => {
+  test("docker list is scoped to rfy.workspace-labelled resources and fails closed on non-zero exit", async () => {
     const src = await Bun.file(join(import.meta.dir, "../src/drivers/docker.ts")).text();
     const list = src.slice(src.indexOf("async list()"), src.indexOf("async diskUsageBytes"));
     expect(list).toContain("label=${LABEL}");
+    expect(list).toContain("r.exitCode !== 0");
     expect(src).toMatch(/const LABEL = "rfy\.workspace"/);
+  });
+});
+
+describe("secrets, rate limits, pause wake-blocking, and token act-first policy", () => {
+  test("extending a seat workspace never leaks the seat code or model key in response or audit log", async () => {
+    const [seat] = await addSeats([{ label: "Ada", key: "sk-live-CANARYKEY-123456" }]);
+    const rec = createPlayground({ ownerKey: `seat:${seat!.id}::sid`, seatId: seat!.id, ttlMin: 30 });
+    const r = await extend(rec.id, { minutes: 30 });
+    expect(r.status).toBe(200);
+    const bodyText = await r.text();
+    const auditRaw = readFileSync(process.env.AUDIT_FILE!, "utf8");
+    for (const secret of ["CANARYKEY", seat!.code, seat!.code.replace("-", "")]) {
+      expect(bodyText).not.toContain(secret);
+      expect(auditRaw).not.toContain(secret);
+    }
+  });
+
+  test("dashboard rate-limit buckets apply to extend, creation, and reconcile (429 + Retry-After + no-store)", async () => {
+    const rec = createPlayground({ ownerKey: "a::b", ttlMin: 30 });
+    process.env.RATE_DASH_ACCOUNT_BURST = "2";
+    process.env.RATE_DASH_ACCOUNT_PER_MIN = "1";
+    expect((await app.request("/api/dash/creation", { headers: adminH })).status).toBe(200);
+    expect((await post("/api/dash/reconcile", { dryRun: true })).status).toBe(200);
+    const limited = await extend(rec.id, { minutes: 30 });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(limited.headers.get("cache-control")).toContain("no-store");
+  });
+
+  test("paused creation blocks waking a sleeping workspace while leaving active workspaces working", async () => {
+    const mk = (k: string, ip: string) => app.request("/api/playgrounds", { method: "POST", headers: { ...json, "x-session-key": k, "x-real-client-ip": ip }, body: "{}" });
+    const activeId = (await (await mk("active-user", "192.0.2.91")).json()).id as string;
+    const sleepId = (await (await mk("sleep-user", "192.0.2.92")).json()).id as string;
+    getPlayground(sleepId)!.status = "sleeping";
+
+    expect((await post("/api/dash/creation", { paused: true })).status).toBe(200);
+    const wake = await app.request(`/api/playgrounds/${sleepId}/heartbeat`, { method: "POST" });
+    expect(wake.status).toBe(503);
+    expect(getPlayground(sleepId)!.status).toBe("sleeping");
+
+    expect((await app.request(`/api/playgrounds/${activeId}/files`)).status).toBe(200);
+    expect((await app.request(`/api/playgrounds/${activeId}/heartbeat`, { method: "POST" })).status).toBe(200);
+
+    await driver.destroy(activeId);
+    await driver.destroy(sleepId);
+  });
+
+  test("token routes act first and record best-effort even when the audit file cannot be written", async () => {
+    const g = ghost();
+    await driver.create(g);
+    process.env.AUDIT_FILE = "/proc/nope/admin-audit.jsonl";
+    const pauseRes = await post("/api/admin/creation", { paused: true }, ADMIN_AUTH);
+    expect(pauseRes.status).toBe(200);
+    expect(isCreationPaused()).toBe(true);
+    const recRes = await post("/api/admin/reconcile", {}, ADMIN_AUTH);
+    expect(recRes.status).toBe(200);
+    expect((await recRes.json()).orphansDestroyed).toContain(g);
   });
 });

@@ -386,6 +386,7 @@ export class DockerDriver implements ExecDriver {
 
   async list(): Promise<string[]> {
     // Any resource carrying our label counts: a half-created workspace (network/volume only) is still ours.
+    // Fail closed on backend error so reconcile never treats live workspaces as missing.
     const ids = new Set<string>();
     for (const [kind, fmt] of [
       [["ps", "-a"], '{{.Label "rfy.workspace"}}'],
@@ -393,6 +394,7 @@ export class DockerDriver implements ExecDriver {
       [["network", "ls"], '{{.Label "rfy.workspace"}}'],
     ] as const) {
       const r = await this.docker([...kind, "--filter", `label=${LABEL}`, "--format", fmt]);
+      if (r.exitCode !== 0) throw new Error(`cannot list workspaces: ${r.stderr.trim() || "docker failed"}`);
       for (const l of r.stdout.split("\n")) if (l.trim()) ids.add(l.trim());
     }
     return [...ids];

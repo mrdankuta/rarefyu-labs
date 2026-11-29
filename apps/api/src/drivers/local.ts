@@ -5,8 +5,7 @@ import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox, SandboxUnavailableError, unsafeLocalAllowed } from "./sandbox";
 import type { CreateOpts, DriverCapabilities, ExecDriver, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
-const ROOT =
-  process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgrounds";
+const playgroundRoot = () => process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgrounds";
 /** The same helper the lab image ships; found in the repo checkout when not on PATH. */
 const TRANSFER =
   process.env.LAB_TRANSFER ?? new URL("../../../../images/base-lab/lab-transfer", import.meta.url).pathname;
@@ -84,12 +83,12 @@ export class LocalDriver implements ExecDriver {
   }
 
   private dir(sessionId: string) {
-    return `${ROOT}/${sessionId}/workspace`;
+    return `${playgroundRoot()}/${sessionId}/workspace`;
   }
 
   /** Per-session HOME, used only once credentials were injected (dev stand-in: no isolation). */
   private home(sessionId: string) {
-    return `${ROOT}/${sessionId}/home`;
+    return `${playgroundRoot()}/${sessionId}/home`;
   }
   private async homeIfInjected(sessionId: string) {
     const h = this.home(sessionId);
@@ -138,13 +137,13 @@ export class LocalDriver implements ExecDriver {
   async previewPort(sessionId: string): Promise<number> {
     const known = this.previewPorts.get(sessionId);
     if (known) return known;
-    const file = `${ROOT}/${sessionId}/preview-port`;
+    const file = `${playgroundRoot()}/${sessionId}/preview-port`;
     const saved = Number((await Bun.file(file).exists()) ? await Bun.file(file).text() : 0);
     if (Number.isInteger(saved) && saved > 0) { this.previewPorts.set(sessionId, saved); return saved; }
     const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
     const p: number = probe.port;
     probe.stop(true);
-    await Bun.$`mkdir -p ${ROOT}/${sessionId}`.quiet();
+    await Bun.$`mkdir -p ${playgroundRoot()}/${sessionId}`.quiet();
     await Bun.write(file, String(p));
     this.previewPorts.set(sessionId, p);
     return p;
@@ -359,13 +358,13 @@ export class LocalDriver implements ExecDriver {
   }
 
   async list(): Promise<string[]> {
-    const r = await Bun.$`ls -1 ${ROOT}`.quiet().nothrow();
-    return r.exitCode === 0 ? r.stdout.toString().split("\n").map((l: string) => l.trim()).filter(Boolean) : [];
+    const r = await Bun.$`ls -1 ${playgroundRoot()}`.quiet().nothrow();
+    return r.exitCode === 0 ? r.stdout.toString().split("\n").map((l: string) => l.trim()).filter((l: string) => Boolean(l) && !l.startsWith("_")) : [];
   }
 
   async diskUsageBytes(sessionId: string): Promise<number> {
     await this.mustExist(sessionId);
-    const r = await Bun.$`du -sk ${ROOT}/${sessionId}`.quiet().nothrow();
+    const r = await Bun.$`du -sk ${playgroundRoot()}/${sessionId}`.quiet().nothrow();
     const kb = Number(/^(\d+)/.exec(r.stdout.toString().trim())?.[1]);
     if (!Number.isFinite(kb)) throw new Error("cannot measure workspace disk usage");
     return kb * 1024;
@@ -379,12 +378,12 @@ export class LocalDriver implements ExecDriver {
         this.shells.delete(key);
       }
     }
-    await Bun.$`rm -rf ${ROOT}/${sessionId}`.quiet();
+    await Bun.$`rm -rf ${playgroundRoot()}/${sessionId}`.quiet();
   }
 
   // --- Files (issue #5) ---
   private starterDir(sessionId: string) {
-    return `${ROOT}/${sessionId}/starter`;
+    return `${playgroundRoot()}/${sessionId}/starter`;
   }
 
   /** Guard: resolve sub-path strictly inside the workspace. */
@@ -511,7 +510,7 @@ export class LocalDriver implements ExecDriver {
  */
 async function runUnsafeOnHost(input: SandboxInput): Promise<SandboxResult> {
   console.warn("[grading] GRADING_UNSAFE_LOCAL: running a check on the host WITHOUT isolation (dev only)");
-  const root = `${ROOT}/_grading-unsafe/${crypto.randomUUID()}`;
+  const root = `${playgroundRoot()}/_grading-unsafe/${crypto.randomUUID()}`;
   try {
     for (const [dir, files] of [["files", input.files], ["check", input.trusted]] as const) {
       await Bun.$`mkdir -p ${root}/${dir}`.quiet();

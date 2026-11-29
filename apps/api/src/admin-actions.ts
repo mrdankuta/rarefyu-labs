@@ -24,6 +24,12 @@ export const EXTEND_MAX_MINUTES = 240;
 export const validExtendMinutes = (m: unknown): m is number =>
   typeof m === "number" && Number.isInteger(m) && m >= EXTEND_MIN_MINUTES && m <= EXTEND_MAX_MINUTES;
 
+/** Computes the new expiry epoch ms, extending from `now` when the current expiry has already lapsed. */
+export function computeExtendedExpiry(currentExpiresAt: string | undefined, minutes: number, now: number): number {
+  const current = currentExpiresAt ? Date.parse(currentExpiresAt) : NaN;
+  return Math.max(Number.isFinite(current) ? current : now, now) + minutes * 60_000;
+}
+
 export type ExtendResult =
   | { ok: true; minutes: number; expiresAt: string; clamped: boolean; seatExpiresAt: string | null }
   | { ok: false; status: 400 | 404 | 409 | 500 | 503; code: string; error: string };
@@ -48,7 +54,7 @@ export async function adminExtendWorkspace(
   if (!rec || rec.status === "destroyed") return { ok: false, status: 409, code: "workspace_ended", error: "this workspace has ended and cannot be extended" };
   const t = now();
   const current = Date.parse(rec.expiresAt!);
-  const requested = Math.max(Number.isFinite(current) ? current : t, t) + minutes * 60_000;
+  const requested = computeExtendedExpiry(rec.expiresAt, minutes, t);
   const seatEnd = seat ? Date.parse(seat.expiresAt) : NaN;
   if (seat && Number.isFinite(seatEnd) && seatEnd <= t) return { ok: false, status: 409, code: "seat_ended", error: "this workspace's class seat has expired: extend the seat first" };
   const clamped = Number.isFinite(seatEnd) && requested > seatEnd;

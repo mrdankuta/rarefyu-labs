@@ -81,6 +81,8 @@ const within = <T>(p: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> =>
  *    however long a cold start takes (the old 30 s grace alone could mark a slow create as lost);
  *  - guided sessions hold a workspace without a playground record: they are live too;
  *  - every orphan is re-checked right before it is destroyed;
+ *  - only workspaces already planned lost at list time are marked lost (and re-checked before marking), so a workspace
+ *    created or finishing provisioning during orphan teardown is never falsely marked lost against a stale list;
  *  - real runs are one at a time (ReconcileBusy) and bounded (RECONCILE_TIMEOUT_MS, default 60 s): a stuck backend call
  *    ends the run with `timedOut` instead of holding the lock forever;
  *  - `dryRun` only reads: it reports the plan and changes nothing, takes no lock.
@@ -119,10 +121,9 @@ export async function reconcile(opts: { dryRun?: boolean; onPlan?: (p: Reconcile
     }
     const lost: string[] = [];
     if (!timedOut) {
-      const now = Date.now();
-      for (const id of getAllPlaygroundIds()) {
-        if (!isLost(id, held, now)) continue;
-        const rec = getPlayground(id)!;
+      for (const id of p.lost) {
+        const rec = getPlayground(id);
+        if (!rec || !(rec.status === "active" || rec.status === "sleeping") || isProvisioning(id)) continue;
         rec.status = "destroyed";
         rec.lostReason = "workspace missing from backend";
         recordEnded(rec);
