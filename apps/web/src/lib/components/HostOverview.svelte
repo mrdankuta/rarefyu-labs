@@ -32,7 +32,9 @@
         if (o.kind === "auth") location.assign(signInUrl("/admin"));
       },
     });
-    return () => poller.stop();
+    const quiet = () => poller.stop(); // the page is signing out; its own redirect wins
+    window.addEventListener("admin:signing-out", quiet);
+    return () => { window.removeEventListener("admin:signing-out", quiet); poller.stop(); };
   });
 
   const cls = (l: Level) => `lvl-${l}`;

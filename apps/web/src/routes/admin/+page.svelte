@@ -5,6 +5,7 @@
   import AuditLog from "$lib/components/AuditLog.svelte";
   let { data } = $props();
   async function signOut() {
+    window.dispatchEvent(new Event("admin:signing-out")); // quiet the pollers: a 401 mid-sign-out must not redirect first
     await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
     location.href = "/sign-in";
   }
