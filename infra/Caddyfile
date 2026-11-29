@@ -4,13 +4,14 @@
   # Security headers on every response (bench + prod).
   header {
     X-Content-Type-Options nosniff
-    X-Frame-Options DENY
     Referrer-Policy no-referrer
     Permissions-Policy "camera=(), microphone=(), geolocation=()"
-    # Preview iframe content is served from /preview/* with its own sandbox
-    # attribute; the shell itself must never be framed.
     -Server
   }
+  # The shell itself must never be framed. /preview/* is the exception: the lab frames it, and the API sets its own
+  # X-Frame-Options: SAMEORIGIN and CSP (sandbox + frame-ancestors 'self') there, which Caddy must not override.
+  @notpreview not path /preview/*
+  header @notpreview X-Frame-Options DENY
   # Grading is disabled while the API's GRADING_ENABLED switch is off (the
   # default). Belt and braces: even if the switch is flipped by mistake, the
   # public proxy never forwards the grade route. Remove this block only when
