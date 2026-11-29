@@ -60,3 +60,28 @@ describe("real client IP (trusted only via loopback Caddy)", () => {
     await cleanup([a]);
   });
 });
+
+import { clientIp, isLoopback, normalizeIp } from "../src/client-ip";
+
+describe("IP normalisation (one client = one key)", () => {
+  test("v4-mapped, zone ids and case collapse; IPv6 keys are the /64", () => {
+    expect(normalizeIp("::ffff:1.2.3.4")).toBe("1.2.3.4");
+    expect(normalizeIp("::FFFF:1.2.3.4")).toBe("1.2.3.4");
+    expect(normalizeIp("fe80::1%eth0")).toBe("fe80:0:0:0::/64");
+    expect(normalizeIp("2001:DB8:1:2:aaaa:bbbb:cccc:dddd")).toBe("2001:db8:1:2::/64");
+    expect(normalizeIp("2001:db8:1:2::9")).toBe(normalizeIp("2001:db8:1:2:ffff::1"));
+    expect(normalizeIp("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(normalizeIp("203.0.113.9")).toBe("203.0.113.9");
+  });
+  test("loopback in every spelling is loopback; look-alikes are not", () => {
+    for (const a of ["127.0.0.1", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "127.1.2.3", "0:0:0:0:0:0:0:1"]) expect(isLoopback(a)).toBe(true);
+    for (const a of ["128.0.0.1", "::2", "::ffff:128.0.0.1", "10.0.0.1", "unknown", "127.evil.com", ""]) expect(isLoopback(a)).toBe(false);
+  });
+  test("rotating zone ids or v4-mapped forms from Caddy does not mint new identities", () => {
+    const ctx = (h: string) => ({ env: { peer: "127.0.0.1" }, req: { header: (n: string) => (n === "x-real-client-ip" ? h : undefined) } });
+    expect(clientIp(ctx("::ffff:1.2.3.4"))).toBe("1.2.3.4");
+    expect(clientIp(ctx("fe80::1%a"))).toBe(clientIp(ctx("fe80::1%b")));
+    expect(clientIp(ctx("1.2.3.4, 5.6.7.8"))).toBe("127.0.0.1");
+    expect(clientIp(ctx(" 1.2.3.4 "))).toBe("1.2.3.4");
+  });
+});
