@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { app } from "../src/app";
+import { clearPlaygrounds } from "../src/playgrounds";
 
 const post = (path: string, body?: BodyInit) => app.request(path, { method: "POST", body, headers: body instanceof FormData ? {} : { "content-type": "application/json" } });
 
@@ -19,6 +20,9 @@ const form = (files: [string, string | Uint8Array][], extra: Record<string, stri
 };
 
 describe("file transfer API", () => {
+  // Start from an empty store: records left by earlier files in the same process would trip the per-IP cap.
+  beforeEach(() => clearPlaygrounds());
+
   test("upload a folder, then download it as a zip and a single file as-is", async () => {
     const id = await start();
     const bin = Uint8Array.from({ length: 256 }, (_, i) => i);
