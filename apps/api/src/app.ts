@@ -121,6 +121,19 @@ app.use("*", async (c, next) => {
   if (p.startsWith("/api/admin/") || p.startsWith(DASHBOARD_API_PREFIX) || p.startsWith("/api/auth/") || p.startsWith("/api/teach/")) c.res.headers.set("Cache-Control", "no-store");
 });
 
+// Operator-token script routes: a correct token is limited per real IP and as the actor "token". Wrong tokens are throttled
+// separately inside adminDeny (they must be strict; a correct token is checked first so a classmate cannot lock the operator out).
+app.use("/api/admin/*", async (c, next) => {
+  if (adminDenied((h) => c.req.header(h)) === null) {
+    const hit = takeAll([
+      [`admin-ok:${clientIp(c)}`, RATES.adminOk(), "admin"],
+      [`admin-actor:${ACTOR_TOKEN}`, RATES.adminActor(), "admin"],
+    ]);
+    if (hit) return rateLimited(c, hit);
+  }
+  await next();
+});
+
 // Preview isolation stopgap (#60): cross-site rules in front, lab policy headers on every response (errors included).
 app.use("/preview/*", async (c, next) => {
   if (!previewRequestAllowed(previewRequestHeadersOf(c.req.raw))) {
@@ -958,7 +971,19 @@ if (testHooksEnabled()) {
 // here, and the Origin check gives the token no exemption on this prefix (origin.ts). Later tickets add their routes below.
 app.use(`${DASHBOARD_API_PREFIX}*`, async (c, next) => {
   const g = await requireAdminSession(c.req.raw.headers);
-  if (!g.ok) return c.json(g.body, g.status);
+  const ip = clientIp(c);
+  if (!g.ok) {
+    // Refusals (no session, not an admin) spend a small per-IP budget: probing the admin API is slow, a signed-in admin is never throttled by it.
+    const miss = limiter.take(`dash-fail:${ip}`, RATES.dashFail());
+    if (!miss.ok) return rateLimited(c, { retryAfterSec: miss.retryAfterSec, scope: "dash" });
+    return c.json(g.body, g.status);
+  }
+  // Generous for a person and a 5 s poll; keyed by real IP and by account (rate-limit.ts). The edge cannot do this (stock Caddy has no rate limit).
+  const hit = takeAll([
+    [`dash-ip:${ip}`, RATES.dashIp(), "dash"],
+    [`dash-acct:${g.user.id}`, RATES.dashAccount(), "dash"],
+  ]);
+  if (hit) return rateLimited(c, hit);
   c.set("admin" as never, g as never);
   await next();
 });

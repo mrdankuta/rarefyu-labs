@@ -37,6 +37,9 @@ export function mountAuth(app: Hono<any>, getHandler: () => (req: Request) => Pr
     };
     // Account key: the (normalised) email in the body. Slows distributed guessing against ONE account that the per-IP
     // bucket cannot see. Budget is generous (a person never gets near it); trade-off and break-glass are in vps-deploy-notes.md.
+    // Ceiling on every auth call from one IP (also stops hammering of get-session / sign-out).
+    const all = limiter.take(`auth-req:${ip}`, RATES.authReq());
+    if (!all.ok) return refuse(all.retryAfterSec);
     const acct = signIn ? await accountKey(c.req.raw) : null;
     const acctCfg = RATES.authFailAccount();
     if (signIn) {

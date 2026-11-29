@@ -65,6 +65,13 @@ export function rateConfig(name: string, burst: number, perMin: number): RateCfg
  *  ADMIN_FAIL      20 burst,  10/min  wrong admin tokens per IP (the token is 24+ random chars; this is noise control).
  *  AUTH_FAIL      10 burst,   6/min   failed sign-ins per IP (people, not scripts); AUTH_SIGNUP 10 burst, 3/min sign-ups per IP.
  *  AUTH_FAIL_ACCOUNT 20 burst, 12/min failed sign-ins per ACCOUNT (email), from any IP: caps distributed guessing at one admin.
+ *  DASH_IP        240 burst, 240/min  authenticated /api/dash/* calls per real IP (several admins may share one office NAT).
+ *  DASH_ACCOUNT   120 burst, 180/min  per admin ACCOUNT. A dashboard polling ~4 endpoints every 5 s is ~50/min, a page load ~10:
+ *                                     a person clicking around never gets near it; a runaway script (or a stolen session) does.
+ *  DASH_FAIL       20 burst,  10/min  refused (401/403) /api/dash/* calls per IP: a stranger probing the admin API is held to 10/min.
+ *  ADMIN_OK       300 burst, 300/min  correct-token /api/admin/* calls per IP; ADMIN_ACTOR 600 burst, 600/min for the actor "token" overall.
+ *  AUTH_REQ       300 burst, 300/min  every /api/auth/* call per IP (sessions, sign-in, sign-up), a ceiling for one NAT; the sharper
+ *                                     limits are the failure buckets above.
  *  GRADE_IP       300 burst, 300/min (a NAT: 60 students x ~5 step checks); GRADE_WS 3 burst, 6/min per workspace (grading is off; this is the hook).
  */
 export const RATES = {
@@ -76,6 +83,12 @@ export const RATES = {
   adminFail: () => rateConfig("ADMIN_FAIL", 20, 10),
   authFail: () => rateConfig("AUTH_FAIL", 10, 6),
   authFailAccount: () => rateConfig("AUTH_FAIL_ACCOUNT", 20, 12),
+  dashIp: () => rateConfig("DASH_IP", 240, 240),
+  dashAccount: () => rateConfig("DASH_ACCOUNT", 120, 180),
+  dashFail: () => rateConfig("DASH_FAIL", 20, 10),
+  adminOk: () => rateConfig("ADMIN_OK", 300, 300),
+  adminActor: () => rateConfig("ADMIN_ACTOR", 600, 600),
+  authReq: () => rateConfig("AUTH_REQ", 300, 300),
   authSignup: () => rateConfig("AUTH_SIGNUP", 10, 3),
   gradeIp: () => rateConfig("GRADE_IP", 300, 300),
   gradeWs: () => rateConfig("GRADE_WS", 3, 6),
