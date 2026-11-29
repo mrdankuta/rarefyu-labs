@@ -16,6 +16,7 @@
  *    what the learner's own terminal can see inside their container, nothing more;
  *  - client Authorization/Cookie never reach it and the server password never reaches the client.
  */
+import { sidFromHeaders } from "./session-cookie";
 import { Hono } from "hono";
 import type { AgentServers, AgentTarget } from "./agent-server";
 import { createSseRedactor, redactJsonText } from "./agent-redact";
@@ -161,7 +162,7 @@ export function agentRoutes(deps: AgentRouteDeps) {
     // Aborted when the client goes away (e.g. SSE tab closed) AND when the seat ends or moves to another device.
     const ctl = new AbortController();
     c.req.raw.signal.addEventListener("abort", () => ctl.abort());
-    const untrack = trackConn(id, () => ctl.abort(), /(?:^|;\s*)rfy_sid=([\w-]+)/.exec(c.req.header("cookie") ?? "")?.[1] ?? "");
+    const untrack = trackConn(id, () => ctl.abort(), sidFromHeaders(c.req.raw.headers));
     ctl.signal.addEventListener("abort", untrack);
     const init: RequestInit & { duplex?: string } = {
       method,

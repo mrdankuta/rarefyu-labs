@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { setCookie } from "hono/cookie";
+import { issueSidCookie, sidFromCookie } from "./session-cookie";
 import { DEFAULT_LAYOUT, LayoutSchema, SessionSchema } from "@rarefyu/lab-sdk";
 import {
   cookieOfKey,
@@ -162,8 +162,7 @@ app.delete("/api/sessions/:id", (c) => {
 function cookieOf(c: { req: { header: (h: string) => string | undefined } }): string {
   const h = c.req.header("x-session-key");
   if (h && process.env.ENFORCE_OWNERSHIP === "0") return h;
-  const m = /(?:^|;\s*)rfy_sid=([\w-]+)/.exec(c.req.header("cookie") ?? "");
-  return m?.[1] ?? "";
+  return sidFromCookie(c.req.header("cookie"), c.req.header("x-forwarded-proto"));
 }
 
 /** Session ids are minted by the server: when ownership is enforced, an id no workspace was created under is not an identity. */
@@ -354,7 +353,7 @@ app.post("/api/playgrounds", async (c) => {
         dropConns(live.id, sid);
         auditEvent("student", "seat-rotate", live.id, `seat=${seat.id}`);
       }
-      setCookie(c, "rfy_sid", sid, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 86_400, secure: c.req.header("x-forwarded-proto") === "https" });
+      issueSidCookie(c, sid);
       return c.json({ ...publicRec(live as unknown as Record<string, unknown>), resumed: true }, 200);
     }
   } else if (process.env.SEATS_REQUIRED === "1" && !who.userId) {
@@ -363,18 +362,12 @@ app.post("/api/playgrounds", async (c) => {
   let { ownerKey } = who;
   if (seat) {
     const sid = crypto.randomUUID();
-    setCookie(c, "rfy_sid", sid, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 86_400, secure: c.req.header("x-forwarded-proto") === "https" });
+    issueSidCookie(c, sid);
     ownerKey = `seat:${seat.id}::${sid}`;
   } else if (!who.userId && !who.cookie) {
     // First visit: issue the identity cookie that will own this anonymous workspace.
     const sid = crypto.randomUUID();
-    setCookie(c, "rfy_sid", sid, {
-      httpOnly: true,
-      sameSite: "Lax",
-      path: "/",
-      maxAge: 86_400,
-      secure: c.req.header("x-forwarded-proto") === "https",
-    });
+    issueSidCookie(c, sid);
     ownerKey = identityKey(clientIp(c), sid);
   }
   if (hostDisk().low) {

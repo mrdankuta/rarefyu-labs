@@ -3,6 +3,7 @@ import { upstreamPath } from "./agent-proxy";
 import { driver } from "./drivers";
 import { BAD_ORIGIN, requestOriginAllowed } from "./origin";
 import { resolvePreviewTarget } from "./preview-proxy";
+import { sidFromHeaders } from "./session-cookie";
 import { routeByHost } from "./preview-origin";
 import { previewRequestAllowed, previewRequestHeadersOf } from "./preview-guard";
 import { trackConn } from "./conns";
@@ -24,7 +25,7 @@ export function bindHost(env: Record<string, string | undefined> = process.env):
 }
 
 /** The rfy_sid session cookie of a request, for tying an open socket to the session that opened it. */
-const sidOf = (h: Headers) => /(?:^|;\s*)rfy_sid=([\w-]+)/.exec(h.get("cookie") ?? "")?.[1] ?? "";
+const sidOf = sidFromHeaders;
 
 export function startServer(port: number, hostname: string = bindHost()) {
   return Bun.serve({

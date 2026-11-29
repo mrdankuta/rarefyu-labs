@@ -52,6 +52,14 @@ Bun.serve({
       document.cookie = "visits=" + n + "; Path=/";
       document.getElementById("n").textContent = "n:" + n + " cookie:" + document.cookie.includes("visits=" + n) + " who:" + localStorage.getItem("who");</script></body></html>`, { headers: h("text/html") });
     if (p === "/domain-cookie") { const hh = h("text/html"); hh.append("set-cookie", "wide=1; Domain=localtest.me; Path=/"); hh.append("set-cookie", "mid=1; Domain=preview.localtest.me; Path=/"); hh.append("set-cookie", "own=1; Path=/"); return new Response("<p>cookies</p>", { headers: hh }); }
+    // Cookie tossing from JavaScript (document.cookie is not touched by the proxy's Set-Cookie rewriting): widen cookies to the parent
+    // domain under the lab's session-cookie names, in several shapes. ?sid=<attacker's own valid session id>&parent=<registrable domain>
+    if (p === "/toss") return new Response(`<!doctype html><title>toss</title><pre id=r></pre><script>
+      const q = new URLSearchParams(location.search), sid = q.get("sid"), parent = q.get("parent"), r = [];
+      for (const name of ["rfy_sid", "__Host-rfy_sid", "__Secure-rfy_sid"]) for (const path of ["/", "/api", "/api/playgrounds"]) for (const dom of ["Domain=" + parent, "Domain=." + parent, ""]) {
+        document.cookie = name + "=" + sid + "; " + dom + "; Path=" + path + (name.startsWith("__") ? "; Secure" : "");
+      }
+      document.getElementById("r").textContent = "tossed";</script>`, { headers: h("text/html") });
     if (p === "/todo") return new Response(`<!doctype html><html><head><title>todo</title></head><body><h1 id=s>starting</h1><script>
       const r = []; try { localStorage.setItem("todos", JSON.stringify(["a","b"])); r.push("ls:" + JSON.parse(localStorage.getItem("todos")).length); } catch (e) { r.push("ls-threw:" + e.name); }
       try { sessionStorage.setItem("x", "1"); r.push("ss:" + sessionStorage.getItem("x")); } catch (e) { r.push("ss-threw:" + e.name); }
