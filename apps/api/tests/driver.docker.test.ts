@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { DockerDriver } from "../src/drivers/docker";
+import { DockerDriver, bridgeName } from "../src/drivers/docker";
 import { agentServerContract, driverContract } from "./driver-contract";
 import { PINNED_OPENCODE } from "./opencode-bin";
 
@@ -75,6 +75,14 @@ describe("docker driver: isolation and hardening", () => {
     }
     const inspect = sh(["inspect", "--format", "{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}", `rfy-${id}`]);
     expect(inspect.out.trim()).toBe(`${512 * 1024 * 1024} 512`);
+  });
+
+  t("workspace network uses a dedicated bridge name the egress lockdown matches (spec #61)", async () => {
+    const id = sid("brg");
+    await d.create(id);
+    const r = sh(["network", "inspect", "--format", '{{index .Options "com.docker.network.bridge.name"}}', `rfy-${id}`]);
+    expect(r.out.trim()).toBe(bridgeName(id));
+    expect(r.out.trim()).toMatch(/^rfyws[0-9a-f]{10}$/);
   });
 
   t("workspaces cannot reach each other's network or files", async () => {

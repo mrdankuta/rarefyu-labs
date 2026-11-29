@@ -61,6 +61,16 @@ class Attach {
 }
 
 /**
+ * Linux interface name of a workspace's bridge. infra/egress-lockdown.sh matches `rfyws+`, so ONLY workspace
+ * traffic is firewalled; compose networks, docker0 and the host's own interfaces never match (spec #61).
+ * "rfyws" + 10 hex chars = 15 chars, the ifname maximum.
+ */
+export const BRIDGE_PREFIX = "rfyws";
+export function bridgeName(sessionId: string): string {
+  return BRIDGE_PREFIX + new Bun.CryptoHasher("sha256").update(sessionId).digest("hex").slice(0, 10);
+}
+
+/**
  * Docker execution driver (spec #30): one hardened container per workspace,
  * its own network and home volume, tmux-persistent terminals. Talks to Docker
  * via the CLI; nothing above this module knows about containers.
@@ -172,7 +182,7 @@ export class DockerDriver implements ExecDriver {
     if (st === "stopped") { await this.ensureRunning(sessionId); return { workspaceDir: WORKSPACE }; }
     await this.assertRuntime();
     const labels = ["--label", `${LABEL}=${sessionId}`];
-    const net = await this.docker(["network", "create", ...labels, this.nname(sessionId)]);
+    const net = await this.docker(["network", "create", ...labels, "-o", `com.docker.network.bridge.name=${bridgeName(sessionId)}`, this.nname(sessionId)]);
     if (net.exitCode !== 0 && !net.stderr.includes("already exists")) throw new Error(`network: ${net.stderr.trim()}`);
     const vol = await this.docker(["volume", "create", ...labels, this.vname(sessionId)]);
     if (vol.exitCode !== 0) throw new Error(`volume: ${vol.stderr.trim()}`);
