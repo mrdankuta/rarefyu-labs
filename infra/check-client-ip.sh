@@ -11,7 +11,7 @@ trap 'docker rm -f $N1 $N2 >/dev/null 2>&1 || true; [[ -n "$ECHO_PID" ]] && kill
 bun -e "Bun.serve({hostname:'127.0.0.1',port:$ECHO,fetch:r=>new Response(r.headers.get('x-real-client-ip')??'(none)')})" & ECHO_PID=$!
 mk() { # <dir> <trust-file-content>
   mkdir -p "$1"
-  sed -e "0,/^{\$/s//{\n  admin off/" -e "s/127.0.0.1:3000/127.0.0.1:$ECHO/g" -e "s/127.0.0.1:3001/127.0.0.1:$ECHO/g" "$HERE/Caddyfile" > "$1/Caddyfile"
+  sed -e "s/127.0.0.1:3000/127.0.0.1:$ECHO/g" -e "s/127.0.0.1:3001/127.0.0.1:$ECHO/g" "$HERE/Caddyfile" > "$1/Caddyfile"
   if [[ -n "$2" ]]; then printf 'trusted_proxies static %s\n' "$2" > "$1/cloudflare-ips.caddy"; else cp "$HERE/cloudflare-ips.caddy" "$1/"; fi
 }
 mk "$TMP/real" ""; mk "$TMP/trusting" "127.0.0.0/8"

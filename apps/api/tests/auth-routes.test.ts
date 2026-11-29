@@ -61,6 +61,14 @@ describe("auth routes", () => {
     expect(big.status).toBe(401);
   });
 
+  test("a library 500 (database missing or not migrated) becomes a clear 503, not a bare error", async () => {
+    const a = mk(500);
+    const r = await signIn(a);
+    expect(r.status).toBe(503);
+    expect((await r.json()).code).toBe("auth_unavailable");
+    expect(r.headers.get("cache-control")).toContain("no-store");
+  });
+
   test("auth responses are no-store", async () => {
     expect((await signIn(mk(200))).headers.get("cache-control")).toContain("no-store");
   });

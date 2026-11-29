@@ -51,7 +51,12 @@ export function mountAuth(app: Hono<any>, getHandler: () => (req: Request) => Pr
       const hit = limiter.take(`auth-signup:${ip}`, RATES.authSignup());
       if (!hit.ok) return refuse(hit.retryAfterSec);
     }
-    const res = await getHandler()(c.req.raw);
+    let res = await getHandler()(c.req.raw);
+    // The library answers a bare 500 when the database or its tables are missing (migration not run): say so plainly.
+    if (res.status >= 500 && res.status !== 503) {
+      console.error(`[auth] ${path} answered ${res.status}: is the database up and migrated? (bun packages/auth/src/migrate.ts)`);
+      res = Response.json({ error: "sign-in is unavailable right now", code: "auth_unavailable" }, { status: 503 });
+    }
     if (signIn && res.status >= 400) {
       limiter.take(`auth-fail:${ip}`, failCfg);
       if (acct) limiter.take(`auth-fail-acct:${acct}`, acctCfg);

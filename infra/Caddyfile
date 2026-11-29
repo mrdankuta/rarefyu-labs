@@ -1,5 +1,10 @@
 # Plain HTTP by default; set SITE_ADDRESS=labs.example.com in .env for automatic HTTPS.
 {
+  # No admin API. The web container shares the host network (#71) and so could reach Caddy's default unauthenticated
+  # admin endpoint on 127.0.0.1:2019 (rewrite the whole config). Operators redeploy with `up -d --force-recreate caddy`
+  # (class-deploy.md), never `caddy reload`, so nothing needs it.
+  admin off
+
   # Real client IP (spec #56/#64). Caddy believes forwarded-IP headers ONLY from Cloudflare's published ranges
   # (cloudflare-ips.caddy: `trusted_proxies static ...`, refreshed by refresh-cloudflare-ips.sh) and, for those peers,
   # takes the client from CF-Connecting-IP. Every other peer is untrusted: {client_ip} is then its socket address and

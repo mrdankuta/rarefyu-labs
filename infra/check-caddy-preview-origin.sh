@@ -14,7 +14,7 @@ trap 'docker rm -f $N0 $N1 $N2 >/dev/null 2>&1 || true; for p in "${PIDS[@]}"; d
 LAB_HOST=lab.localtest.me:$LISTEN; PV_ADDR="http://*.preview.localtest.me:$LISTEN"
 mk() { # <dir> <api-port> <with-preview-block 0|1>  -> Caddyfile + trust list + preview-origin.d in <dir>
   mkdir -p "$1/preview-origin.d"
-  sed -e "0,/^{\$/s//{\n  admin off/" -e "s/127.0.0.1:3000/127.0.0.1:$2/g" -e "s/127.0.0.1:3001/127.0.0.1:$WEB/g" "$HERE/Caddyfile" > "$1/Caddyfile"
+  sed -e "s/127.0.0.1:3000/127.0.0.1:$2/g" -e "s/127.0.0.1:3001/127.0.0.1:$WEB/g" "$HERE/Caddyfile" > "$1/Caddyfile"
   cp "$HERE/cloudflare-ips.caddy" "$1/"
   [[ "$3" == 1 ]] && sed -e "s/127.0.0.1:3000/127.0.0.1:$2/g" "$HERE/preview-origin.caddy.example" > "$1/preview-origin.d/preview.caddy"
   return 0

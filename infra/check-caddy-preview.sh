@@ -6,7 +6,7 @@ set -uo pipefail
 API=${1:?api port}; WEB=${2:?web port}; LISTEN=${3:?listen port}
 HERE=$(cd "$(dirname "$0")" && pwd); TMP=$(mktemp -d); NAME=rfy-caddy-check-$$
 trap '[[ -n "${DEBUG:-}" ]] && docker logs $NAME 2>&1 | tail -5; docker rm -f $NAME >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
-{ sed -e "0,/^{\$/s//{\n  admin off/" -e "s/127.0.0.1:3000/127.0.0.1:$API/g" -e "s/127.0.0.1:3001/127.0.0.1:$WEB/g" "$HERE/Caddyfile"; } > "$TMP/Caddyfile"; cp "$HERE/cloudflare-ips.caddy" "$TMP/"
+{ sed -e "s/127.0.0.1:3000/127.0.0.1:$API/g" -e "s/127.0.0.1:3001/127.0.0.1:$WEB/g" "$HERE/Caddyfile"; } > "$TMP/Caddyfile"; cp "$HERE/cloudflare-ips.caddy" "$TMP/"
 docker run -d --name $NAME --network host -e SITE_ADDRESS=":$LISTEN" -v "$TMP/Caddyfile:/etc/caddy/Caddyfile:ro" -v "$TMP/cloudflare-ips.caddy:/etc/caddy/cloudflare-ips.caddy:ro" caddy:2.11.9-alpine >/dev/null
 for i in $(seq 40); do curl -s -o /dev/null "http://127.0.0.1:$LISTEN/healthz" && break; sleep 0.25; done
 fail=0
