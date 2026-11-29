@@ -13,9 +13,15 @@ type WsData = { kind: "terminal"; session: string; term: string } | ({ kind: "pr
  *  /api/playgrounds/<id>/agent/api/...  (Upgrade: websocket)  owner-checked relay to the workspace's agent
  *    server (PTY etc.); the server password is injected here and never leaves the API.
  */
-export function startServer(port: number) {
+/** Interface the API listens on. Loopback by default: Caddy (host network) reaches it on 127.0.0.1, nothing else should (spec #56/#61). */
+export function bindHost(env: Record<string, string | undefined> = process.env): string {
+  return env.API_HOST?.trim() || "127.0.0.1";
+}
+
+export function startServer(port: number, hostname: string = bindHost()) {
   return Bun.serve({
     port,
+    hostname,
     idleTimeout: 120, // SSE relays: bound idle sockets, well above the agent server's heartbeat interval
     async fetch(req: any, server: any) {
       const url = new URL(req.url);

@@ -20,4 +20,4 @@ setInterval(() => void reconcile().catch((e) => console.error("reconcile failed"
 
 const server = startServer(port);
 
-console.log(`api listening on :${server.port}`);
+console.log(`api listening on ${server.hostname}:${server.port}`);

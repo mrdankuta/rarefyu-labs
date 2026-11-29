@@ -47,6 +47,7 @@ services:
       - /data/seats:/data/seats               # class seats (model keys), 0600
     environment:
       API_PORT: "3000"
+      API_HOST: 127.0.0.1                     # loopback only: caddy (host network) proxies to 127.0.0.1:3000 (spec #61)
       DRIVER: ${DRIVER:-docker-gvisor}        # refuses to run workspaces without gVisor
       LAB_IMAGE: ${LAB_IMAGE:-rarefyu/base-lab:dev}
       SNAPSHOT_DIR: /data/snapshots
