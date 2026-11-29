@@ -1,6 +1,7 @@
 import { env } from "$env/dynamic/private";
 import { error, redirect } from "@sveltejs/kit";
 import { gateOutcome } from "$lib/admin-gate";
+import { forwardedClientIp } from "$lib/sign-in";
 import type { PageServerLoad } from "./$types";
 
 /**
@@ -10,19 +11,22 @@ import type { PageServerLoad } from "./$types";
  */
 const apiOrigin = () => env.API_ORIGIN || `http://127.0.0.1:${env.API_PORT || "3000"}`;
 
-export const load: PageServerLoad = async ({ request, url }) => {
+export const load: PageServerLoad = async ({ request, url, getClientAddress }) => {
   let status = 0;
   let body: unknown = null;
   let retryAfter: string | null = null;
+  let peer = "";
+  try { peer = getClientAddress(); } catch { peer = ""; }
+  const clientIp = forwardedClientIp(peer, request.headers.get("x-real-client-ip"));
   try {
     const res = await fetch(`${apiOrigin()}/api/dash/me`, {
       // Caddy sets X-Real-Client-IP (the real visitor, #64) on the request to this server. Passing it on lets the API's
       // admin rate limits (#74) see the visitor, not this process's loopback address (one shared bucket for everyone).
-      // The API honours it only from a loopback peer, i.e. from here or Caddy.
+      // Only trusted when the peer reaching this server is loopback (Caddy).
       headers: {
         cookie: request.headers.get("cookie") ?? "",
         accept: "application/json",
-        ...(request.headers.get("x-real-client-ip") ? { "x-real-client-ip": request.headers.get("x-real-client-ip")! } : {}),
+        ...(clientIp ? { "x-real-client-ip": clientIp } : {}),
       },
       redirect: "manual",
       signal: AbortSignal.timeout(5000),

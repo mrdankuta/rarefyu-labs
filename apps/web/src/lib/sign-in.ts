@@ -1,4 +1,5 @@
 /** Pure helpers for the server-side sign-in form action (routes/sign-in/+page.server.ts). */
+import { isIP } from "node:net";
 
 /** Methods that change state: every one of them is Origin-checked (SvelteKit's own check covers POST/PUT/PATCH/DELETE too). */
 const UNSAFE = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -67,4 +68,71 @@ export function signInMessage(status: number, code?: string): string {
 export function splitSetCookie(res: Response): string[] {
   const h = res.headers as Headers & { getSetCookie?: () => string[] };
   return typeof h.getSetCookie === "function" ? h.getSetCookie() : [];
+}
+
+/** True when the TCP peer address is loopback (127.0.0.0/8, ::1, or ::ffff:127.0.0.0/8). */
+export function isLoopbackAddress(addr: string): boolean {
+  const a = addr.trim().replace(/%.*$/, "").toLowerCase();
+  if (!a) return false;
+  const kind = isIP(a);
+  if (kind === 4) return a.startsWith("127.");
+  if (kind !== 6) return false;
+  if (a === "::1" || a === "0:0:0:0:0:0:0:1") return true;
+  if (a.startsWith("::ffff:")) {
+    const mapped = a.slice(7);
+    return isIP(mapped) === 4 && mapped.startsWith("127.");
+  }
+  return false;
+}
+
+/**
+ * Only trust Caddy's X-Real-Client-IP when the TCP peer reaching this server is loopback (Caddy).
+ * For non-loopback peers, ignore client-supplied forwarding headers and forward the peer IP instead.
+ * Fails closed (null) when the peer cannot be determined.
+ */
+export function forwardedClientIp(peer: string | null | undefined, header: string | null | undefined): string | null {
+  const p = (peer ?? "").trim();
+  if (!p) return null;
+  if (isLoopbackAddress(p)) return header?.trim() || null;
+  return p;
+}
+
+export type BoundedFormResult = { ok: true; form: FormData } | { ok: false; reason: "too_large" | "bad_body" };
+
+/** Reads form data with a strict byte cap so an oversized POST returns 413 instead of buffering arbitrarily. */
+export async function readBoundedFormData(request: Request, maxBytes = 16_384): Promise<BoundedFormResult> {
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) return { ok: false, reason: "too_large" };
+  if (!request.body) return { ok: false, reason: "bad_body" };
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, reason: "too_large" };
+        }
+        chunks.push(value);
+      }
+    }
+  } catch {
+    return { ok: false, reason: "bad_body" };
+  }
+  const buf = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    buf.set(c, offset);
+    offset += c.byteLength;
+  }
+  try {
+    const form = await new Response(buf, { headers: { "content-type": request.headers.get("content-type") ?? "" } }).formData();
+    return { ok: true, form };
+  } catch {
+    return { ok: false, reason: "bad_body" };
+  }
 }

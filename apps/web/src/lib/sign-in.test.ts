@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { formOriginAllowed, originCheckApplies, signInMessage, stripCredentialParams } from "./sign-in";
+import {
+  formOriginAllowed,
+  forwardedClientIp,
+  isLoopbackAddress,
+  originCheckApplies,
+  readBoundedFormData,
+  signInMessage,
+  splitSetCookie,
+  stripCredentialParams,
+} from "./sign-in";
 
 describe("formOriginAllowed", () => {
   test("production topology: https Origin host equals Host", () => {
@@ -57,5 +66,80 @@ describe("originCheckApplies", () => {
   test("the API guards itself (apps/api origin rule)", () => {
     expect(originCheckApplies("POST", "/api/auth/sign-in/email")).toBe(false);
     expect(originCheckApplies("POST", "/apix")).toBe(true);
+  });
+});
+
+describe("forwardedClientIp & isLoopbackAddress", () => {
+  test("recognises loopback IPv4, IPv6, and v4-mapped IPv6", () => {
+    for (const a of ["127.0.0.1", "127.0.1.1", "::1", "::ffff:127.0.0.1", "fe80::1%lo0", "::1%lo"]) {
+      if (a.startsWith("fe80")) expect(isLoopbackAddress(a)).toBe(false);
+      else expect(isLoopbackAddress(a), a).toBe(true);
+    }
+    for (const a of ["", "192.0.2.1", "203.0.113.5", "::ffff:203.0.113.5", "not-an-ip"]) {
+      expect(isLoopbackAddress(a), a).toBe(false);
+    }
+  });
+  test("trusts X-Real-Client-IP only from loopback peers, fails closed when peer unknown", () => {
+    expect(forwardedClientIp("127.0.0.1", "203.0.113.9")).toBe("203.0.113.9");
+    expect(forwardedClientIp("::1", " 203.0.113.9 ")).toBe("203.0.113.9");
+    expect(forwardedClientIp("::ffff:127.0.0.1", null)).toBeNull();
+    expect(forwardedClientIp("198.51.100.4", "203.0.113.9")).toBe("198.51.100.4");
+    expect(forwardedClientIp(undefined, "203.0.113.9")).toBeNull();
+    expect(forwardedClientIp("", "203.0.113.9")).toBeNull();
+  });
+});
+
+describe("readBoundedFormData", () => {
+  test("parses normal urlencoded and multipart bodies", async () => {
+    const r1 = new Request("http://h/sign-in", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "email=a%40b.c&password=hunter2-hunter2",
+    });
+    const out1 = await readBoundedFormData(r1, 1024);
+    expect(out1.ok).toBe(true);
+    if (out1.ok) expect(out1.form.get("email")).toBe("a@b.c");
+
+    const fd = new FormData();
+    fd.set("email", "m@b.c");
+    fd.set("password", "hunter2-hunter2");
+    const r2 = new Request("http://h/sign-in", { method: "POST", body: fd });
+    const out2 = await readBoundedFormData(r2, 1024);
+    expect(out2.ok).toBe(true);
+    if (out2.ok) expect(out2.form.get("email")).toBe("m@b.c");
+  });
+
+  test("rejects oversized Content-Length and oversized streamed bodies with too_large", async () => {
+    const rHeader = new Request("http://h/sign-in", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", "content-length": "99999" },
+      body: "email=a",
+    });
+    expect(await readBoundedFormData(rHeader, 1024)).toEqual({ ok: false, reason: "too_large" });
+
+    const bigStream = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("email=a&password=" + "x".repeat(2000)));
+        c.close();
+      },
+    });
+    const rStream = new Request("http://h/sign-in", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: bigStream,
+    });
+    expect(await readBoundedFormData(rStream, 1024)).toEqual({ ok: false, reason: "too_large" });
+  });
+});
+
+describe("splitSetCookie", () => {
+  test("preserves multiple Set-Cookie headers including Expires with commas", () => {
+    const res = new Response("ok");
+    res.headers.append("set-cookie", "better-auth.session_token=abc; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; SameSite=Lax");
+    res.headers.append("set-cookie", "other=xyz; Path=/; Secure; HttpOnly");
+    expect(splitSetCookie(res)).toEqual([
+      "better-auth.session_token=abc; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; SameSite=Lax",
+      "other=xyz; Path=/; Secure; HttpOnly",
+    ]);
   });
 });
