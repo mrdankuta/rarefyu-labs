@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Workspace network egress lockdown (spec #56 / #61).
 #
 # Workspace containers may reach DNS and the PUBLIC internet only. They may NOT reach:
