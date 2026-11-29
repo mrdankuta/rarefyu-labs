@@ -61,39 +61,42 @@ Goal: a workspace reaches DNS and the PUBLIC internet (model provider, npm/pip, 
 
 `api` and `caddy` both use `network_mode: host`; Caddy proxies to `127.0.0.1:3000` (api) and `127.0.0.1:3001` (web, published on loopback only). So the API now listens on `API_HOST` (default `127.0.0.1`, also pinned in `infra/compose.yaml`) and Caddy still reaches it over loopback. Nothing is published for the api. Local dev and Playwright are unchanged: Vite already proxies to `127.0.0.1`. Set `API_HOST=0.0.0.0` only if you deliberately run the api in a non-host container. Check after deploy: `ss -ltnp | grep :3000` must show `127.0.0.1:3000`, and `curl http://<public-ip>:3000` must fail.
 
+### What is on which network
+
+- `api`, `caddy`: host network. Caddy -> api over `127.0.0.1:3000`, -> web over `127.0.0.1:3001`.
+- `web`, `postgres`: the compose bridge network (172.x), published on `127.0.0.1` only. api -> postgres goes through the published loopback port (docker-proxy / DNAT, source = the compose bridge gateway, which is inside Docker's default pool).
+- Workspaces: one Docker network + container each. The API reaches a workspace by its container IP on its own bridge (host -> bridge, source = that bridge's gateway). Nothing is published.
+
+A rule that matched on the Docker address pools (172.16/12, 192.168/16) would also match the compose network and the API's own access to workspaces (source = a gateway inside the pool), so it could cut off postgres/web. So the rules do NOT match subnets.
+
 ### The rules (`infra/egress-lockdown.sh`)
+
+The Docker driver creates every workspace network with a dedicated bridge interface name, `rfyws` + 10 hex (`-o com.docker.network.bridge.name=`, `bridgeName()` in `apps/api/src/drivers/docker.ts`). Every rule matches that interface (`rfyws+`) and nothing else. Compose networks (`br-*`), `docker0`, host-network services (api, caddy), SSH and the public interface can never match, whichever address pools Docker uses; enlarging the pools (#64) needs no firewall change.
 
 Own chains, hooked at position 1, so Docker's rules are untouched:
 
-- `DOCKER-USER -> RFY-EGRESS` (forwarded workspace traffic), for each pool in `RFY_POOLS`: DROP to any pool (other workspaces and gateways), and DROP to `0/8, 10/8, 100.64/10, 127/8, 169.254/16 (metadata), 172.16/12, 192.0.0/24, 192.168/16, 198.18/15, 224/4, 240/4`. Public DNS (`RFY_DNS_SERVERS`, default 1.1.1.1 / 9.9.9.9 on tcp+udp 53) is explicitly returned; everything else RETURNs to Docker's own rules (public internet allowed).
-- `INPUT -> RFY-INPUT` (workspace -> host itself: loopback services, Docker gateways, the public IP): replies to host-initiated flows (conntrack ESTABLISHED/RELATED, e.g. API -> workspace agent/preview) are allowed, everything else from a pool is DROPPED.
-- IPv6: `ip6tables` chains drop all v6 forwarded from/to and input from `br-+` and `docker0`. Docker's default is IPv6 off for containers (keep `"ipv6": false` in daemon.json); the rules are defence in depth if it is ever enabled.
+- `DOCKER-USER -> RFY-EGRESS` (traffic forwarded out of a workspace bridge): replies to flows started elsewhere RETURN; DNS to `RFY_DNS_SERVERS` (default 1.1.1.1 / 9.9.9.9, tcp+udp 53) RETURNs; DROP to another workspace bridge; DROP to `0/8, 10/8, 100.64/10, 127/8, 169.254/16 (metadata), 172.16/12, 192.0.0/24, 192.168/16, 198.18/15, 224/4, 240/4`. Everything else (the public internet) falls through to Docker's own rules.
+- `INPUT -> RFY-INPUT` (workspace -> the host itself: loopback services, the bridge gateway, the public IP): replies to host-initiated flows (conntrack ESTABLISHED/RELATED, e.g. API -> workspace agent/preview) are allowed, everything else arriving on `rfyws+` is DROPPED. Traffic from the host to a workspace is OUTPUT/POSTROUTING and is not touched.
+- IPv6: `ip6tables` chains drop all v6 forwarded from/to and input from `rfyws+`. Docker's default is IPv6 off for containers (keep `"ipv6": false` in daemon.json); the rules are defence in depth.
 
-### Address pools
-
-`RFY_POOLS` must cover every subnet Docker can assign a workspace network, i.e. equal the `base` entries of `default-address-pools` in `/etc/docker/daemon.json`. Default (no daemon.json entry) is Docker's built-ins: `172.16.0.0/12 192.168.0.0/16`. Recommended: give workspaces a dedicated pool so non-workspace containers are not locked down, e.g.
-
-```json
-{ "default-address-pools": [ { "base": "10.200.0.0/16", "size": 24 } ] }
-```
-
-and run `RFY_POOLS=10.200.0.0/16 infra/egress-lockdown.sh` (also set `Environment=RFY_POOLS=...` in the unit). When #64 enlarges the pools, change both together and re-run the script; existing networks keep their old subnets until recreated. Containers on the compose network or `docker0` that fall inside a pool (the default pool covers them) are also locked down: set `RFY_EXEMPT_SRC=<their subnet>` or use the dedicated pool above. The web container does not call the host.
+Workspaces created before this change sit on a `br-<hash>` bridge and are NOT covered. Apply prints a warning per such network (`docker network ls --filter label=rfy.workspace`); destroy and recreate them (or `docker compose down`/reconcile) after deploying the new API.
 
 ### Apply / verify / undo
 
 ```sh
 infra/egress-lockdown.sh --check            # print rules, change nothing
-sudo infra/egress-lockdown.sh               # apply (idempotent)
+infra/egress-lockdown-netns-test.sh         # behavioural test in a throwaway netns (no root, host firewall untouched)
+sudo infra/egress-lockdown.sh               # apply (idempotent; warns about uncovered old workspace networks)
 sudo EXPECT_EGRESS_LOCKDOWN=1 RUNTIME=runsc images/base-lab/verify.sh   # EGRESS section must be all PASS
 sudo iptables -S RFY-EGRESS; sudo iptables -S RFY-INPUT
-sudo infra/egress-lockdown.sh --remove      # undo completely
+sudo infra/egress-lockdown.sh --remove      # undo completely (rollback)
 ```
 
 Also from a real workspace: `npm i left-pad`, `pip install six`, `git clone https://github.com/...`, and an agent turn must still work.
 
 ### Boot persistence
 
-`install -m 0644 infra/egress-lockdown.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now egress-lockdown`. It is `PartOf=docker.service`, so a Docker restart re-runs the script. (Docker only recreates its own chains; ours are separate and re-hooked on each run.) If you use `iptables-persistent`/`netfilter-persistent`, do not save these rules there; the unit owns them.
+`install -m 0644 infra/egress-lockdown.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now egress-lockdown`. It is `PartOf=docker.service`, so a Docker restart re-runs the script. (Docker only recreates its own chains; ours are separate and re-hooked on each run. The unit takes no pool configuration.) If you use `iptables-persistent`/`netfilter-persistent`, do not save these rules there; the unit owns them.
 
 ### Operator questions to confirm on the box
 

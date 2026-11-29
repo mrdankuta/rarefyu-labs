@@ -12,13 +12,14 @@ set -uo pipefail
 IMAGE="${IMAGE:-rarefyu/base-lab:dev}"
 RUNTIME="${RUNTIME:-}"
 RT=()
+NETARGS=()   # extra `docker run` args for check() (the EGRESS section puts probes on a workspace-style bridge)
 [ -n "$RUNTIME" ] && RT=(--runtime "$RUNTIME")
 HARDEN=(--rm --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 1g --cpus 1 --read-only --tmpfs /tmp:exec --tmpfs /home/student:exec,uid=1001,gid=1001)
 
 fails=0
 check() { # name, command
   local name="$1" cmd="$2" out
-  if out=$(docker run "${HARDEN[@]}" "${RT[@]}" "$IMAGE" bash -lc "$cmd" 2>&1); then
+  if out=$(docker run "${HARDEN[@]}" "${RT[@]}" "${NETARGS[@]}" "$IMAGE" bash -lc "$cmd" 2>&1); then
     printf 'PASS  %s\n' "$name"
   else
     printf 'FAIL  %s\n        %s\n' "$name" "$(echo "$out" | tail -3 | tr '\n' ' ')"
@@ -65,6 +66,15 @@ sys.exit(1)"'
 #   EXPECT_EGRESS_LOCKDOWN=1 RUNTIME=runsc images/base-lab/verify.sh
 # Each probe is a TCP connect with a 4s timeout; "blocked" = the connect does not succeed.
 echo "--- EGRESS"
+# The firewall only matches workspace bridges (rfyws*), so the probes must run on one, exactly like the
+# Docker driver creates them. Under gVisor set WORKSPACE_RESOLV_CONF=<host path> (as for the API) so names resolve.
+BRPFX="${RFY_BRIDGE_PREFIX:-rfyws}"
+EGNET="rfy-verify-egress-$$"
+docker network create -o "com.docker.network.bridge.name=${BRPFX}verify0" "$EGNET" >/dev/null 2>&1 \
+  || { echo "FAIL  cannot create the probe network (stale ${BRPFX}verify0 bridge? docker network rm rfy-verify-egress-*)"; fails=$((fails+1)); }
+trap 'docker network rm "$EGNET" >/dev/null 2>&1' EXIT
+NETARGS=(--network "$EGNET")
+[ -n "${WORKSPACE_RESOLV_CONF:-}" ] && NETARGS+=(-v "$WORKSPACE_RESOLV_CONF:/etc/resolv.conf:ro")
 check "egress: public DNS resolves"    'getent hosts registry.npmjs.org >/dev/null || python3 -c "import socket;socket.getaddrinfo(\"registry.npmjs.org\",443)"'
 check "egress: public HTTPS (registry)" 'curl -fsS -m 10 -o /dev/null https://registry.npmjs.org/'
 check "egress: public HTTPS (git host)" 'curl -fsS -m 10 -o /dev/null https://github.com/'
@@ -87,6 +97,8 @@ for l in open(\"/proc/net/route\").readlines()[1:]:
 else
   echo "SKIP  egress blocked-destination checks (set EXPECT_EGRESS_LOCKDOWN=1 where infra/egress-lockdown.sh is applied)"
 fi
+NETARGS=()
+docker network rm "$EGNET" >/dev/null 2>&1
 echo "--- end EGRESS"
 echo "failures: $fails"
 exit $fails

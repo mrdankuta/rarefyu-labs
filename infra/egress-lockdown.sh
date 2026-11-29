@@ -1,35 +1,35 @@
-#!/usr/bin/env bash
 # Workspace network egress lockdown (spec #56 / #61).
 #
 # Workspace containers may reach DNS and the PUBLIC internet only. They may NOT reach:
 #   - the cloud metadata address / link-local (169.254.0.0/16)
 #   - private, CGNAT, loopback, benchmark, multicast/reserved ranges
 #   - the host itself (loopback, Docker gateways, public IP): nothing but replies to host-initiated flows
-#   - other workspaces' networks (all workspace networks live in RFY_POOLS)
+#   - other workspaces
+#
+# SCOPE: rules match on the INTERFACE a packet came from / goes to, never on subnets. The Docker driver
+# gives every workspace network a bridge named rfyws<10 hex> (com.docker.network.bridge.name), and the rules
+# match `rfyws+` only. So compose networks (web/postgres), docker0, the API (host network), Caddy and SSH are
+# never matched, whatever address pools Docker uses, and enlarging the pools (#64) needs no change here.
 #
 #   sudo infra/egress-lockdown.sh            # apply (idempotent, safe to re-run)
 #   sudo infra/egress-lockdown.sh --remove   # undo: remove every rule and chain this script made
 #       infra/egress-lockdown.sh --check     # print the rules, change nothing (no root needed)
 #
 # Config (env):
-#   RFY_POOLS         space/comma separated CIDRs: every subnet Docker may give a workspace network.
-#                     MUST equal the "default-address-pools" bases in /etc/docker/daemon.json (see
-#                     docs/labs-platform/vps-deploy-notes.md). Default: Docker's built-in pools.
-#   RFY_DNS_SERVERS   public resolvers workspaces use (infra/workspace-resolv.conf). Default 1.1.1.1 9.9.9.9
-#   RFY_EXEMPT_SRC    subnets inside RFY_POOLS that are NOT workspaces (e.g. the compose network) and
-#                     must be left alone. Default: none.
+#   RFY_BRIDGE_PREFIX bridge-name prefix of workspace networks. Must equal BRIDGE_PREFIX in
+#                     apps/api/src/drivers/docker.ts. Default rfyws
+#   RFY_DNS_SERVERS   resolvers workspaces use (infra/workspace-resolv.conf). Default 1.1.1.1 9.9.9.9
 #   IPTABLES / IP6TABLES   binaries (default: iptables / ip6tables; on Ubuntu/Debian these are the nft backend)
 #
 # Rules live in our own chains (RFY-EGRESS, RFY-INPUT) hooked first into DOCKER-USER and INPUT, so Docker
 # restarts (which rebuild its chains) only need this script re-run: infra/egress-lockdown.service does that.
 set -euo pipefail
 
-POOLS="${RFY_POOLS:-172.16.0.0/12 192.168.0.0/16}"
+BR="${RFY_BRIDGE_PREFIX:-rfyws}"
 DNS_SERVERS="${RFY_DNS_SERVERS:-1.1.1.1 9.9.9.9}"
-EXEMPT="${RFY_EXEMPT_SRC:-}"
 IPT="${IPTABLES:-iptables}"
 IPT6="${IP6TABLES:-ip6tables}"
-POOLS="${POOLS//,/ }"; DNS_SERVERS="${DNS_SERVERS//,/ }"; EXEMPT="${EXEMPT//,/ }"
+DNS_SERVERS="${DNS_SERVERS//,/ }"
 
 # Destinations a workspace must never reach (everything non-public).
 DENY_DST=(
@@ -47,45 +47,36 @@ case "${1:-}" in
 esac
 
 cidr_ok() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; }
-for c in $POOLS $EXEMPT; do cidr_ok "$c" || { echo "bad CIDR in RFY_POOLS/RFY_EXEMPT_SRC: $c" >&2; exit 2; }; done
 for c in $DNS_SERVERS; do cidr_ok "$c/32" || { echo "bad DNS server: $c" >&2; exit 2; }; done
-[ -n "$POOLS" ] || { echo "RFY_POOLS is empty" >&2; exit 2; }
+[[ "$BR" =~ ^[a-z][a-z0-9]{1,9}$ ]] || { echo "bad RFY_BRIDGE_PREFIX: $BR" >&2; exit 2; }
 
 # Emit the v4 rules as iptables args, one rule per line: "<chain> <args...>"
 rules_v4() {
-  local p q e d s
-  # Forwarded traffic (DOCKER-USER -> RFY-EGRESS)
-  for e in $EXEMPT; do echo "RFY-EGRESS -s $e -j RETURN"; done
-  for p in $POOLS; do
-    for q in $POOLS; do echo "RFY-EGRESS -s $p -d $q -j DROP"; done   # workspace <-> workspace (and gateways)
-    for d in "${DENY_DST[@]}"; do echo "RFY-EGRESS -s $p -d $d -j DROP"; done
-    for s in $DNS_SERVERS; do
-      echo "RFY-EGRESS -s $p -d $s -p udp --dport 53 -j RETURN"
-      echo "RFY-EGRESS -s $p -d $s -p tcp --dport 53 -j RETURN"
-    done
+  local d s
+  # Forwarded traffic coming out of a workspace bridge (DOCKER-USER -> RFY-EGRESS)
+  echo "RFY-EGRESS -i $BR+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"   # replies; a workspace cannot start these
+  for s in $DNS_SERVERS; do   # explicit DNS allowance first (also works for a private resolver)
+    echo "RFY-EGRESS -i $BR+ -d $s -p udp --dport 53 -j RETURN"
+    echo "RFY-EGRESS -i $BR+ -d $s -p tcp --dport 53 -j RETURN"
   done
+  echo "RFY-EGRESS -i $BR+ -o $BR+ -j DROP"            # workspace -> another workspace
+  for d in "${DENY_DST[@]}"; do echo "RFY-EGRESS -i $BR+ -d $d -j DROP"; done
   # Everything else (public internet) falls through to Docker's own rules.
   # Traffic from workspaces to the host itself (INPUT): replies to host-initiated flows only.
-  for e in $EXEMPT; do echo "RFY-INPUT -s $e -j RETURN"; done
-  for p in $POOLS; do
-    echo "RFY-INPUT -s $p -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
-    echo "RFY-INPUT -s $p -j DROP"
-  done
+  echo "RFY-INPUT -i $BR+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+  echo "RFY-INPUT -i $BR+ -j DROP"
 }
 
 # IPv6: Docker's default is no IPv6 for containers. Defence in depth: drop every v6 packet from or
-# forwarded for Docker bridges. (If you ever enable Docker IPv6, workspaces still get none.)
+# forwarded to a workspace bridge. (If you ever enable Docker IPv6, workspaces still get none.)
 rules_v6() {
-  echo "RFY-EGRESS6 -i br-+ -j DROP"
-  echo "RFY-EGRESS6 -i docker0 -j DROP"
-  echo "RFY-EGRESS6 -o br-+ -j DROP"
-  echo "RFY-EGRESS6 -o docker0 -j DROP"
-  echo "RFY-INPUT6 -i br-+ -j DROP"
-  echo "RFY-INPUT6 -i docker0 -j DROP"
+  echo "RFY-EGRESS6 -i $BR+ -j DROP"
+  echo "RFY-EGRESS6 -o $BR+ -j DROP"
+  echo "RFY-INPUT6 -i $BR+ -j DROP"
 }
 
 if [ "$MODE" = check ]; then
-  echo "# mode=check: nothing is applied. pools: $POOLS | dns: $DNS_SERVERS | exempt: ${EXEMPT:-none}"
+  echo "# mode=check: nothing is applied. workspace bridges: $BR+ | dns: $DNS_SERVERS"
   echo "# hooks:"
   echo "$IPT -I DOCKER-USER 1 -j RFY-EGRESS"
   echo "$IPT -I INPUT 1 -j RFY-INPUT"
@@ -144,4 +135,11 @@ if command -v "$IPT6" >/dev/null 2>&1; then
 else
   echo "warning: $IPT6 not found: IPv6 rules NOT applied (keep Docker IPv6 disabled)" >&2
 fi
-echo "egress lockdown applied (pools: $POOLS)"
+# Guard: a workspace network that does NOT use a $BR* bridge (created before the driver change) is not covered.
+if command -v docker >/dev/null 2>&1; then
+  for n in $(docker network ls --filter label=rfy.workspace --format '{{.Name}}' 2>/dev/null); do
+    b="$(docker network inspect --format '{{index .Options "com.docker.network.bridge.name"}}' "$n" 2>/dev/null || true)"
+    case "$b" in "$BR"*) ;; *) echo "WARNING: workspace network $n is not on a $BR* bridge, so it is NOT locked down: destroy and recreate that workspace" >&2 ;; esac
+  done
+fi
+echo "egress lockdown applied (workspace bridges: $BR+)"
