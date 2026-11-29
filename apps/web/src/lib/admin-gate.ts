@@ -1,12 +1,25 @@
 /** Pure decisions for the admin page's server-side gate (routes/admin/+page.server.ts) and the sign-in redirect. */
 
-/** A post-sign-in destination is honoured only when it is a same-site absolute path: no scheme, host, `//`, backslash or control chars. */
+const CTRL = /[\u0000-\u001f\u007f]/;
+const NEXT_CREDENTIAL_KEYS = new Set(["password", "newpassword", "currentpassword", "pass", "pwd"]);
+
+/** A post-sign-in destination is honoured only when it is a bounded, same-site absolute path with no scheme, host, `//`, backslash, control chars (even encoded), or credential params. */
 export function safeNext(next: string | null | undefined, fallback = "/admin"): string {
-  if (!next || !next.startsWith("/")) return fallback;
-  if (next.startsWith("//") || next.includes("\\") || /[\u0000-\u001f\u007f]/.test(next)) return fallback;
+  if (!next || next.length > 2048 || !next.startsWith("/")) return fallback;
+  if (next.startsWith("//") || next.includes("\\") || CTRL.test(next)) return fallback;
   let decoded = next;
   try { decoded = decodeURIComponent(next); } catch { return fallback; }
-  if (decoded.startsWith("//") || decoded.includes("\\")) return fallback;
+  if (decoded.startsWith("//") || decoded.includes("\\") || CTRL.test(decoded)) return fallback;
+  try {
+    const uRaw = new URL(next, "https://safe.invalid");
+    const uDec = new URL(decoded, "https://safe.invalid");
+    if (uRaw.origin !== "https://safe.invalid" || uDec.origin !== "https://safe.invalid") return fallback;
+    for (const k of [...uRaw.searchParams.keys(), ...uDec.searchParams.keys()]) {
+      if (NEXT_CREDENTIAL_KEYS.has(k.toLowerCase())) return fallback;
+    }
+  } catch {
+    return fallback;
+  }
   return next;
 }
 

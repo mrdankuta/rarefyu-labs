@@ -54,8 +54,33 @@ describe("gateOutcome: what the admin page does with the API's answer", () => {
 });
 
 describe("safeNext: more redirect tricks", () => {
-  const vectors = ["//evil.com", "/\\evil.com", "/%2f/evil.com", "/%2F%2Fevil.com", "/%5cevil.com", "/\t/evil.com", "/\n/evil.com", "/\r/evil.com", "\\\\evil.com", "https:evil", "javascript:alert(1)", "/%", "/admin\r\nSet-Cookie: x=1", " //evil.com", "evil.com"];
-  for (const v of vectors) test(JSON.stringify(v), () => expect(safeNext(v)).toBe("/admin"));
+  const vectors = [
+    "//evil.com",
+    "/\\evil.com",
+    "/%2f/evil.com",
+    "/%2F%2Fevil.com",
+    "/%5cevil.com",
+    "/\t/evil.com",
+    "/\n/evil.com",
+    "/\r/evil.com",
+    "/%09/evil.com",
+    "/%0a/evil.com",
+    "/%0d/evil.com",
+    "/admin%0d%0aSet-Cookie:%20x=1",
+    "\\\\evil.com",
+    "https:evil",
+    "javascript:alert(1)",
+    "/%",
+    "/admin\r\nSet-Cookie: x=1",
+    " //evil.com",
+    "evil.com",
+    `/admin?${"x=".padEnd(2100, "a")}`,
+    "/admin?password=secret",
+    "/admin?Password=secret",
+    "/admin?newPassword=secret",
+    "/admin?pwd=secret",
+  ];
+  for (const v of vectors) test(JSON.stringify(v.slice(0, 40)), () => expect(safeNext(v)).toBe("/admin"));
   test("keeps plain same-site paths, including encoded dots that stay on this host", () => {
     expect(safeNext("/admin?x=1#y")).toBe("/admin?x=1#y");
     expect(safeNext("/%252f/evil.com")).toBe("/%252f/evil.com"); // one more decode level never happens in a Location header
