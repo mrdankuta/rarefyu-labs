@@ -7,6 +7,9 @@ const base = process.env.E2E_BASE_URL;
 const token = process.env.E2E_ADMIN_TOKEN;
 test.skip(!base || !token, "set E2E_BASE_URL and E2E_ADMIN_TOKEN to a running web+api with SEATS_REQUIRED=1");
 
+// Claiming a seat installs the model key into the workspace (a real opencode import takes seconds, longer under load).
+test.setTimeout(120_000);
+
 // The landing page only has the class-code form when the API runs with SEATS_REQUIRED=1.
 test.beforeAll(async ({ request }) => {
   const cfg = await request.get(`${base}/api/config`).then((r) => r.json()).catch(() => ({}));
@@ -23,7 +26,7 @@ async function openWithCode(page: import("@playwright/test").Page, code: string)
   await page.goto(`${base}/`);
   await page.getByLabel("Class code").fill(code);
   await page.getByRole("button", { name: "Open workspace" }).click();
-  await page.waitForURL(/\/lab\/[\w-]+$/);
+  await page.waitForURL(/\/lab\/[\w-]+$/, { timeout: 60_000 });
   return page.url().split("/").pop()!;
 }
 
