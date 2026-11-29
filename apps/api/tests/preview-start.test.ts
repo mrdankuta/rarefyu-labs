@@ -23,6 +23,15 @@ describe("agent rules file", () => {
   });
 });
 
+describe("agent rules and the preview origin (#66)", () => {
+  test("sandboxed by default; with a per-workspace preview origin storage is said to work", () => {
+    expect(agentRules(3000)).toContain("only last until the page reloads");
+    expect(agentRules(3000, true)).not.toContain("only last until the page reloads");
+    expect(agentRules(3000, true)).toContain("localStorage");
+    expect(agentRules(3000, true).split("\n").length).toBeLessThan(40);
+  });
+});
+
 describe("startCommand", () => {
   test("static site", () => expect(startCommand("static", 3000, "0.0.0.0")).toBe("python3 -m http.server 3000 --bind 0.0.0.0"));
   test("vite gets explicit flags, others rely on PORT/HOST", () => {
