@@ -299,6 +299,10 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
     }
   }
 
+  // --- `docker inspect rfy-<name>` tries the container, then falls back to an image of that name. No image can have
+  // such a name through the proxy (pull/build/tag are denied), so this only ever returns the engine's 404. ---
+  if (seg[0] === "images" && seg.length === 3 && seg[2] === "json" && method === "GET" && NAME.test(seg[1]!)) return only([]) ?? OK;
+
   // --- exec instances (hijacked streams) ---
   if (seg[0] === "exec" && seg.length === 3 && HEX.test(seg[1]!)) {
     const act = seg[2];

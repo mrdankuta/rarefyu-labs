@@ -167,3 +167,14 @@ describe("the proxy cannot be wedged", () => {
     expect((await request(sock, "GET", "/_ping")).status).toBe(200);
   });
 });
+
+describe("`docker inspect rfy-<name>` falls back to the image endpoint when the container is gone", () => {
+  test("GET /images/rfy-x/json is forwarded (so the engine answers 404), other image calls stay denied", async () => {
+    expect((await request(sock, "GET", "/v1.56/images/rfy-contract-x-1a2b/json")).status).toBe(200);
+    await denied("GET", "/images/alpine/json");
+    await denied("GET", "/images/json");
+    await denied("GET", "/images/rfy-x/history");
+    await denied("DELETE", "/images/rfy-x");
+    await denied("POST", "/images/rfy-x/tag");
+  });
+});
