@@ -153,3 +153,25 @@ sudo tail -n 200 /var/lib/docker/volumes/<project>_seats/_data/admin-audit.jsonl
 
 - `sudo infra/preclass-check.sh`: read-only; the "admin dashboard" section checks `BETTER_AUTH_SECRET`, `ADMIN_EMAILS`, open sign-up (warns), `no-store` on `/admin` and `/api/dash/me` through Caddy, 401 without a session, and the auth migration.
 - `infra/check-caddy-admin.sh` (a dev machine with Docker and bun, not production): no-store on every admin path with a hostile upstream, cookies preserved, normal poll cadence all 200, a burst gets 429 + `Retry-After`, wrong tokens throttled, the grade route still 503.
+
+## 9. The host overview bar (#73)
+
+The strip at the top of `/admin` answers "is the box healthy and is there room?" without a shell. It reads `GET /api/dash/overview` (admin session only; the bearer token gets 401; `Cache-Control: no-store`). The response is **counts and numbers only**: no seat code, model key, owner key, email or workspace id (a test plants canaries and pins the exact field list, so adding a field is a deliberate change).
+
+| Figure | Where it comes from | Cost per poll |
+|---|---|---|
+| Workspaces running / cap, headroom % and free slots | in-memory records; cap is `MAX_WORKSPACES_GLOBAL` (running = starting + active; hibernated ones do not count, same rule as the cap itself) | none |
+| "New workspaces paused" badge | the kill-switch / pause flag (`POST /api/admin/creation`) | none |
+| "Disk low" badge | the #64 disk guard (`DISK_MIN_FREE_GB` / `DISK_MIN_FREE_PCT` on `DISK_FREE_PATH`): true while creation is being refused with `disk_low` | one cached `statfs` (5 s) |
+| Load 1/5/15 and CPU count | `os.loadavg()`, `os.availableParallelism()` | none |
+| Memory available / total | `MemAvailable` / `MemTotal` in `/proc/meminfo` (the kernel's own estimate, not "free") | one small procfs read |
+| Snapshot disk usage, free disk | sum of file sizes in `SNAPSHOT_DIR` (flat directory, at most 5000 files; "partial count" is shown past that); free space from the disk guard's `statfs` | **cached 30 s**, shared by concurrent callers |
+| Provisioning ok / failed | counters at the one create path (`POST /api/playgrounds`): "ok" = the driver finished creating the workspace (and seat credentials were installed); "failed" = it threw between those points. A seat revoked mid-build is not counted as a fault. | none |
+| Boot time p50 / p95 | create request to ready, in a ring of the **last 200** successful provisions (nearest-rank percentiles) | none |
+| Seats: total, in use, active, expired, revoked | the seat store listing, cached **10 s** (it is a network call to Convex in production); "in use" = active seats with a live workspace right now | at most one listing per 10 s |
+
+**What resets, and what "unavailable" means.** The provisioning counters and boot-time ring live in the API process: they **reset when the API restarts or is redeployed**, so the bar says "since API start" and "last N starts". A fresh API shows `–` for boot times until the first workspace is created. If the seat store cannot be reached, the seat tile says "unavailable" (last known figures are served if there are any) rather than showing zeros. On a machine without `/proc` (a dev laptop) memory and load degrade to zeros, never an error.
+
+**Reading the colours.** Every warning is also a word, never colour alone: headroom High at 25% or less free slots and Critical at 10% or less; load High at 1.0 per CPU and Critical at 1.5; memory High under 20% available and Critical under 10%; boot p95 High over 10 s and Critical over 30 s; provisioning failures High, Critical at 20% or more. On the 1 vCPU / 1 GB production box, a load above 1.0 and under 200 MB available are the numbers to act on (see [capacity.md](capacity.md)).
+
+**Polling.** Each open tab polls every 5 s, pauses while the tab is hidden (and refreshes the moment it is visible again), backs off (10 s, 20 s ... up to 60 s) when the API errors, and honours `Retry-After` on a 429. A 401/403 stops it and sends the person to sign in. The overview and the workspace table share the per-account budget in section 5 (300 requests/min), which covers several open tabs.
