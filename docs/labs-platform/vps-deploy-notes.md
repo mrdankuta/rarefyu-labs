@@ -228,7 +228,7 @@ If workspaces cannot be created after the deploy, restore the old wiring in `inf
 ## Seat lifecycle (#56/#63)
 
 - New env: `SEAT_CODE_TTL_MIN` (default 1440): how long a class code lives after issue, absolute. Not `SEAT_TTL_MIN` (workspace
-  lifetime). Seats already in `seats.json` without an expiry get created + `SEAT_CODE_TTL_MIN` on first load.
+  lifetime). Seats already in `seats.json` without an expiry get created + `SEAT_CODE_TTL_MIN` on first load (Convex rows: created + 24 h), so a seat issued more than a day ago is expired right after the deploy: re-issue or extend it first.
 - With Convex, deploy the updated functions first (`bunx convex deploy`), then the API: it calls `seats:add` with new args and
   `seats:revoke` / `seats:setExpiry`.
 - Admin: `DELETE /api/admin/seats/:id` now revokes (record kept, key wiped, workspace destroyed, idempotent) instead of deleting;

@@ -162,6 +162,25 @@ only to tell their holder "opened on another device"; any other stranger just ge
 The lab page shows a clear message with a class-code box for each case ("This seat was opened on another device", "Your
 class has ended", "This seat was ended by your instructor") instead of a spinner.
 
+**Which clock wins (two settings, one rule).** `SEAT_CODE_TTL_MIN` (default 24 h) is how long the *code* lives, counted from
+the day it is issued. `SEAT_TTL_MIN` (default 8 h) is how long one *workspace* lives, counted from the student's first
+claim. A workspace ends at the **earlier** of the two; neither extends the other, and idle time counts for neither (idle
+only hibernates: files stay, the next request wakes it). So a 3-hour class that starts at 09:00 is never cut at 10:00; a
+code issued at 08:30 lasts to 08:30 the next day. Issue codes on the day of the class, or pass `expiresInMin` when you
+create them (a code made on Friday for Monday is dead by Monday). If a class overruns, extend with
+`POST /api/admin/seats/:id/expiry {"expiresInMin": 120}`: the live workspace is lifted to match (up to its 8 h life) and
+shortening a class pulls it in with the usual 15-minute warning.
+
+**Seats that existed before this change** get `createdAt + SEAT_CODE_TTL_MIN` (Convex rows: `+ 24 h`). A seat issued more
+than a day ago is therefore expired right after you deploy: re-issue it or extend it first.
+
+**Keeping the work at the end of a class.** When a code expires, the workspace is snapshotted (`${SNAPSHOT_DIR}/<workspace
+id>.tar.gz`, `/data/snapshots` in the compose file; the `/home/student/workspace` folder only: the model key lives in the
+home folder next to it and is not in the tarball) and destroyed. The student's "Your class has ended" page shows a
+**Download my work** link for 7 days (same browser only). Snapshots older than 7 days are deleted by the minute sweep,
+by file age. An API restart forgets the destroyed workspace (the download link goes with it) but the tarball stays on
+disk until it ages out: the instructor finds the workspace id in the audit trail (`seat-expired`) and copies the file
+off the server. Revocation takes **no** snapshot. Disk: one tarball per student per class; node_modules are included,
+so budget for it or clear `/data/snapshots` after collecting.
+
 Limits: the 5-minute reconcile and a restart do not change any of this (rotation state is in the persisted session record).
-A snapshot taken at expiry contains the workspace home, including the seat's key file, like any lifetime-expiry snapshot:
-rotate the class keys after class (see above).
