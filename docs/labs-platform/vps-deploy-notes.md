@@ -299,7 +299,7 @@ Free Universal SSL covers the apex and ONE level of wildcard, `rarefytech.com` +
 - Origin rule on the preview host: no `Origin`, or the page's own origin (shared mode also `null`). The lab origin, another workspace's origin or a stranger's are refused, HTTP and websocket.
 - The app's `Set-Cookie` headers are kept in per-workspace mode with any `Domain=` removed (host-only); in the other modes they are dropped as before. The lab's cookies are host-only on the lab host, so the browser never sends them to a preview host, and the API additionally strips `Cookie`/`Authorization` before forwarding to the app (#60).
 - In per-workspace mode the injected page script no longer installs the in-memory storage stand-in (real storage works); it still carries the reload/scroll hand-off. New workspaces get an `AGENTS.md` that says storage works; workspaces created earlier keep the old wording.
-- `GET /api/config` and the preview endpoints report `isolation: "off" | "shared" | "origin"`; the lab page builds the iframe from the API's absolute URL, uses `allow-same-origin` only for `origin`, never `allow-top-navigation`, and only accepts the page's messages from the exact preview origin.
+- The preview endpoints (`GET /api/playgrounds/:id/preview`, `POST .../preview/ensure`) report `isolation: "off" | "shared" | "origin"`; the lab page builds the iframe from the API's absolute URL, uses `allow-same-origin` only for `origin`, never `allow-top-navigation`, and only accepts the page's messages from the exact preview origin.
 
 ### Operator steps (per-workspace, option 1)
 

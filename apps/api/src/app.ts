@@ -797,7 +797,6 @@ app.get("/api/config", (c) => {
     className: process.env.CLASS_NAME || null,
     // A live class has no prepared lessons by default; SHOW_LESSONS=1 brings them back.
     showLessons: process.env.SHOW_LESSONS === "1" || !seatsRequired,
-    previewIsolation: previewIsolationOf(),
   });
 });
 
