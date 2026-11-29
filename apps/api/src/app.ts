@@ -34,6 +34,7 @@ import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
 import { ensurePreview } from "./preview-start";
 import { resolvePreviewTarget } from "./preview-proxy";
+import { PREVIEW_REFUSED, applyPreviewPolicy, preflightResponse, previewRequestAllowed, previewRequestHeadersOf, proxiedResponse, sanitizeRequestHeaders } from "./preview-guard";
 import { AgentServers } from "./agent-server";
 import { agentRoutes } from "./agent-proxy";
 import { listTracks, loadTrack, trackLayout } from "./tracks";
@@ -68,8 +69,21 @@ export const app = new Hono();
 
 // Cross-site protection: state-changing requests carrying a foreign browser Origin never reach a route (see origin.ts).
 app.use("*", async (c, next) => {
-  if (isStateChanging(c.req.method) && !requestOriginAllowed(c.req.raw)) return c.json(BAD_ORIGIN, 403);
+  // /preview/* has its own rule (preview-guard.ts): the sandboxed preview page legitimately sends Origin "null".
+  if (!c.req.path.startsWith("/preview/") && isStateChanging(c.req.method) && !requestOriginAllowed(c.req.raw)) return c.json(BAD_ORIGIN, 403);
   await next();
+});
+
+// Preview isolation stopgap (#60): cross-site rules in front, lab policy headers on every response (errors included).
+app.use("/preview/*", async (c, next) => {
+  if (!previewRequestAllowed(previewRequestHeadersOf(c.req.raw))) {
+    const r = c.json(PREVIEW_REFUSED, 403);
+    applyPreviewPolicy(r.headers);
+    return r;
+  }
+  if (c.req.method === "OPTIONS") return preflightResponse(c.req.raw.headers);
+  await next();
+  applyPreviewPolicy(c.res.headers);
 });
 
 app.get("/healthz", (c) =>
@@ -662,9 +676,7 @@ app.all("/preview/:token/*", async (c) => {
   const t = await resolvePreviewTarget(c.req.param("token"));
   if ("error" in t) return c.json({ error: t.error }, t.status);
   const target = `http://${t.host}:${t.port}/${tail}${qs}`;
-  const headers = new Headers(c.req.raw.headers);
-  headers.delete("cookie"); // never leak the platform session into learner apps
-  headers.delete("authorization");
+  const headers = sanitizeRequestHeaders(c.req.raw.headers); // never leak the platform session into learner apps
   const init: RequestInit = { method: c.req.method, headers };
   if (c.req.method !== "GET" && c.req.method !== "HEAD") {
     init.body = await c.req.raw.arrayBuffer();
@@ -672,7 +684,7 @@ app.all("/preview/:token/*", async (c) => {
   }
   try {
     const upstream = await fetch(target, { ...init, signal: AbortSignal.timeout(30_000), redirect: "manual" });
-    return new Response(upstream.body, { status: upstream.status, headers: upstream.headers });
+    return await proxiedResponse(upstream, c.req.method);
   } catch {
     return c.json({ error: `app on :${t.port} stopped responding — restart it and refresh` }, 502);
   }

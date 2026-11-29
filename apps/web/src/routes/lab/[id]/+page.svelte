@@ -95,10 +95,23 @@
     });
     void previewCtl.ensure();
   }
-  /** Reload the page inside the preview in place (same origin): the browser keeps the scroll position where it can. */
+  /** Reload the page inside the preview in place: the browser keeps the scroll position where it can. The preview has
+   *  an opaque origin (sandbox without allow-same-origin, spec #60), so the parent cannot call location.reload() on it;
+   *  the API adds a tiny listener to the page that reloads on this message. Pages without it (non-html) re-sign instead. */
   function reloadPreviewFrame() {
-    try { previewFrame?.contentWindow?.location.reload(); } catch { if (previewTab) void checkBrowser(previewTab.id, true); }
+    const w = previewFrame?.contentWindow;
+    if (!w) { if (previewTab) void checkBrowser(previewTab.id, true); return; }
+    w.postMessage("rfy:reload", "*");
   }
+  // The preview page reports its scroll position before reloading and says when it has loaded; hand the position back.
+  let previewScroll: { x: number; y: number } | null = null;
+  function onPreviewMessage(e: MessageEvent) {
+    if (!previewFrame || e.source !== previewFrame.contentWindow) return;
+    const d = e.data as { rfy?: string; x?: number; y?: number } | null;
+    if (d?.rfy === "scroll") previewScroll = { x: Number(d.x) || 0, y: Number(d.y) || 0 };
+    else if (d?.rfy === "loaded" && previewScroll) { previewFrame.contentWindow?.postMessage({ rfy: "scrollto", ...previewScroll }, "*"); previewScroll = null; }
+  }
+  onMount(() => { window.addEventListener("message", onPreviewMessage); return () => window.removeEventListener("message", onPreviewMessage); });
   function setShell(l: ShellLayout) {
     if (layoutForced || l === shell) return;
     shell = l;
@@ -1413,7 +1426,7 @@
             <input class="path" aria-label="preview path" value={String(previewTab.params.path ?? "/")} onchange={(e) => setBrowserPath(previewTab!, e.currentTarget.value)} />
           </div>
           {#if bstate[previewTab.id]?.ready}
-            <iframe bind:this={previewFrame} title="preview" src={`${bstate[previewTab.id].url}${String(previewTab.params.path ?? "/").replace(/^\//, "")}`} style="flex:1;border:0;background:#fff" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+            <iframe bind:this={previewFrame} title="preview" src={`${bstate[previewTab.id].url}${String(previewTab.params.path ?? "/").replace(/^\//, "")}`} style="flex:1;border:0;background:#fff" sandbox="allow-scripts allow-forms allow-popups allow-modals"></iframe>
           {:else if shell === "chat"}
             <PreviewStatus ui={pv.ui} hint={pv.hint} onretry={() => void previewCtl?.ensure({ retry: true })} />
           {:else}
@@ -1489,7 +1502,7 @@
             <input class="path" aria-label="preview path" value={String(t.params.path ?? "/")} onchange={(e) => setBrowserPath(t, e.currentTarget.value)} />
           </div>
           {#if bstate[t.id]?.ready}
-            <iframe title="{t.title} preview" src={`${bstate[t.id].url}${String(t.params.path ?? "/").replace(/^\//, "")}`} style="flex:1;border:0;background:#fff" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+            <iframe title="{t.title} preview" src={`${bstate[t.id].url}${String(t.params.path ?? "/").replace(/^\//, "")}`} style="flex:1;border:0;background:#fff" sandbox="allow-scripts allow-forms allow-popups allow-modals"></iframe>
           {:else}
             <div class="prev">◷ {bstate[t.id]?.hint ?? `waiting for :${t.params.port ?? 3000}`}</div>
           {/if}

@@ -3,6 +3,7 @@ import { upstreamPath } from "./agent-proxy";
 import { driver } from "./drivers";
 import { BAD_ORIGIN, requestOriginAllowed } from "./origin";
 import { resolvePreviewTarget } from "./preview-proxy";
+import { previewRequestAllowed, previewRequestHeadersOf } from "./preview-guard";
 
 type Relay = { target: string; authorization?: string; upstream?: WebSocket; queue: (string | ArrayBuffer | Uint8Array)[] };
 type WsData = { kind: "terminal"; session: string; term: string } | ({ kind: "preview" } & Relay) | ({ kind: "agent" } & Relay);
@@ -27,7 +28,10 @@ export function startServer(port: number, hostname: string = bindHost()) {
     async fetch(req: any, server: any) {
       const url = new URL(req.url);
       // Cross-site websocket hijacking: a browser page on another origin must not open a socket as the student.
-      if (req.headers.get("upgrade")?.toLowerCase() === "websocket" && !requestOriginAllowed(req)) {
+      // Preview sockets (HMR) come from a sandboxed page whose Origin is "null"; the signed token is their credential
+      // and preview-guard.ts decides about Origin for them. Every other socket keeps the strict check.
+      const isPreviewWs = url.pathname.startsWith("/preview/");
+      if (req.headers.get("upgrade")?.toLowerCase() === "websocket" && !(isPreviewWs ? previewRequestAllowed(previewRequestHeadersOf(req)) : requestOriginAllowed(req))) {
         return new Response(JSON.stringify(BAD_ORIGIN), { status: 403, headers: { "content-type": "application/json" } });
       }
       const am = /^\/api\/playgrounds\/([^/]+)\/agent\/api\//.exec(url.pathname);
