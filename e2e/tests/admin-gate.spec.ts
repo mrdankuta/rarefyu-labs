@@ -147,6 +147,45 @@ test.describe("sign-in without JavaScript / before hydration never puts the pass
     await ctx.close();
   });
 
+  test("JavaScript disabled: a failed attempt keeps the (vetted) next, so the retry still lands where it should", async ({ browser }) => {
+    const ctx = await browser.newContext({ javaScriptEnabled: false });
+    const page = await ctx.newPage();
+    await page.goto(`${base}/sign-in?next=%2Fadmin%2Fx`);
+    await page.getByTestId("signin-email").fill(`nobody-${run}@example.test`);
+    await page.getByTestId("signin-password").fill("wrong-password-0123");
+    await page.getByTestId("signin-submit").click();
+    await expect(page.getByTestId("signin-error")).toBeVisible();
+    expect(await page.locator('input[name="next"]').inputValue()).toBe("/admin/x");
+    await ctx.close();
+  });
+
+  test("the form's own page sets Referrer-Policy same-origin (Caddy's no-referrer makes a native POST send Origin: null) and the strict CSP", async ({ request }) => {
+    const res = await request.get(`${base}/sign-in`);
+    const html = await res.text();
+    expect(html).toMatch(/<meta name="referrer" content="same-origin"/);
+    const csp = res.headers()["content-security-policy"] ?? "";
+    expect(csp).toContain("form-action 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+  });
+
+  test("a cross-site POST to the sign-in action is refused before it reaches the API (login CSRF), whatever the content type", async ({ request }) => {
+    const email = `e2e-csrf-${run}@example.test`; // never registered: the point is that the action is not even reached
+    const host = new URL(base!).host;
+    const attempts: Array<[string, Record<string, string>]> = [
+      ["evil Origin", { origin: "https://evil.example" }],
+      ["Origin: null", { origin: "null" }],
+      ["sibling subdomain", { origin: `http://evil.${host}` }],
+      ["cross-site fetch metadata, no Origin", { "sec-fetch-site": "cross-site" }],
+    ];
+    for (const [label, headers] of attempts) {
+      for (const ct of ["application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "text/plain"]) {
+        const r = await request.post(`${base}/sign-in`, { headers: { ...headers, "content-type": ct, accept: "text/html" }, data: `email=${encodeURIComponent(email)}&password=${PASSWORD}`, maxRedirects: 0 });
+        expect(r.status(), `${label} / ${ct}`).toBe(403);
+        expect(r.headers()["set-cookie"] ?? "", `${label} / ${ct}`).not.toContain("session_token");
+      }
+    }
+  });
+
   test("submitting BEFORE hydration (script blocked until after the click) is a POST, signs in", async ({ page, request }) => {
     const email = `e2e-prehydrate-${run}@example.test`;
     await signUp(request, email);

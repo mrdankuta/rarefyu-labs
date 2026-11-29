@@ -4,7 +4,7 @@
   import { enhance } from "$app/forms";
   import { page } from "$app/state";
   import { safeNext } from "$lib/admin-gate";
-  let { form }: { form?: { message?: string; email?: string; mode?: "in" | "up" } | null } = $props();
+  let { form }: { form?: { message?: string; email?: string; mode?: "in" | "up"; next?: string } | null } = $props();
 
   let mode = $state<"in" | "up">(form?.mode === "up" ? "up" : "in");
   let name = $state("");
@@ -32,14 +32,19 @@
   };
 </script>
 
-<svelte:head><title>{mode === "in" ? "Sign in" : "Create account"} · RarefyU Labs</title></svelte:head>
+<svelte:head>
+  <!-- Caddy sends Referrer-Policy: no-referrer, under which a plain (no-JS) form POST carries "Origin: null" and the CSRF check
+       rightly refuses it. same-origin still sends no referrer anywhere else; it lets this page's own form say who it is. -->
+  <meta name="referrer" content="same-origin" />
+  <title>{mode === "in" ? "Sign in" : "Create account"} · RarefyU Labs</title>
+</svelte:head>
 <main class="wrap">
   <a class="back" href="/">← RarefyU Labs</a>
   <h1 data-testid="signin-title">{mode === "in" ? "Sign in" : "Create account"}</h1>
   <p class="muted">For instructors and administrators. Students use their class code and do not need an account.</p>
   <form method="POST" action="/sign-in" use:enhance={enhanced}>
     <input type="hidden" name="mode" value={mode} />
-    <input type="hidden" name="next" value={safeNext(page.url.searchParams.get("next"))} />
+    <input type="hidden" name="next" value={safeNext(form?.next ?? page.url.searchParams.get("next"))} />
     {#if mode === "up"}
       <label>Name <input name="name" autocomplete="name" bind:value={name} data-testid="signin-name" /></label>
     {/if}

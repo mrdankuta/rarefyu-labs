@@ -20,11 +20,11 @@ export const actions: Actions = {
     const email = str("email").trim();
     const password = str("password");
     const signUp = str("mode") === "up";
-    // Never echo the password; the email is returned so the field stays filled.
-    const bad = (status: number, message: string) => fail(status, { message, email, mode: signUp ? "up" : "in" });
-    if (!email || email.length > 320 || !password || password.length > 1024) return bad(400, "Wrong email or password.");
     // `next` comes from the form's hidden field (copied from the page URL), same-site relative paths only.
     const next = safeNext(str("next") || url.searchParams.get("next"));
+    // Never echo the password; the email is returned so the field stays filled, and `next` (already vetted) so a retry without JS keeps it.
+    const bad = (status: number, message: string) => fail(status, { message, email, mode: signUp ? "up" : "in", next });
+    if (!email || email.length > 320 || !password || password.length > 1024) return bad(400, "Wrong email or password.");
 
     let res: Response;
     try {
