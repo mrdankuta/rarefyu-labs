@@ -3,7 +3,7 @@
   import DestroyWorkspace from "./DestroyWorkspace.svelte";
   import { ADMIN_CHANGED } from "$lib/admin-actions";
   import { fmtDuration, fmtExpiry, ownerLabel, type AdminRow } from "$lib/admin-table";
-  import { cpuMeter, createPoller, fetchDetail, fmtAgo, fmtBytes, fmtPercent, meter, submissionLabel, type AdminDetail } from "$lib/admin-detail";
+  import { cpuMeter, createPoller, detailDelay, fetchDetail, fmtAgo, fmtBytes, fmtPercent, meter, submissionLabel, type AdminDetail } from "$lib/admin-detail";
 
   // The workspace detail drawer (#75). It sits beside the table (a non-modal panel: the table keeps polling and stays
   // usable), moves focus in on open, closes on ESC or its button, and the table puts focus back on the row.
@@ -22,9 +22,11 @@
   const ended = $derived(!!w.endedAt || w.status === "destroyed");
   const id = $derived(row.id);
 
+  let minDelay = 0; // Retry-After from a 429: the next poll waits at least this long
   const poller = createPoller(async (signal) => {
     const r = await fetchDetail(id, signal);
-    if (r.kind === "ok") { detail = r.detail; error = null; missing = false; return "ok"; }
+    if (r.kind === "ok") { minDelay = 0; detail = r.detail; error = null; missing = false; return "ok"; }
+    if (r.kind === "limited") { minDelay = r.retryAfterSec * 1000; error = `Too many requests. Showing the last data; retrying in ${r.retryAfterSec} s.`; return "error"; }
     if (r.kind === "aborted") return "stop";
     if (r.kind === "signin") { sessionLost = "signin"; location.assign("/sign-in?next=%2Fadmin"); return "stop"; }
     if (r.kind === "forbidden") { sessionLost = "forbidden"; return "stop"; }
@@ -32,7 +34,7 @@
     if (r.kind !== "error") return "stop";
     error = `Could not refresh (${r.message}). Showing the last data; retrying.`;
     return "error";
-  });
+  }, (failures) => Math.max(detailDelay(failures), minDelay));
 
   onMount(() => {
     heading?.focus();

@@ -159,6 +159,13 @@ describe("fetchDetail", () => {
     expect((await fetchDetail("x", undefined, reply(404))).kind).toBe("missing");
     expect(await fetchDetail("x", undefined, reply(500))).toEqual({ kind: "error", message: "The server answered 500" });
   });
+  test("429 carries Retry-After seconds (bounded)", async () => {
+    const r429 = (ra: string | null) => (async () => new Response("{}", { status: 429, headers: ra === null ? {} : { "retry-after": ra } })) as unknown as typeof fetch;
+    expect(await fetchDetail("x", undefined, r429("30"))).toEqual({ kind: "limited", retryAfterSec: 30 });
+    expect(await fetchDetail("x", undefined, r429("99999"))).toEqual({ kind: "limited", retryAfterSec: 300 });
+    expect(await fetchDetail("x", undefined, r429(null))).toEqual({ kind: "limited", retryAfterSec: 30 });
+    expect(await fetchDetail("x", undefined, r429("abc"))).toEqual({ kind: "limited", retryAfterSec: 30 });
+  });
   test("encodes the id and sends no-store", async () => {
     let seen = "";
     let init: RequestInit | undefined;

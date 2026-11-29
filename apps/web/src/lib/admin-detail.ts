@@ -109,6 +109,7 @@ export function createPoller(run: (signal: AbortSignal) => Promise<FetchOutcome>
 export type DetailResult =
   | { kind: "ok"; detail: AdminDetail }
   | { kind: "missing" | "signin" | "forbidden" | "aborted" }
+  | { kind: "limited"; retryAfterSec: number }
   | { kind: "error"; message: string };
 
 /** GET /api/dash/workspaces/:id with the browser's cookie. Never throws; every outcome is a value the drawer can render. */
@@ -118,6 +119,7 @@ export async function fetchDetail(id: string, signal?: AbortSignal, f: typeof fe
     if (res.status === 401) return { kind: "signin" };
     if (res.status === 403) return { kind: "forbidden" };
     if (res.status === 404) return { kind: "missing" };
+    if (res.status === 429) { const s = Number(res.headers.get("retry-after")); return { kind: "limited", retryAfterSec: Number.isFinite(s) && s > 0 ? Math.min(300, Math.ceil(s)) : 30 }; }
     if (!res.ok) return { kind: "error", message: `The server answered ${res.status}` };
     return { kind: "ok", detail: (await res.json()) as AdminDetail };
   } catch (e) {
