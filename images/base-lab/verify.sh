@@ -59,5 +59,34 @@ try:
 except OSError:
     sys.exit(0)
 sys.exit(1)"'
+# --- EGRESS lockdown (spec #61) ---------------------------------------------------------------
+# Public DNS + HTTPS must always work. The blocked-destination checks only hold where
+# infra/egress-lockdown.sh is applied (the VPS), so they run only with EXPECT_EGRESS_LOCKDOWN=1:
+#   EXPECT_EGRESS_LOCKDOWN=1 RUNTIME=runsc images/base-lab/verify.sh
+# Each probe is a TCP connect with a 4s timeout; "blocked" = the connect does not succeed.
+echo "--- EGRESS"
+check "egress: public DNS resolves"    'getent hosts registry.npmjs.org >/dev/null || python3 -c "import socket;socket.getaddrinfo(\"registry.npmjs.org\",443)"'
+check "egress: public HTTPS (registry)" 'curl -fsS -m 10 -o /dev/null https://registry.npmjs.org/'
+check "egress: public HTTPS (git host)" 'curl -fsS -m 10 -o /dev/null https://github.com/'
+if [ "${EXPECT_EGRESS_LOCKDOWN:-0}" = 1 ]; then
+  PROBE='gw=$(python3 -c "
+import socket,struct
+for l in open(\"/proc/net/route\").readlines()[1:]:
+    f=l.split()
+    if f[1]==\"00000000\": print(socket.inet_ntoa(struct.pack(\"<L\",int(f[2],16)))); break"); '
+  PROBE+='blocked(){ ! timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }; '
+  check "egress: metadata 169.254.169.254:80 blocked" "$PROBE"'blocked 169.254.169.254 80'
+  check "egress: link-local 169.254.0.1:80 blocked"   "$PROBE"'blocked 169.254.0.1 80'
+  check "egress: docker gateway/host :80 blocked"     "$PROBE"'[ -n "$gw" ] && blocked "$gw" 80'
+  check "egress: docker gateway/host :22 blocked"     "$PROBE"'[ -n "$gw" ] && blocked "$gw" 22'
+  check "egress: host loopback via gateway (:3000) blocked" "$PROBE"'[ -n "$gw" ] && blocked "$gw" 3000'
+  check "egress: private 10.0.0.1:80 blocked"         "$PROBE"'blocked 10.0.0.1 80'
+  check "egress: private 192.168.0.1:80 blocked"      "$PROBE"'blocked 192.168.0.1 80'
+  check "egress: private 172.16.0.1:80 blocked"       "$PROBE"'blocked 172.16.0.1 80'
+  check "egress: CGNAT 100.64.0.1:80 blocked"         "$PROBE"'blocked 100.64.0.1 80'
+else
+  echo "SKIP  egress blocked-destination checks (set EXPECT_EGRESS_LOCKDOWN=1 where infra/egress-lockdown.sh is applied)"
+fi
+echo "--- end EGRESS"
 echo "failures: $fails"
 exit $fails

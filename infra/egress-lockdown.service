@@ -1,0 +1,22 @@
+# Re-applies the workspace egress lockdown at boot and whenever Docker (re)starts.
+#   install -m 0644 infra/egress-lockdown.service /etc/systemd/system/
+#   (edit ExecStart paths / Environment=RFY_POOLS if the repo is not in /opt/rarefyu-labs)
+#   systemctl daemon-reload && systemctl enable --now egress-lockdown.service
+# PartOf=docker.service makes a Docker restart restart this unit too, which re-runs the script after
+# Docker has rebuilt its own chains. The script is idempotent.
+[Unit]
+Description=Workspace network egress lockdown (spec #61)
+After=docker.service network-online.target
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Match the "default-address-pools" bases in /etc/docker/daemon.json
+Environment=RFY_POOLS=172.16.0.0/12 192.168.0.0/16
+ExecStart=/opt/rarefyu-labs/infra/egress-lockdown.sh
+ExecStop=/opt/rarefyu-labs/infra/egress-lockdown.sh --remove
+
+[Install]
+WantedBy=multi-user.target
