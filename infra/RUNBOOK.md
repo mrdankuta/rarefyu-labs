@@ -81,6 +81,10 @@ ADMIN_TOKEN=... API=https://labs.example.com bun scripts/seats.ts --list        
 - Set `SEATS_REQUIRED=1` once codes are out so nobody without one can start a workspace.
 - Wrong codes are throttled per IP (10/min). A class on one network is not limited by `MAX_WORKSPACES_PER_IP`; `MAX_WORKSPACES_GLOBAL` still applies.
 
+## 3c. Admin dashboard
+
+First admin, grant/revoke, break-glass recovery, Cloudflare settings, rate limits and the metadata-only rule: `docs/labs-platform/admin-dashboard.md`. Edge proof: `infra/check-caddy-admin.sh`; on the box, `sudo infra/preclass-check.sh` ("admin dashboard" section).
+
 ## 4. Backup
 
 - `/data/snapshots`: expiry snapshots (kept 7 days, then purged).

@@ -1,0 +1,94 @@
+# Admin dashboard: runbook (#70 / #74)
+
+For the operator. Companion to `vps-deploy-notes.md` ("Admin sign-in and the admin page (#71)") and `infra/RUNBOOK.md`. Every command runs on the VPS from the repo root; `DC` below means `docker compose --env-file .env -f infra/compose.yaml`.
+
+## 1. Add the first admin
+
+Admin = a signed-in account whose `role` is `admin`, OR whose email is in `ADMIN_EMAILS` **and marked verified**. Sign-up is closed by default (`ENABLE_SIGNUP` empty), so you create the account from the box.
+
+1. `.env`: `BETTER_AUTH_SECRET` (long random, `openssl rand -hex 32`), `BETTER_AUTH_URL=https://<your host>` (sets the cookie `Secure` flag), optionally `ADMIN_EMAILS=you@example.com` (comma list, exact match, no wildcards). Then `$DC up -d api`.
+2. Migrate the database once (idempotent, additive; back up first with `pg_dump`, see vps-deploy-notes):
+   ```sh
+   $DC exec api bun packages/auth/src/migrate.ts          # prints: applied 0001_auth_and_guided.sql ...
+   $DC exec postgres psql -U labs -c '\dt'                 # user, session, account, verification, organization, member, invitation
+   ```
+3. Create the admin (password from the environment, never argv; 10-128 chars):
+   ```sh
+   $DC exec -e ADMIN_PASSWORD='a-long-passphrase' api bun packages/auth/src/create-admin.ts you@example.com "Your Name"
+   # created admin you@example.com   (re-running promotes, verifies and RESETS the password)
+   ```
+   This sets `role=admin` and a verified email in one step: it is the vouching step.
+4. Allowlist only (you made the account some other way): nothing sends verification mail, so mark it verified by hand, or the allowlist is ignored:
+   ```sh
+   $DC exec postgres psql -U labs -c "UPDATE \"user\" SET \"emailVerified\" = true WHERE email = 'you@example.com';"
+   ```
+5. Sign in at `/sign-in`, open `/admin`. Run `sudo infra/preclass-check.sh`: the "admin dashboard" section must have no FAIL.
+
+## 2. Grant and revoke afterwards
+
+Role and verification are read from the database on every request (no cookie cache): a change applies on the very next request, no restart, no sign-out needed.
+
+```sh
+# grant (or just re-run create-admin.ts, which also sets a password)
+$DC exec postgres psql -U labs -c "UPDATE \"user\" SET role = 'admin', \"emailVerified\" = true WHERE email = 'person@example.com';"
+# revoke
+$DC exec postgres psql -U labs -c "UPDATE \"user\" SET role = 'user' WHERE email = 'person@example.com';"
+# list who is an admin
+$DC exec postgres psql -U labs -c "SELECT email, role, \"emailVerified\" FROM \"user\" WHERE role = 'admin';"
+```
+If the person is also in `ADMIN_EMAILS` (and verified), revoking the role is not enough: remove the email from `.env` and `$DC up -d api`, or set `"emailVerified" = false`. To cut one person off immediately you can also delete their rows in `session` (`DELETE FROM session WHERE "userId" = (SELECT id FROM "user" WHERE email = '...');`), though a revoked role already stops the next request.
+
+## 3. Break-glass: locked out
+
+Work from the box; nothing here needs an admin session.
+
+- **Wrong password / forgot it:** re-run `create-admin.ts` with the same email: it sets a new password (and re-asserts role and verified email).
+- **429 on sign-in** ("Too many requests"): failed sign-ins spend two buckets, per client IP (10 burst, 6/min) and per account email from any IP (20 burst, 12/min). The buckets are in API memory, so `$DC restart api` clears them (the buckets are the only thing reset; do it outside a live class if you can, since it briefly interrupts the API). A correct password is also refused while a bucket is empty, by design. Wait the `Retry-After` seconds if you can.
+- **No admin account at all:** `create-admin.ts` as above; it needs only shell access and `POSTGRES_URL`/`BETTER_AUTH_SECRET` from the container.
+- **Only scripts needed (kill switch, pause, seats, reconcile):** the operator token still works on `/api/admin/*`: `curl -H "Authorization: Bearer $ADMIN_TOKEN" -X POST https://<host>/api/admin/creation -H 'content-type: application/json' -d '{"paused":true}'`. It is **not** accepted by the dashboard (`/admin`, `/api/dash/*`): the dashboard is for people with accounts.
+- **Auth tables missing** (sign-in answers 503 `auth_unavailable`, `/admin` says unavailable): run the migration (section 1, step 2).
+- **Dashboard 429s while you click around:** see section 5; `$DC restart api` clears the buckets.
+
+## 4. Cloudflare
+
+- **SSL/TLS mode: Full (strict)** with a certificate on the origin (Caddy's automatic HTTPS does this). Never "Flexible": it would send the session cookie and the sign-in password over plain HTTP between Cloudflare and the box.
+- **No caching, no rewriting on `/admin*` and `/api/*`.** Add a Cache Rule: URI path starts with `/admin` or `/api/` or `/sign-in` -> *Bypass cache*. Turn off Rocket Loader, Auto Minify, Email Obfuscation and Mirage for these paths (a Configuration Rule), and add no Transform/Rewrite rule on them. The origin already answers `Cache-Control: no-store`, `Pragma: no-cache`, `CDN-Cache-Control: no-store` and `Cloudflare-CDN-Cache-Control: no-store` on all of them (the Caddyfile replaces whatever the upstream sent, `infra/check-caddy-admin.sh` proves it), so the Cache Rule is a second lock, not the only one.
+- **Real client IP:** Caddy trusts `CF-Connecting-IP` only from Cloudflare's published ranges (`infra/cloudflare-ips.caddy`, `refresh-cloudflare-ips.sh`). Keep the DNS record proxied (orange cloud) and the range list current: if a Cloudflare address is missing from the list, Caddy ignores its `CF-Connecting-IP` and every visitor behind that edge shares one rate-limit key (the Cloudflare address).
+- **Access policy (optional second gate).** You can put Cloudflare Access in front of `/admin*` (and `/sign-in`) so only your identity provider's users reach the page at all. Worth it if you run the lab publicly and want sign-in probing to stop at Cloudflare. The trade-offs: the dashboard's own `/api/dash/*` calls come from the same browser, so the Access policy must cover that path as well or the page loads and its data does not; it is a second login to maintain; and it does not replace the app's admin check (a bypassed or misconfigured Access policy must still end at a 401/403 from the API, which `preclass-check.sh` verifies). Never put Access on `/api/playgrounds`, `/ws/*` or `/preview/*`: students use those.
+
+## 5. Rate limits: where they live, and why not in Caddy
+
+The stock `caddy:2.11.9-alpine` image has **no `rate_limit` module** (it is a third-party plugin and the project pins the stock image). So the limit for admin routes lives **in the API**, as token buckets keyed by the real client IP (Caddy hands the API a trusted `X-Real-Client-IP`, #64) and, where there is a session, by account. It is verified *through* the Caddy config by `infra/check-caddy-admin.sh`, which runs real `caddy:2.11.9-alpine` in front of the real API. The Caddyfile contributes only a 1 MB request-body cap on these routes (a size limit, not a rate limit). Defaults (`RATE_<NAME>_BURST` / `RATE_<NAME>_PER_MIN` override them; 429 + `Retry-After`, never cached):
+
+| Route family | Bucket | Burst | Per min | Meant for |
+|---|---|---|---|---|
+| `/api/dash/*` signed-in admin | `DASH_ACCOUNT` per account | 120 | 180 | a person clicking around plus a 5 s poll of ~4 endpoints (~50/min, a page load ~10) never gets near it |
+| `/api/dash/*` signed-in admin | `DASH_IP` per IP | 240 | 240 | several admins on one office NAT |
+| `/api/dash/*` refused (401/403) | `DASH_FAIL` per IP | 20 | 10 | a stranger probing; a signed-in admin is never throttled by it |
+| `/api/admin/*` correct token | `ADMIN_OK` per IP, `ADMIN_ACTOR` for actor `token` | 300 / 600 | 300 / 600 | scripts |
+| `/api/admin/*` wrong token | `ADMIN_FAIL` per IP | 20 | 10 | token guessing; the correct token is checked first, so wrong guesses never lock the operator out |
+| `/api/auth/*` every call | `AUTH_REQ` per IP | 300 | 300 | ceiling for one school NAT |
+| failed sign-ins | `AUTH_FAIL` per IP / `AUTH_FAIL_ACCOUNT` per email | 10 / 20 | 6 / 12 | online password guessing (only failures spend) |
+
+State is per API process and lost on restart. The `/admin` page itself is served by the web container, which Caddy cannot limit either; but every render makes one call to `/api/dash/me`, which is limited (the web forwards the visitor's real IP for this), so page loads are bounded by the same buckets. Trade-off, as with sign-in: someone who sprays refused calls from a shared NAT can slow other anonymous visitors on that NAT, never a signed-in admin.
+
+## 6. What the dashboard shows, and does not
+
+It is **metadata only**. It shows: host overview (workspace count against the cap, creation paused or not, load, memory, disk, provisioning outcomes, seat counts), and per workspace the id, owner (anonymous owners as a truncated id), seat *label*, lesson, status, age, expiry, idle time, last activity, resource use, check attempts and outcomes, preview/agent activity, and the *redacted* agent audit tail.
+
+It **never** shows or returns: seat codes or class codes, model/seat keys, owner keys, session cookies, file contents, terminal content, agent conversations, or the source code of submissions. Any future content inspection must require a typed reason, be audited and notify the student (#70 story 40); it does not exist today.
+
+## 7. Who did it: the actor model
+
+- A signed-in admin acts as their own identity: `user:<user id>` (the account id, not the email).
+- A script that presents `ADMIN_TOKEN` acts as the distinct actor `token`. The dashboard never accepts the token, so human actions always carry a personal identity and automation is still attributable.
+- Instructor/teach actions record the signed-in user id as before.
+
+Where audit entries live: today the existing operator actions write `[audit]` lines to the API log (`$DC logs api | grep '\[audit\]'`) and the teach console keeps a bounded in-memory list.
+
+> **Coming with #76:** the durable admin audit log (storage, format, how to read it). Not described here on purpose; this section will be filled in when #76 lands.
+
+## 8. Checks
+
+- `sudo infra/preclass-check.sh`: read-only; the "admin dashboard" section checks `BETTER_AUTH_SECRET`, `ADMIN_EMAILS`, open sign-up (warns), `no-store` on `/admin` and `/api/dash/me` through Caddy, 401 without a session, and the auth migration.
+- `infra/check-caddy-admin.sh` (a dev machine with Docker and bun, not production): no-store on every admin path with a hostile upstream, cookies preserved, normal poll cadence all 200, a burst gets 429 + `Retry-After`, wrong tokens throttled, the grade route still 503.
