@@ -112,6 +112,24 @@ Anything the public internet allows (exfiltration to public hosts, abuse of allo
 ## Admin and request hardening (#59)
 
 - **Admin token**: `ADMIN_TOKEN` must be >= 24 chars and not the `.env.example` placeholder (anything starting `replace-with`). Otherwise `/api/admin/*` and the kill switch answer 503 `admin_disabled` and the API logs a warning at startup (never the token). Generate with `openssl rand -hex 32`.
-- **Origin checks**: POST/PUT/PATCH/DELETE and every websocket upgrade that carry a browser `Origin` (or `Sec-Fetch-Site: cross-site`) not matching the lab get 403 `bad_origin`. An Origin is accepted when its host equals the request `Host` (Caddy's `reverse_proxy` preserves Host, so the production same-origin setup needs no config), when both are loopback (local dev, vite proxy keeps Host), or when listed in `PUBLIC_ORIGINS` (comma list, e.g. `https://ailabs.rarefytech.com`). Requests with no Origin (curl, server-side, Playwright requests) and the admin bearer token are exempt. Set `PUBLIC_ORIGINS` only if the lab is reached under a Host that differs from the browser-visible origin (an extra proxy that rewrites Host).
+- **Origin checks**: POST/PUT/PATCH/DELETE and every websocket upgrade that carry a browser `Origin` (or `Sec-Fetch-Site: cross-site`) not matching the lab get 403 `bad_origin`. An Origin is accepted when its host equals the request `Host` (Caddy's `reverse_proxy` preserves Host, so the production same-origin setup needs no config), when both are loopback (local dev, vite proxy keeps Host), or when listed in `PUBLIC_ORIGINS` (comma list, e.g. `https://ailabs.rarefytech.com`). An Origin must be a bare `http(s)://host[:port]`: userinfo, paths, other schemes and trailing dots never match, and `PUBLIC_ORIGINS` entries that are wildcards or not bare origins are ignored. Verified through the repo Caddyfile (Caddy keeps the browser's Host, so same-origin passes and a foreign Origin or websocket upgrade gets 403). Requests with no Origin (curl, server-side, Playwright requests) and the admin bearer token are exempt. Set `PUBLIC_ORIGINS` only if the lab is reached under a Host that differs from the browser-visible origin (an extra proxy that rewrites Host).
 - **Readiness probes** never follow redirects. A 3xx answer counts as "ready" (a server is listening); its Location is never requested.
 - **Session ids** are minted by the server. A client-chosen `rfy_sid` is ignored and replaced; the `x-session-key` header is honoured only with `ENFORCE_OWNERSHIP=0` (dev/tests). Never set `ENFORCE_OWNERSHIP=0` in production.
+
+### Checking the existing `ADMIN_TOKEN` before you deploy #59 (without printing it)
+
+Tokens set before #59 may be short. Anything under 24 characters, or starting with `replace-with`, now leaves the admin
+routes disabled (503 `admin_disabled`), so check first. Run these on the box; they print a number, never the secret:
+
+```sh
+# length of the value the RUNNING api container actually has (must be >= 24)
+docker compose -f infra/compose.yaml exec -T api sh -c 'printf %s "$ADMIN_TOKEN" | wc -c'
+# 1 means it still starts with the placeholder, 0 is fine
+docker compose -f infra/compose.yaml exec -T api sh -c 'printf %s "$ADMIN_TOKEN" | grep -ci "^replace-with"'
+# same check on the .env file (a quoted value counts its quotes: subtract 2)
+grep '^ADMIN_TOKEN=' .env | cut -d= -f2- | tr -d '\n' | wc -c
+```
+
+If it is too short: put `ADMIN_TOKEN=$(openssl rand -hex 32)` (64 chars) in `.env`, `docker compose -f infra/compose.yaml up -d api`,
+and use the new value for `scripts/seats.ts` and the kill-switch curl. Nothing else depends on the old value, and a
+too-short token never locks anyone out of the lab itself, only out of the operator routes until it is replaced.
