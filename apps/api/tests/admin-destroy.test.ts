@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { app } from "../src/app";
+import { driver } from "../src/drivers";
 import { readAdminAudit, resetAdminAuditClock } from "../src/admin-audit";
 import { clearAdminWorkspaceCaches, setOwnerEmailResolver } from "../src/admin-workspaces";
 import { clearEnded, listEnded } from "../src/ended-workspaces";
@@ -144,6 +145,128 @@ describe("destroy semantics", () => {
     expect(readAdminAudit().entries[0]!.seatId).toBe(seat!.id);
     expect(raw).not.toContain("CANARYKEY");
     expect(raw).not.toContain(seat!.code);
+  });
+});
+
+describe("attack surface", () => {
+  test("simple cross-site requests (form / text/plain, hostile Origin, null, Sec-Fetch-Site) never destroy", async () => {
+    const rec = createPlayground({ ownerKey: "a::b" });
+    for (const ct of ["application/x-www-form-urlencoded", "text/plain", "multipart/form-data; boundary=x"]) {
+      for (const extra of [{ origin: "https://evil.example", host: "labs.example" }, { origin: "null" }, { "sec-fetch-site": "cross-site" }, { origin: "https://labs.example.evil.example", host: "labs.example" }]) {
+        const r = await app.request(`/api/dash/workspaces/${rec.id}/destroy`, { method: "POST", headers: { ...adminH, ...extra, "content-type": ct }, body: "x=1" });
+        expect(r.status).toBe(403);
+      }
+    }
+    expect(getPlayground(rec.id)!.status).not.toBe("destroyed");
+    expect(readAdminAudit().entries).toHaveLength(0);
+  });
+  test("other methods and verbs on the destroy and audit paths have no side effect; the audit file is never edited", async () => {
+    const rec = createPlayground({ ownerKey: "a::b" });
+    for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      const r = await app.request(`/api/dash/workspaces/${rec.id}/destroy`, { method, headers: adminH });
+      expect(r.status).not.toBe(200);
+    }
+    expect(getPlayground(rec.id)!.status).not.toBe("destroyed");
+    await destroy(rec.id);
+    const before = readFileSync(process.env.AUDIT_FILE!, "utf8");
+    for (const path of ["/api/dash/audit", "/api/dash/audit/x", "/api/dash/audit.jsonl"]) {
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        const r = await app.request(path, { method, headers: adminH, body: method === "DELETE" ? undefined : "{}" });
+        expect(r.status).not.toBe(200);
+      }
+    }
+    expect(readFileSync(process.env.AUDIT_FILE!, "utf8")).toBe(before);
+  });
+  test("odd ids: uppercase, traversal, encoded, injection, huge, trailing slash never destroy another workspace and are never audited", async () => {
+    const rec = createPlayground({ ownerKey: "a::b" });
+    const ids = [rec.id.toUpperCase(), "..", "%2e%2e", `${rec.id}%2f..`, "../" + rec.id, "' OR 1=1 --", '{"$ne":null}', "a\nb", "%0d%0a[audit] forged", "x".repeat(5000), encodeURIComponent("\u2028\u001b[31m"), `${rec.id}%00`, ""];
+    for (const id of ids) {
+      const r = await app.request(`/api/dash/workspaces/${id}/destroy`, { method: "POST", headers: adminH });
+      expect([404, 400]).toContain(r.status);
+    }
+    const slash = await app.request(`/api/dash/workspaces/${rec.id}/destroy/`, { method: "POST", headers: adminH });
+    const dbl = await app.request(`/api/dash//workspaces/${rec.id}/destroy`, { method: "POST", headers: adminH });
+    // whichever way these resolve, they are admin-guarded; at most they destroy the one named workspace
+    expect([200, 404]).toContain(slash.status);
+    expect([200, 401, 403, 404]).toContain(dbl.status);
+    const entries = readAdminAudit().entries;
+    for (const e of entries) expect(e.workspaceId).toBe(rec.id);
+    expect(entries.length).toBeLessThanOrEqual(2);
+  });
+  test("a body on destroy is ignored: no field can set the actor", async () => {
+    const rec = createPlayground({ ownerKey: "a::b" });
+    const r = await app.request(`/api/dash/workspaces/${rec.id}/destroy`, { method: "POST", headers: { ...adminH, "content-type": "application/json" }, body: JSON.stringify({ actor: "token", actorEmail: "ceo@x.co", detail: { reason: "x" }, result: "forged" }) });
+    expect(r.status).toBe(200);
+    const e = readAdminAudit().entries[0]!;
+    expect(e.actor).toBe("user:adm1");
+    expect(e.actorEmail).toBe("boss@x.co");
+    expect(e.detail).toEqual({ result: "destroyed" });
+  });
+  test("ENDED-workspace store and audit tail teach a non-admin nothing: audit is session-admin only", async () => {
+    const rec = createPlayground({ ownerKey: "a::b" });
+    await destroy(rec.id);
+    for (const h of [{}, memberH, ADMIN_AUTH]) {
+      const r = await app.request("/api/dash/audit", { headers: h });
+      expect([401, 403]).toContain(r.status);
+      expect(await r.text()).not.toContain(rec.id);
+    }
+  });
+});
+
+describe("destroy against a seat's live session and a half-built workspace", () => {
+  const claim = (code: string) => app.request("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seatCode: code }) });
+  test("destroying an ACTIVE seat's workspace frees the seat: the next claim gets a fresh workspace, not a ghost", async () => {
+    const [seat] = await addSeats([{ label: "Ada", key: "sk-live-CANARYKEY-123456" }]);
+    const first = await (await claim(seat!.code)).json();
+    expect((await destroy(first.id)).status).toBe(200);
+    const again = await claim(seat!.code);
+    expect(again.status).toBe(201);
+    const second = await again.json();
+    expect(second.id).not.toBe(first.id);
+    expect(second.resumed).toBeUndefined();
+    expect(getPlayground(first.id)!.status).toBe("destroyed");
+    await driver.destroy(second.id);
+  });
+  test("destroyed while still being provisioned: the claim is refused, the late container is removed, nothing is left running", async () => {
+    const real = driver.injectCredentials.bind(driver);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let started!: () => void;
+    const began = new Promise<void>((r) => (started = r));
+    (driver as any).injectCredentials = async (...a: Parameters<typeof real>) => { started(); await gate; return real(...a); };
+    try {
+      const [seat] = await addSeats([{ label: "Ada", key: "sk-live-CANARYKEY-123456" }]);
+      const pending = claim(seat!.code);
+      await began;
+      const rec = [...(await import("../src/playgrounds")).getAllPlaygroundIds()].map((i) => getPlayground(i)!).find((p) => p.seatId === seat!.id)!;
+      expect((await destroy(rec.id)).status).toBe(200);
+      release();
+      const r = await pending;
+      expect(r.status).toBe(409);
+      expect((await r.json()).code).toBe("workspace_removed");
+      await expect(driver.listFiles(rec.id)).rejects.toThrow();
+    } finally {
+      (driver as any).injectCredentials = real;
+    }
+  });
+});
+
+describe("audit failure vs the action", () => {
+  test("session-admin destroy is audit-first: if the audit cannot be written, 500 and NOTHING is destroyed", async () => {
+    const rec = createPlayground({ ownerKey: "a::b" });
+    process.env.AUDIT_FILE = "/proc/nope/admin-audit.jsonl";
+    const r = await destroy(rec.id);
+    expect(r.status).toBe(500);
+    expect((await r.json()).code).toBe("audit_unavailable");
+    expect(getPlayground(rec.id)!.status).not.toBe("destroyed");
+    expect(listEnded().length).toBe(0);
+  });
+  test("the operator token's kill switch is never blocked by a full or unwritable audit volume", async () => {
+    const rec = createPlayground({ ownerKey: "a::b" });
+    process.env.AUDIT_FILE = "/proc/nope/admin-audit.jsonl";
+    const r = await app.request("/api/playgrounds", { method: "DELETE", headers: ADMIN_AUTH });
+    expect(r.status).toBe(200);
+    expect(getPlayground(rec.id)!.status).toBe("destroyed");
   });
 });
 

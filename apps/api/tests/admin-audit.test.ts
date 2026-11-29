@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAdminAudit, recordAdminAction, resetAdminAuditClock } from "../src/admin-audit";
@@ -151,5 +151,44 @@ describe("admin audit store", () => {
     process.env.AUDIT_FILE = "/proc/nope/admin-audit.jsonl";
     expect(recordAdminAction(admin, "destroy", { workspaceId: "w1" })).toBe(false);
     expect(existsSync("/proc/nope")).toBe(false);
+  });
+
+  test("control characters, ANSI escapes, C1 and unicode line separators never reach the process log or the file as raw bytes", () => {
+    const logs: string[] = [];
+    const orig = console.log;
+    console.log = (...a: unknown[]) => { logs.push(a.join(" ")); };
+    try {
+      recordAdminAction({ id: "user:\u001b[31mx\u0085y", email: "a\u2028b@x.co" }, "de\u001bstroy", { workspaceId: "w\u0007\r\n1", seatId: "s\u009b2" }, { result: "a\u2029b\u001b[0m\u0000" });
+    } finally { console.log = orig; }
+    // eslint-disable-next-line no-control-regex
+    const bad = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+    expect(logs.length).toBeGreaterThan(0);
+    for (const l of logs) expect(bad.test(l)).toBe(false);
+    const raw = readFileSync(f(), "utf8");
+    expect(raw.split("\n").filter(Boolean)).toHaveLength(1);
+    expect(/[\u0085\u2028\u2029]/.test(raw)).toBe(false);
+    expect(bad.test(JSON.stringify(readAdminAudit().entries[0]))).toBe(false);
+  });
+
+  test("ids stay ordered after a restart even when the clock is behind the last entry", () => {
+    const future = Date.now() + 3_600_000;
+    appendFileSync(f(), `${JSON.stringify({ id: `${String(future).padStart(13, "0")}-000007`, at: new Date(future).toISOString(), actor: "token", action: "kill-switch", detail: {} })}\n`);
+    resetAdminAuditClock(); // new process, clock an hour behind
+    recordAdminAction(admin, "destroy", { workspaceId: "w1" });
+    recordAdminAction(admin, "destroy", { workspaceId: "w2" });
+    const e = readAdminAudit().entries;
+    expect(e.map((x) => x.workspaceId ?? x.action)).toEqual(["w2", "w1", "kill-switch"]);
+    expect(e[0]!.id > e[1]!.id && e[1]!.id > e[2]!.id).toBe(true);
+  });
+
+  test("a rotation that fails (read-only directory) still appends: the entry is never lost, growth is the lesser evil", () => {
+    process.env.AUDIT_MAX_MB = "0.00005";
+    for (let i = 0; i < 6; i++) recordAdminAction(admin, "destroy", { workspaceId: `w${i}` });
+    // make the rename impossible: the keep-limit target is a non-empty directory
+    process.env.AUDIT_KEEP_FILES = "2";
+    rmSync(`${f()}.1`, { force: true });
+    require("node:fs").mkdirSync(`${f()}.1/sub`, { recursive: true });
+    expect(recordAdminAction(admin, "destroy", { workspaceId: "after" })).toBe(true);
+    expect(readAdminAudit().entries[0]!.workspaceId).toBe("after");
   });
 });

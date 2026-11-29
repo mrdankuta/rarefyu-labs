@@ -61,7 +61,10 @@ const maxBytes = () => {
 const keepFiles = () => intEnv("AUDIT_KEEP_FILES", DEFAULT_KEEP_FILES, 1, 50);
 
 const clip = (v: unknown, n: number): string => { const s = String(v ?? ""); return s.length > n ? `${s.slice(0, n)}…` : s; };
-const oneLine = (s: string) => s.replace(/[\r\n\u2028\u2029]+/g, " ");
+// Every control character (C0, DEL, C1 incl. NEL and CSI), the Unicode line/paragraph separators: one line, and no terminal
+// escape sequence can ride from an audited string into the process log or an operator's `tail`.
+// eslint-disable-next-line no-control-regex
+const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ");
 
 /** Keep only allowlisted keys with short scalar values. */
 export function cleanDetail(d: unknown): AuditDetail {
@@ -77,8 +80,19 @@ export function cleanDetail(d: unknown): AuditDetail {
 
 let lastMs = 0;
 let counter = 0;
+let seededFor: string | null = null;
+/** After a restart the clock may be behind the newest entry on disk (NTP step, VM restore): resume from it so ids stay ordered. */
+function seedFromDisk(): void {
+  const p = file();
+  if (seededFor === p) return;
+  seededFor = p;
+  const newest = readAdminAudit({ limit: 1 }).entries[0];
+  const m = newest && /^(\d{13})-(\d{6})$/.exec(newest.id);
+  if (m && Number(m[1]) >= lastMs) { lastMs = Number(m[1]); counter = Number(m[2]); }
+}
 function nextId(): { id: string; at: string } {
-  const ms = Math.max(Date.now(), lastMs); // never goes backwards inside one process
+  seedFromDisk();
+  const ms = Math.max(Date.now(), lastMs); // never goes backwards, inside one process or across restarts
   counter = ms === lastMs ? counter + 1 : 0;
   lastMs = ms;
   return { id: `${String(ms).padStart(13, "0")}-${String(counter).padStart(6, "0")}`, at: new Date(ms).toISOString() };
@@ -136,7 +150,10 @@ export function recordAdminAction(actor: AuditActor, action: string, target: Aud
     const path = file();
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     let size = existsSync(path) ? statSync(path).size : 0;
-    if (size >= maxBytes()) { rotate(); size = 0; }
+    if (size >= maxBytes()) {
+      // A rotation that cannot happen (permissions, a stuck rename) must not cost the entry: keep appending and say so.
+      try { rotate(); size = 0; } catch (e) { console.error(`[audit] rotation failed (${(e as Error).message}); appending to the current file`); }
+    }
     const line = `${size > 0 && endsMidLine(path, size) ? "\n" : ""}${JSON.stringify(entry)}\n`;
     const fd = openSync(path, "a", 0o600);
     try {
@@ -203,4 +220,4 @@ export function readAdminAudit(opts: { limit?: number; before?: string | null } 
 }
 
 /** Test seam: forget the in-process id counter. */
-export function resetAdminAuditClock() { lastMs = 0; counter = 0; }
+export function resetAdminAuditClock() { lastMs = 0; counter = 0; seededFor = null; }

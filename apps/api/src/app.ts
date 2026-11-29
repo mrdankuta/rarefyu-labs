@@ -450,15 +450,25 @@ app.post("/api/playgrounds", async (c) => {
     auditEvent(who.userId ? `user:${who.userId}` : "student", "create", rec.id, rec.mode);
   } catch (err) {
     // No orphan records: failed provisioning releases the quota slot.
+    const removed = rec.status === "destroyed";
     destroyPlayground(rec.id);
     // The seat was revoked/expired while this workspace was being built (which tore it down under us): say so.
     if (rec.endedReason) return seatEndedOnClaim(c, rec.endedReason);
+    if (removed) {
+      await driver.destroy(rec.id).catch(() => {});
+      return c.json({ error: "this workspace was removed by an administrator while it was starting; start a new one", code: "workspace_removed" }, 409);
+    }
     return c.json({ error: `exec provisioning failed: ${(err as Error).message}` }, 500 as 500);
   }
   if (rec.status === "destroyed" && rec.endedReason) {
     // Revoked/expired right as provisioning finished: the key may have landed after the teardown. Remove it again.
     await driver.destroy(rec.id).catch(() => {});
     return seatEndedOnClaim(c, rec.endedReason);
+  }
+  if (rec.status === "destroyed") {
+    // An administrator destroyed it while it was being built: the container that just finished must not outlive the record.
+    await driver.destroy(rec.id).catch(() => {});
+    return c.json({ error: "this workspace was removed by an administrator while it was starting; start a new one", code: "workspace_removed" }, 409);
   }
   void runLifecycle(); // opportunistic lifecycle pass on each create
   return c.json(publicRec(rec as unknown as Record<string, unknown>), 201);
@@ -1013,15 +1023,22 @@ export const auditActorOf = (g: { user: { id: string; email?: string | null } })
  * Destroy a workspace (#76). Session-admin only (the /api/dash guard above; the token is refused), state-changing so the
  * Origin/CSRF rule applies with no exemption. Idempotent: an already ended workspace answers 200 {already:true}. An id
  * this API never held answers 404 (admins can list every id, so that reveals nothing). Every real or repeated destroy is
- * audited with the admin's identity; a 404 is not (nothing happened).
+ * audited with the admin's identity BEFORE it takes effect (audit failure = 500, nothing destroyed); a 404 is not audited.
  */
 app.post(`${DASHBOARD_API_PREFIX}workspaces/:id/destroy`, async (c) => {
   const g = adminOf(c);
   const id = c.req.param("id");
-  const result = await adminDestroyWorkspace(id);
-  if (result === "unknown") return c.json({ error: "no such workspace", code: "not_found" }, 404);
-  const audited = recordAdminAction(auditActorOf(g), "destroy", { workspaceId: id, seatId: getPlayground(id)?.seatId }, { result });
-  return c.json({ ok: true, already: result === "already", audited });
+  // Audit FIRST, then act, with no await in between (so two admins racing see exactly one "destroyed" and one "already"):
+  // for a destructive admin action the record must exist before the effect. If the audit cannot be written (disk full,
+  // volume gone) nothing is destroyed and the admin is told; the operator-token kill switch does not take this path and is
+  // never blocked by the audit volume.
+  const rec = getPlayground(id);
+  if (!rec) return c.json({ error: "no such workspace", code: "not_found" }, 404);
+  const result = rec.status === "destroyed" ? "already" : "destroyed";
+  if (!recordAdminAction(auditActorOf(g), "destroy", { workspaceId: id, seatId: rec.seatId }, { result }))
+    return c.json({ error: "the audit log could not be written, so nothing was destroyed", code: "audit_unavailable" }, 500);
+  await adminDestroyWorkspace(id);
+  return c.json({ ok: true, already: result === "already", audited: true });
 });
 
 /** The admin audit log, newest first, allowlisted fields, bounded pages (?limit=1-200&before=<next>). */

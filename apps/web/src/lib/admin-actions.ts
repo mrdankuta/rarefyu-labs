@@ -22,6 +22,7 @@ export async function destroyWorkspace(id: string, f: typeof fetch = fetch): Pro
   }
   if (res.status === 401) return { ok: false, kind: "signin", message: "Your session ended. Sign in again." };
   if (res.status === 403) return { ok: false, kind: "forbidden", message: "Refused (403). This account may no longer be an administrator, or the page was opened from another site." };
+  if (res.status === 500 && (await res.json().catch(() => ({})) as { code?: string }).code === "audit_unavailable") return { ok: false, kind: "server", message: "The audit log could not be written, so nothing was destroyed. Check disk space on the data volume." };
   if (res.status === 404) return { ok: false, kind: "missing", message: "This server has no record of that workspace (it may have been cleared by an API restart)." };
   if (res.status === 429) {
     const s = Number(res.headers.get("retry-after"));
