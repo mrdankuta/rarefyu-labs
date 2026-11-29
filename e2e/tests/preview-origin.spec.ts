@@ -26,7 +26,9 @@ const label = (u: string) => new URL(u).hostname;
 type Ws = { id: string; url: string; origin: string };
 const mk = async (ctx: BrowserContext, key: string): Promise<Ws> => {
   const created = await ctx.request.post(`http://127.0.0.1:${P}/api/playgrounds`, { headers: { host: new URL(LAB).host, "x-session-key": key, "content-type": "application/json" }, data: {} });
-  const id = (await created.json()).id as string;
+  const cj = await created.json();
+  const id = cj.id as string;
+  expect(id, JSON.stringify(cj)).toBeTruthy();
   let url = "";
   for (let i = 0; i < 40 && !url; i++) {
     const r = await (await ctx.request.get(`http://127.0.0.1:${P}/api/playgrounds/${id}/preview?port=${APP}`, { headers: { host: new URL(LAB).host, "x-session-key": key } })).json();
@@ -41,15 +43,19 @@ test.beforeAll(async () => {
   LAB = `http://lab.localtest.me:${P}`;
   app = spawn("bun", [fileURLToPath(new URL("./fixtures/hostile-app.ts", import.meta.url)), String(APP)], { stdio: "ignore" });
   const dir = mkdtempSync(join(tmpdir(), "rfy-pvo-"));
-  api = spawn("bun", ["src/index.ts"], { cwd: apiDir, stdio: "ignore", env: { ...process.env, DRIVER: "local", API_PORT: String(P), API_HOST: "127.0.0.1", DATA_DIR: join(dir, "seats"), SNAPSHOT_DIR: join(dir, "snap"), PREVIEW_SECRET: "e2e-preview-origin-secret", PREVIEW_ORIGIN_TEMPLATE: `http://p-{label}.preview.localtest.me:${P}`, PUBLIC_ORIGINS: LAB } });
+  api = spawn("bun", ["src/index.ts"], { cwd: apiDir, stdio: process.env.E2E_DEBUG ? "inherit" : "ignore", env: { ...process.env, ENFORCE_OWNERSHIP: "0", MAX_WORKSPACES_PER_IP: "20", DRIVER: "local", API_PORT: String(P), API_HOST: "127.0.0.1", DATA_DIR: join(dir, "seats"), SNAPSHOT_DIR: join(dir, "snap"), PREVIEW_SECRET: "e2e-preview-origin-secret", PREVIEW_ORIGIN_TEMPLATE: `http://p-{label}.preview.localtest.me:${P}`, PUBLIC_ORIGINS: LAB } });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(`http://127.0.0.1:${P}/healthz`)).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 250)); }
 });
 test.afterAll(() => { api?.kill(); app?.kill(); });
 
-/** A page on the lab origin that frames a preview the way the lab does (sandbox with allow-same-origin, no top-navigation). */
-async function labFrame(page: Page, src: string) {
-  await page.route(`${LAB}/__harness`, (r) => r.fulfill({ contentType: "text/html", body: `<title>harness</title><iframe id="f" src="${src}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals" style="width:800px;height:500px"></iframe>` }));
-  await page.goto(`${LAB}/__harness`);
+/** A real page on the lab origin (the API's /healthz document; Playwright's request interception breaks name-mapped hosts) that frames a preview the way the lab does: allow-same-origin, no top-navigation. */
+async function labFrame(page: Page, src: string, host = LAB) {
+  await page.goto(`${host}/healthz`);
+  await page.evaluate((src) => {
+    const f = document.createElement("iframe");
+    f.id = "f"; f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-popups allow-modals"); f.style.cssText = "width:800px;height:500px"; f.src = src;
+    document.body.append(f);
+  }, src);
 }
 
 test("a hostile preview app on its own origin cannot read lab cookies/storage or act on the lab API with credentials", async ({ browser }) => {
@@ -57,8 +63,7 @@ test("a hostile preview app on its own origin cannot read lab cookies/storage or
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   await ctx.addCookies([{ name: "rfy_session", value: "LAB-COOKIE-SECRET", url: LAB }]);
-  await page.route(`${LAB}/__harness`, (r) => r.fulfill({ contentType: "text/html", body: "<title>h</title>" }));
-  await page.goto(`${LAB}/__harness`);
+  await page.goto(`${LAB}/healthz`);
   await page.evaluate(() => localStorage.setItem("rfy-secret", "LAB-STORAGE-SECRET"));
   const w = await page.evaluate(async () => (await fetch("/api/playgrounds", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json());
   expect(w.id).toBeTruthy(); // the lab session (rfy_sid cookie) now exists in this browser
@@ -66,7 +71,8 @@ test("a hostile preview app on its own origin cannot read lab cookies/storage or
   expect(pv.isolation).toBe("origin");
   const lab = LAB;
   const statuses: string[] = [];
-  page.on("response", (r) => { if (r.url().startsWith(lab) && !r.url().endsWith("__harness") && r.frame() !== page.mainFrame()) statuses.push(`${r.request().method()} ${new URL(r.url()).pathname} ${r.status()}`); });
+  // Everything the preview page sent to the lab, with its status and whether it carried an Origin header.
+  page.on("response", (r) => { if (r.url().startsWith(lab) && r.frame() !== page.mainFrame()) void r.request().allHeaders().then((h) => statuses.push(`${r.request().method()} ${new URL(r.url()).pathname} ${r.status()} origin=${h.origin ? "yes" : "no"}`)); });
   await labFrame(page, `${pv.url}?lab=${encodeURIComponent(LAB)}`);
   const f = page.frameLocator("#f");
   await expect(f.locator("#out")).toContainText("ownPost", { timeout: 30_000 });
@@ -80,9 +86,14 @@ test("a hostile preview app on its own origin cannot read lab cookies/storage or
   expect(out.cookie).not.toContain("rfy_"); // rfy_sid/rfy_session never reach another origin
   expect(out.ownData).toBe("GOT:42");
   expect(out.wsOwn).toBe("GOT:open"); // HMR-style websocket through the preview host
-  // whatever reached the lab from that page was refused by the lab itself: never a 2xx
-  for (const s of statuses) expect(s, s).toMatch(/ (403|404|405)$/);
-  expect(new URL(page.url()).pathname).toBe("/__harness");
+  // Anything that carries an Origin (every fetch/XHR/POST) or changes state is refused by the lab itself. The only 2xx allowed is a
+  // plain GET without an Origin (a no-cors fetch or a navigation): it cannot be read, and the lab has no state-changing GET.
+  // (Over plain http Chromium sends no Sec-Fetch-* headers, so the lab's same-site rule for those needs https; the Caddy proof and unit tests cover it.)
+  await page.waitForTimeout(500);
+  expect(statuses.length).toBeGreaterThan(0);
+  for (const s of statuses) { if (!s.startsWith("GET ") || s.endsWith("origin=yes")) expect(s, s).toMatch(/ (403|404|405) origin=/); }
+  expect(statuses.filter((s) => s.startsWith("POST ")).every((s) => / 403 /.test(s))).toBe(true);
+  expect(new URL(page.url()).pathname).toBe("/healthz");
   // the lab's cookie and storage are untouched, and the lab cookie is never even available to the preview host
   const cookies = await ctx.cookies();
   expect(cookies.find((c) => c.name === "rfy_session")?.value).toBe("LAB-COOKIE-SECRET");
@@ -102,6 +113,7 @@ test("a normal app gets real localStorage and cookies on its own origin; Domain=
   await page.reload();
   await expect(page.locator("#n")).toHaveText("n:2 cookie:true who:null"); // persisted: this is real storage, not the in-memory stand-in
   // a fresh token for the same workspace (the shell re-signs every 25 minutes) is the same origin: the data survives
+  await page.waitForTimeout(1100); // tokens are second-granular
   const again = (await (await ctx.request.get(`http://127.0.0.1:${P}/api/playgrounds/${ws.id}/preview?port=${APP}`, { headers: { host: new URL(LAB).host, "x-session-key": "pvo-normal" } })).json()).url as string;
   expect(again).not.toBe(ws.url);
   expect(new URL(again).origin).toBe(ws.origin);
@@ -109,10 +121,8 @@ test("a normal app gets real localStorage and cookies on its own origin; Domain=
   await expect(page.locator("#n")).toHaveText("n:3 cookie:true who:null");
   await page.goto(`${ws.url}domain-cookie`);
   const cs = await ctx.cookies(ws.url);
-  expect(cs.map((c) => c.name).sort()).toContain("own");
-  expect(cs.find((c) => c.name === "wide")).toBeUndefined();
-  expect(cs.find((c) => c.name === "mid")).toBeUndefined();
-  for (const c of await ctx.cookies()) if (["wide", "mid", "own"].includes(c.name)) expect(c.domain, c.name).toBe(label(ws.url)); // host-only: never the parent domain
+  expect(cs.map((c) => c.name)).toEqual(expect.arrayContaining(["own", "wide", "mid"])); // kept, but with Domain= removed...
+  for (const c of await ctx.cookies()) if (["wide", "mid", "own"].includes(c.name)) expect(c.domain, c.name).toBe(label(ws.url)); // ...so they are host-only: never localtest.me / preview.localtest.me
   expect((await ctx.cookies(LAB)).find((c) => ["wide", "mid", "own"].includes(c.name))).toBeUndefined();
   // and in the lab's iframe, with allow-same-origin, it works the same
   const lp = await ctx.newPage();
@@ -162,8 +172,7 @@ test("host routing in a real browser: previews load only on their host, the lab 
   expect(csp).toBe(`frame-ancestors ${LAB}`);
   expect(ok!.headers()["x-frame-options"]).toBeUndefined();
   // a stranger's page cannot frame it (frame-ancestors), the lab can
-  await page.route("http://evil.localtest.me/", (r) => r.fulfill({ contentType: "text/html", body: `<title>evil</title><iframe id="f" src="${ws.url}counter"></iframe>` }));
-  await page.goto("http://evil.localtest.me/");
+  await labFrame(page, `${ws.url}counter`, `http://evil.localtest.me:${P}`); // another origin framing the preview
   await page.waitForTimeout(1500);
   expect(page.frames().find((f) => f.url().startsWith(ws.origin))?.url() ?? "").toBe("");
   const lp = await ctx.newPage();

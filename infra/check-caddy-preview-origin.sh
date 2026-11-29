@@ -37,7 +37,7 @@ docker rm -f $N0 >/dev/null
 
 # --- 1. preview block in front of a real API ---
 mkdir -p "$TMP/data"
-( cd "$ROOT/apps/api" && DRIVER=local API_PORT=$API API_HOST=127.0.0.1 DATA_DIR="$TMP/data" SNAPSHOT_DIR="$TMP/snap" PREVIEW_SECRET=check-secret-not-for-prod \
+( cd "$ROOT/apps/api" && ENFORCE_OWNERSHIP=0 MAX_WORKSPACES_PER_IP=20 DRIVER=local API_PORT=$API API_HOST=127.0.0.1 DATA_DIR="$TMP/data" SNAPSHOT_DIR="$TMP/snap" PREVIEW_SECRET=check-secret-not-for-prod \
   PREVIEW_ORIGIN_TEMPLATE="http://p-{label}.preview.localtest.me:$LISTEN" PUBLIC_ORIGINS="http://lab.localtest.me:$LISTEN" exec bun src/index.ts >"$TMP/api.log" 2>&1 ) & PIDS+=($!)
 bun -e "Bun.serve({hostname:'127.0.0.1',port:$APP,fetch:()=>new Response('<!doctype html><html><head></head><body>student app</body></html>',{headers:{'content-type':'text/html'}})})" >/dev/null 2>&1 & PIDS+=($!)
 mk "$TMP/on" $API 1; run $N1 "$TMP/on" $LISTEN

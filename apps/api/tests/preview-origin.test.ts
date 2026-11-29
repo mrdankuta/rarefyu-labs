@@ -154,6 +154,7 @@ describe("per-workspace separate origin", () => {
     }
     // a same-site subresource request with no Origin (no-cors img/script from the preview page) is refused too
     expect((await req("lab.example.com", "/api/config", { headers: { "sec-fetch-site": "same-site", "sec-fetch-mode": "no-cors" } })).status).toBe(403);
+    expect((await req("lab.example.com", "/api/config", { headers: { "sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors" } })).status).toBe(403);
     // ...but a same-site top-level navigation (a link) and the lab's own requests are fine
     expect((await req("lab.example.com", "/api/config", { headers: { "sec-fetch-site": "same-site", "sec-fetch-mode": "navigate" } })).status).toBe(200);
     expect((await req("lab.example.com", "/api/config", { headers: { origin: LAB, "sec-fetch-site": "same-origin" } })).status).toBe(200);

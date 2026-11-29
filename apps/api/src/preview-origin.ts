@@ -85,8 +85,8 @@ const IS_PREVIEW_PATH = /^\/preview(\/|$)/;
  * Host-based routing for every request (HTTP and websocket upgrade). Returns the refusal, or null to carry on.
  *  - preview host, not /preview/...  -> 404 (the preview host serves nothing of the lab)
  *  - other host, /preview/...        -> 404 (the lab host serves no previews in this mode)
- *  - lab host, request made BY a preview page (its Origin is a preview origin; or a same-site sub-resource request that
- *    is not the lab's own) -> 403. Matters when the preview origin shares a registrable domain with the lab: SameSite=Lax
+ *  - lab host, request made BY a preview page (its Origin is a preview origin; or a same-site / cross-site sub-resource
+ *    request, i.e. not a navigation, that is not the lab's own) -> 403. Matters when the preview origin shares a registrable domain with the lab: SameSite=Lax
  *    cookies would otherwise ride along on a no-cors / GET fetch from the student's page.
  */
 export function routeByHost(req: Request, cfg: PreviewOriginConfig | null = previewOriginConfig()): Response | null {
@@ -102,7 +102,7 @@ export function routeByHost(req: Request, cfg: PreviewOriginConfig | null = prev
     try { if (cfg.classify(new URL(origin).host) !== null) return REFUSED(); } catch { /* unparseable origins are handled by the strict check */ }
   }
   const site = req.headers.get("sec-fetch-site")?.toLowerCase();
-  if (site === "same-site" && req.headers.get("sec-fetch-mode")?.toLowerCase() !== "navigate") {
+  if ((site === "same-site" || site === "cross-site") && req.headers.get("sec-fetch-mode")?.toLowerCase() !== "navigate") {
     if (!(origin && originAllowed({ origin, host, secFetchSite: "same-origin" }))) return REFUSED();
   }
   return null;
