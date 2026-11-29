@@ -78,14 +78,32 @@ State is per API process and lost on restart. The `/admin` page itself is served
 
 ## 6. What the dashboard shows, and does not
 
-The rule is **metadata only**: the admin surfaces describe the lab (who/what/when/how much), never what a student wrote or said. What the API returns **today** (check it against the code, not this paragraph, once #72-#77 land):
+The rule is **metadata only**: the admin surfaces describe the lab (who/what/when/how much), never what a student wrote or said. What the API returns:
 
-- `GET /api/dash/me` (session only): `id`, `email`, `role`, `via` of the signed-in admin. Nothing else exists under `/api/dash/*` yet.
+- `GET /api/dash/me` (session only): `id`, `email`, `role`, `via` of the signed-in admin.
+- `GET /api/dash/workspaces` (session only): paginated, filterable table of active and recently ended workspaces (allowlisted projection: status, owner email or HMAC ref, seat id/label, lesson/lab ids, timestamps/durations, preview/agent activity signals).
+- `GET /api/dash/workspaces/:id` (session only): the same allowlisted workspace projection plus on-demand live container stats, heartbeat age, preview last-seen state, recent check/submission metadata, and the redacted agent audit tail (see section 6a).
+- `POST /api/dash/workspaces/:id/destroy` (session only, audited first): destroys a workspace and removes its files without taking a snapshot (see section 7a).
+- `GET /api/dash/audit` (session only): newest-first paged view of the durable admin audit log (see section 7a).
 - `GET /api/admin/workspaces` (operator token): host disk (free/total bytes and percent, thresholds), the per-workspace quota, and per live workspace `id`, `status`, `track`, `createdAt`, `expiresAt`, measured `usedMb`, `measuredAt`, `over`, `hardBreached`, `softMb`. No owner, no seat, no files.
 - `GET /api/admin/seats` (operator token): per seat `id`, a **masked** `code` (`ab••-••••`), `label`, `createdAt`, `expiresAt`, `revokedAt`, `status`, `batch`, `workspaceId`. Model/seat keys are never returned.
 - The one place a full class code leaves the API is the `201` answer of `POST /api/admin/seats`, once, to the operator who just issued it.
 
-It **never** returns: model/seat keys, owner keys, session cookies or password hashes, file contents, terminal content, agent conversations, or the source of submissions. The dashboard tickets (#72-#77) add the host overview, the per-workspace table and the redacted agent audit tail under this same rule. Any future content inspection must require a typed reason, be audited and notify the student (#70 story 40); it does not exist today.
+It **never** returns: model/seat keys, owner keys, rotated session ids, preview tokens, session cookies or password hashes, file contents, terminal content, check hints or grade logs, agent conversations, or the source of submissions. Any future content inspection must require a typed reason, be audited and notify the student (#70 story 40); it does not exist today.
+
+## 6a. Workspace detail drawer and container stats (#75)
+
+Selecting a row in the workspace table (by click, or `Enter`/`Space` on the focused row) opens a non-modal detail drawer (`WorkspaceDrawer.svelte`) beside the table so the table stays live behind it; `Escape` closes the drawer and restores focus to the row.
+
+- **What the drawer shows:**
+  - The allowlisted workspace fields (reusing `projectAdminWorkspace`, the exact same projection as the table).
+  - Live container stats (`cpuPercent` of one core, `memoryUsedBytes` minus reclaimable page cache vs `memoryLimitBytes`, `pids`, `uptimeSeconds`), rendered with text labels alongside any meter bars, or an explicit `"Stats unavailable"` state when absent.
+  - Last heartbeat timestamp/age, honest preview state (`seen starting or ready in the last 5 minutes` or `last seen <state> <ago>`, never a live probe), and whether the API started an agent server for the workspace.
+  - Recent check attempts (time, lesson, step, pass/fail, failure count — never hint text) and submission outcomes (time, lesson, step, status — never grade logs or source).
+  - Redacted agent audit tail (last 20 tool calls: sequence, tool name, policy decision, duration in ms, and a short scrubbed command/path summary — never `fs.write` content or tool output), rendered strictly as text under the admin CSP.
+  - The actions slot (Destroy today; #77 adds extend/etc.).
+- **What it never shows:** seat codes, seat or model keys, owner keys or cookies, rotated session ids, preview tokens, student files or source code, check failure hints or grading logs, terminal scrollback, raw agent conversations, or env/auth secrets.
+- **Cost of stats & why they are on demand:** `DockerDriver.stats()` issues two allow-listed engine GETs through `docker-proxy` (`GET /containers/rfy-<id>/json` for `State.StartedAt` and `GET /containers/rfy-<id>/stats?stream=false` for CPU/memory/PIDs). The socket proxy restricts both to `rfy.workspace`-labelled containers and requires `stream=false` with no other query parameters (blocking streaming `/stats` connections). `one-shot=true` is intentionally not used because it omits `precpu_stats`, leaving CPU% uncomputable on a single call; `stream=false` samples twice inside `dockerd` (~1 s of engine wall time, minimal CPU). To protect the 1 vCPU VPS, stats are **never** fetched during the table poll — only on demand when a drawer is open for an `active` workspace, cached per workspace for 4 s with in-flight deduplication and a 3 s timeout, and refreshed every ~5 s while the drawer is open (paused when the tab is hidden, aborted on close). On `DRIVER=local` (which omits `stats()`) or under `runsc`/gVisor where some or all counters are zero or absent, missing figures are left out honestly (`"Stats unavailable"` / `"not reported"`) and the rest of the drawer still loads normally.
 
 ## 7. Who did it: the actor model
 
