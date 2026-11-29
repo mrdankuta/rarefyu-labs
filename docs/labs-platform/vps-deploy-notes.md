@@ -231,7 +231,10 @@ Set `ENABLE_SIGNUP=1` only on a trusted/local network (the Playwright admin-gate
 
 - **Ended workspaces** (`include=ended`) are kept in API memory only, newest 200, oldest evicted first. They vanish when the API restarts or redeploys: this is a "what just happened" view, not history.
 - **Cost on the 1 vCPU box:** one pass over in-memory records per poll, the seat listing cached 15 s and owner emails cached 60 s (one batched query to the auth database), no docker calls. The page polls every 5 s, pauses while the tab is hidden, and backs off to 60 s after errors. Pages are capped at 200 rows (the page asks for 50).
-- "Preview active" means the preview was ready or starting the last time this API looked; "agent active" means this API has started an agent server for the workspace. Neither probes anything.
+- The "Seen" column (P, A) is two cheap signals, not probes: P = a preview was seen starting or ready within the last 5 minutes; A = this API has started an agent server for an active workspace. Sleeping and ended workspaces show neither.
+- The owner handle (`anon·1a2b3c4d`) is an HMAC under a per-process secret, so it cannot be brute-forced back to an IP; it changes when the API restarts. Every student-controlled string in a row (lab id, lesson, lost reason, seat label) is cut at 120 characters.
+- `/admin` is served with a strict Content-Security-Policy (same-origin scripts plus the page's two inline bootstraps by hash, no eval, no framing, connections to the same origin only); `apps/web/src/lib/admin-csp.ts`. There is no export or download of the table.
+- Two tabs polling at the same moment share one email query and one seat listing; a failing auth database or seat backend is not retried on every poll. Measured on a dev machine with 60 live and 200 ended workspaces: about 1.2 ms of CPU and a 85 KB body per request at 200 rows (the page asks for 50: about 21 KB).
 
 
 ## Capacity: client IP, rate limits, disk, address pools (security hardening #56/#64)
