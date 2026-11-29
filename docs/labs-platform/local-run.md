@@ -43,8 +43,8 @@ export POSTGRES_URL=postgres://labs:labs@127.0.0.1:55432/labs
 bun packages/auth/src/migrate.ts                                   # idempotent; builds nothing else
 (cd packages/lab-sdk && bun run build) && (cd packages/auth && bun run build)
 ADMIN_TOKEN=$(openssl rand -hex 16) BETTER_AUTH_SECRET=$(openssl rand -hex 24) BETTER_AUTH_URL=http://localhost:5611 \
-  ADMIN_EMAILS=e2e-allow@example.test DRIVER=local E2E_TEST_HOOKS=1 API_PORT=3611 bun apps/api/src/index.ts
+  ADMIN_EMAILS=e2e-allow@example.test ENABLE_SIGNUP=1 DRIVER=local E2E_TEST_HOOKS=1 API_PORT=3611 bun apps/api/src/index.ts
 # in apps/web:  API_PORT=3611 bunx vite dev --port 5611
 cd e2e && E2E_BASE_URL=http://localhost:5611 E2E_ADMIN_TOKEN=<the token> bunx playwright test admin-gate --workers=1
 ```
-`E2E_TEST_HOOKS=1` adds `POST /api/_test/user-flags` (needs the admin token), which sets `emailVerified` / `role` on a user. Never set it in production. The auth package's own tests (migration idempotence, sign-up/sign-in/session, role and owner lookup) run against the same container: `TEST_POSTGRES_URL=postgres://labs:labs@127.0.0.1:55432/labs bun test` in `packages/auth` (skipped when unset).
+`ENABLE_SIGNUP=1` is needed only because the spec registers its own accounts (sign-up is closed by default; a real admin comes from `packages/auth/src/create-admin.ts`). `E2E_TEST_HOOKS=1` adds `POST /api/_test/user-flags` (needs the admin token), which sets `emailVerified` / `role` on a user. Never set it in production (the API also refuses the hooks when `NODE_ENV=production` or `BETTER_AUTH_URL` is https). The auth package's own tests (migration idempotence, sign-up/sign-in/session, role and owner lookup) run against the same container: `TEST_POSTGRES_URL=postgres://labs:labs@127.0.0.1:55432/labs bun test` in `packages/auth` (skipped when unset).

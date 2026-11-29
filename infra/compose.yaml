@@ -39,6 +39,10 @@ services:
     # Host network (like api and caddy), loopback only: the admin page's server-side gate calls the API on 127.0.0.1:3000
     # (spec #71), which a bridge-network container cannot reach. HOST pins the listener to loopback; caddy proxies to it.
     network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m"]
     environment:
       HOST: 127.0.0.1
       PORT: "3001"

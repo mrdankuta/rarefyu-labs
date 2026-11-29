@@ -85,3 +85,13 @@ test("the legacy token is not a way into the dashboard", async ({ request }) => 
   expect(r.status()).toBe(401);
   expect(r.headers()["cache-control"]).toContain("no-store");
 });
+
+test("a member cannot make themselves an instructor by creating a cohort", async ({ request }) => {
+  const email = `e2e-member-org-${run}@example.test`;
+  await signUp(request, email);
+  // sign-up already signed this context in (cookie jar); state-changing calls carry the page origin like a browser does
+  const org = await request.post(`${base}/api/auth/organization/create`, { headers: { origin: base! }, data: { name: "mine", slug: `mine-${run}` } });
+  expect(org.status()).toBeGreaterThanOrEqual(400);
+  expect((await request.post(`${base}/api/teach/announce`, { headers: { origin: base! }, data: { message: "hello class" } })).status()).toBe(403);
+  expect((await request.get(`${base}/api/dash/me`)).status()).toBe(403);
+});
