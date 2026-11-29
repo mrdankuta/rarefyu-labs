@@ -196,9 +196,11 @@ test.describe("sign-in without JavaScript / before hydration never puts the pass
     await page.goto(`${base}/sign-in?next=%2Fadmin`);
     await page.getByTestId("signin-email").fill(email);
     await page.getByTestId("signin-password").fill(PASSWORD);
-    await page.getByTestId("signin-submit").click();
+    await Promise.all([
+      page.waitForURL(`${base}/admin`),
+      page.getByTestId("signin-submit").click(),
+    ]);
     await page.unroute(/\.(js|mjs)(\?.*)?$/);
-    await page.waitForURL(`${base}/admin`);
     await expect(page.getByTestId("admin-heading")).toHaveText("Admin");
     noSecret(urls);
   });
