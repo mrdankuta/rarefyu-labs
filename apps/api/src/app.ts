@@ -23,6 +23,7 @@ import {
 } from "./playgrounds";
 import { SeatBackendError, SeatThrottled, addSeats, credentialFiles, findSeatByCode, installSeatKey, listSeats, removeSeat, seatGuessBlocked, seatIsValid, type Seat } from "./seats";
 import { driver } from "./drivers";
+import { portServing } from "./probe";
 import { adminDenied } from "./admin";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile } from "./reconcile";
@@ -617,8 +618,7 @@ app.get("/api/playgrounds/:id/preview", async (c) => {
   let ready = false;
   try {
     const a = await driver.address(rec.id, port);
-    const probe = await fetch(`http://${a.host}:${a.port}/`, { signal: AbortSignal.timeout(2000) });
-    ready = probe.status < 500;
+    ready = await portServing(a.host, a.port);
   } catch {
     ready = false;
   }

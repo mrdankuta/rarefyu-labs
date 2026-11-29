@@ -49,6 +49,7 @@ export class AgentServers {
       const res = await fetch(`${origin}/api/info`, {
         headers: authorization ? { authorization } : {},
         signal: AbortSignal.timeout(2000),
+        redirect: "manual", // a redirect is never followed; it reads as "down"
       });
       if (res.status === 401) return { r: "unauthorized" };
       if (!res.ok) return { r: "down" };

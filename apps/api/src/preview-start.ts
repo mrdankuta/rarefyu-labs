@@ -1,4 +1,5 @@
 import { driver as defaultDriver } from "./drivers";
+import { portServing } from "./probe";
 import type { ExecDriver } from "./drivers/types";
 
 /**
@@ -47,8 +48,7 @@ export function forgetPreview(id: string) { started.delete(id); }
 async function serving(d: ExecDriver, id: string, port: number): Promise<boolean> {
   try {
     const a = await d.address(id, port);
-    const r = await fetch(`http://${a.host}:${a.port}/`, { signal: AbortSignal.timeout(2000) });
-    return r.status < 500;
+    return await portServing(a.host, a.port);
   } catch { return false; }
 }
 
