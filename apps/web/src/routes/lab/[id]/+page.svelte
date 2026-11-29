@@ -149,10 +149,18 @@
   type SeatEnd = "seat_moved" | "seat_expired" | "seat_revoked";
   const SEAT_END_TEXT: Record<SeatEnd, { title: string; body: string }> = {
     seat_moved: { title: "This seat was opened on another device", body: "Your class code was used somewhere else, so this device was signed out. Your work is safe: enter your class code to bring it back here." },
-    seat_expired: { title: "Your class has ended", body: "This class code has expired. Download anything you need from your last session, or enter a new class code if you were given one." },
+    seat_expired: { title: "Your class has ended", body: "This class code has expired. Your work from the last session is kept for a week: download it below, or enter a new class code if you were given one." },
     seat_revoked: { title: "This seat was ended by your instructor", body: "Access to this class seat was withdrawn. Enter a different class code, or ask your instructor." },
   };
   let seatEnd = $state<SeatEnd | null>(null);
+  // At the end of a class the work is kept for a week: offer it (only when the server really has a snapshot for this browser).
+  let snapshotHref = $state("");
+  $effect(() => {
+    if (seatEnd !== "seat_expired") return;
+    fetch(`${API}/api/playgrounds/${id}/snapshot`)
+      .then((r) => { if (r.ok) snapshotHref = `${API}/api/playgrounds/${id}/snapshot.tar`; })
+      .catch(() => {});
+  });
   let reenterCode = $state("");
   let reenterError = $state("");
   let reentering = $state(false);
@@ -1314,6 +1322,9 @@
     <main class="gone" role="alert" data-testid="seat-ended" data-reason={seatEnd}>
       <h1>{SEAT_END_TEXT[seatEnd].title}</h1>
       <p>{SEAT_END_TEXT[seatEnd].body}</p>
+      {#if seatEnd === "seat_expired" && snapshotHref}
+        <p><a class="retry" href={snapshotHref} download data-testid="download-snapshot">Download my work (.tar.gz)</a></p>
+      {/if}
       <form class="reenter" onsubmit={(e) => { e.preventDefault(); void reenter(); }}>
         <input bind:value={reenterCode} placeholder="ABCD-EFGH" aria-label="class code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" data-testid="reenter-code" />
         <button class="retry" type="submit" disabled={reentering}>{reentering ? "Opening…" : "Open workspace"}</button>
