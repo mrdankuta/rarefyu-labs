@@ -246,9 +246,9 @@
   .banner.fatal { border-left-color: var(--danger); }
   .banner a { color: var(--link); margin-left: 8px; }
   .scroll { position: relative; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
-  table { width: 100%; min-width: 1090px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
-  col.w-id { width: 120px; } col.w-status { width: 110px; } col.w-owner { width: 19%; } col.w-seat { width: 11%; } col.w-lesson { width: 11%; }
-  col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 84px; } col.w-act { width: 92px; }
+  table { width: 100%; min-width: 1160px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+  col.w-id { width: 120px; } col.w-status { width: 110px; } col.w-owner { width: 17%; } col.w-seat { width: 11%; } col.w-lesson { width: 11%; }
+  col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 84px; } col.w-act { width: 164px; }
   th { text-align: left; padding: 0; border-bottom: 1px solid var(--border); background: var(--surface2); }
   th button { all: unset; box-sizing: border-box; width: 100%; padding: 9px 10px; cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); display: flex; gap: 4px; align-items: center; }
   th button:hover { color: var(--text); }

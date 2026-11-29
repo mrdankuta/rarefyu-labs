@@ -31,7 +31,7 @@
 
   async function apply(next: boolean) {
     if (pauseBusy) return;
-    pauseBusy = true; pauseError = null;
+    pauseBusy = true; pauseError = null; signedOut = false;
     const r = await setCreationPaused(next);
     pauseBusy = false;
     if (r.ok) { paused = r.paused; pauseDlg?.close(); notifyAdminChanged(); return; }
@@ -41,11 +41,11 @@
   function toggle() {
     if (paused === null) return;
     if (paused) void apply(false); // resuming needs no confirmation
-    else { pauseError = null; pauseDlg?.showModal(); }
+    else { pauseError = null; signedOut = false; pauseDlg?.showModal(); }
   }
 
   async function openReconcile() {
-    recStep = "previewing"; preview = null; result = null; recError = null;
+    recStep = "previewing"; preview = null; result = null; recError = null; signedOut = false;
     recDlg?.showModal();
     const r = await reconcilePreview();
     if (r.ok) { preview = r; recStep = "preview"; return; }
@@ -54,7 +54,7 @@
   }
   async function runReconcile() {
     if (recStep === "running") return;
-    recStep = "running"; recError = null;
+    recStep = "running"; recError = null; signedOut = false;
     const r = await reconcileRun();
     if (r.ok) { result = r; recStep = "done"; notifyAdminChanged(); return; }
     recError = r.message; recStep = "preview";
@@ -79,7 +79,7 @@
   </div>
 </div>
 
-<dialog bind:this={pauseDlg} aria-labelledby="pause-t" aria-describedby="pause-d" oncancel={(e) => { if (pauseBusy) e.preventDefault(); }} data-testid="admin-pause-dialog">
+<dialog bind:this={pauseDlg} aria-labelledby="pause-t" aria-describedby="pause-d" onclose={() => { pauseError = null; signedOut = false; }} oncancel={(e) => { if (pauseBusy) e.preventDefault(); }} data-testid="admin-pause-dialog">
   <h3 id="pause-t">Pause workspace creation?</h3>
   <p id="pause-d">Nobody can start a new workspace, and hibernated workspaces cannot be woken, until you resume. Workspaces that are running keep working. The action is recorded in the audit log under your name.</p>
   {#if pauseError}<p class="err" role="alert">{pauseError}</p>{/if}
@@ -100,6 +100,7 @@
       {#if preview.counts.orphans + preview.counts.lost === 0}Nothing to do.{:else}Removal deletes those workspaces' files and <strong>cannot be undone</strong>. Workspaces that are still starting are never touched.{/if}
     </p>
     {#if preview.orphans.length}<details><summary>Workspace ids to remove</summary><ul>{#each preview.orphans as o (o)}<li><code>{o}</code></li>{/each}</ul></details>{/if}
+    {#if preview.lost.length}<details><summary>Lost session ids to mark ended</summary><ul>{#each preview.lost as l (l)}<li><code>{l}</code></li>{/each}</ul></details>{/if}
   {:else if recStep === "running"}
     <p role="status">Reconciling… this can take up to a minute.</p>
   {:else if recStep === "done" && result}

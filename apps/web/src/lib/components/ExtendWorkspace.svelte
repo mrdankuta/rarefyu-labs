@@ -20,7 +20,7 @@
   const fieldError = $derived(touched && !parsed.ok ? parsed.message : null);
 
   function open() {
-    error = null; done = null; touched = false; raw = String(EXTEND_DEFAULT);
+    error = null; signedOut = false; done = null; touched = false; raw = String(EXTEND_DEFAULT);
     dlg?.showModal();
     input?.select();
   }
@@ -47,7 +47,7 @@
 
 <button type="button" class="extend" onclick={open} aria-label={`Extend workspace ${id}`} aria-haspopup="dialog" data-testid="admin-ws-extend">Extend</button>
 
-<dialog bind:this={dlg} aria-labelledby={`ex-t-${short}`} onclose={() => { error = null; }} oncancel={(e) => { if (busy) e.preventDefault(); }} data-testid="admin-extend-dialog">
+<dialog bind:this={dlg} aria-labelledby={`ex-t-${short}`} onclose={() => { error = null; signedOut = false; }} oncancel={(e) => { if (busy) e.preventDefault(); }} data-testid="admin-extend-dialog">
   <form onsubmit={submit} novalidate>
     <h3 id={`ex-t-${short}`}>Extend workspace {short}</h3>
     <p class="sub">{#if owner}Owned by <strong>{owner}</strong>. {/if}Adds time to its expiry. Recorded in the audit log under your name.</p>
