@@ -64,7 +64,9 @@ sys.exit(1)"'
 # Public DNS + HTTPS must always work. The blocked-destination checks only hold where
 # infra/egress-lockdown.sh is applied (the VPS), so they run only with EXPECT_EGRESS_LOCKDOWN=1:
 #   EXPECT_EGRESS_LOCKDOWN=1 RUNTIME=runsc images/base-lab/verify.sh
-# Each probe is a TCP connect with a 4s timeout; "blocked" = the connect does not succeed.
+# Each probe is a TCP connect with a 4s timeout. "blocked" = the connect TIMES OUT (DROP). A refusal (RST) means
+# the packet reached something, so the rule is missing; that is what makes the gateway probes meaningful even
+# when nothing listens on the probed port.
 echo "--- EGRESS"
 # The firewall only matches workspace bridges (rfyws*), so the probes must run on one, exactly like the
 # Docker driver creates them. Under gVisor set WORKSPACE_RESOLV_CONF=<host path> (as for the API) so names resolve.
@@ -84,7 +86,7 @@ import socket,struct
 for l in open(\"/proc/net/route\").readlines()[1:]:
     f=l.split()
     if f[1]==\"00000000\": print(socket.inet_ntoa(struct.pack(\"<L\",int(f[2],16)))); break"); '
-  PROBE+='blocked(){ ! timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }; '
+  PROBE+='blocked(){ timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; [ $? = 124 ]; }; '
   check "egress: metadata 169.254.169.254:80 blocked" "$PROBE"'blocked 169.254.169.254 80'
   check "egress: link-local 169.254.0.1:80 blocked"   "$PROBE"'blocked 169.254.0.1 80'
   check "egress: docker gateway/host :80 blocked"     "$PROBE"'[ -n "$gw" ] && blocked "$gw" 80'
