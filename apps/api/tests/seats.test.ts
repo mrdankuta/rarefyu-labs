@@ -82,11 +82,11 @@ describe("seat admin API", () => {
 describe("landing config and agent status", () => {
   test("config reflects class mode and never leaks secrets", async () => {
     let c = await (await app.request("/api/config")).json();
-    expect(c).toEqual({ seatsRequired: false, className: null, showLessons: true });
+    expect(c).toEqual({ seatsRequired: false, className: null, showLessons: true, signupOpen: false });
     process.env.SEATS_REQUIRED = "1";
     process.env.CLASS_NAME = "AI Build class";
     c = await (await app.request("/api/config")).json();
-    expect(c).toEqual({ seatsRequired: true, className: "AI Build class", showLessons: false });
+    expect(c).toEqual({ seatsRequired: true, className: "AI Build class", showLessons: false, signupOpen: false });
     process.env.SHOW_LESSONS = "1";
     expect((await (await app.request("/api/config")).json()).showLessons).toBe(true);
     delete process.env.CLASS_NAME;

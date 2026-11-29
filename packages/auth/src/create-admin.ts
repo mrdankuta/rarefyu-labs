@@ -17,7 +17,7 @@ export async function createAdmin(email: string, password: string, name?: string
     await ctx.internalAdapter.updatePassword(found.user.id, hash);
     return { id: found.user.id, created: false };
   }
-  const user = await ctx.internalAdapter.createUser({ email: e, name: name?.trim() || e.split("@")[0]!, emailVerified: true, role: "admin" });
+  const user = await (ctx.internalAdapter.createUser as (u: Record<string, unknown>) => Promise<{ id: string }>)({ email: e, name: name?.trim() || e.split("@")[0]!, emailVerified: true, role: "admin" });
   await ctx.internalAdapter.linkAccount({ userId: user.id, providerId: "credential", accountId: user.id, password: hash });
   return { id: user.id, created: true };
 }

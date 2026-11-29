@@ -6,7 +6,7 @@ import { sweepGradeDirs } from "./grading";
 import { startDiskReaper } from "./disk-quota";
 import { loadSessions, startSessionPersistence } from "./session-store";
 
-import { adminStartupWarning } from "./admin";
+import { adminStartupWarning, authStartupWarning } from "./admin";
 
 const port = Number(process.env.API_PORT ?? 3000);
 
@@ -31,6 +31,8 @@ startDiskReaper(); // per-workspace soft quota + host free-disk guard (disk-quot
 
 const adminWarn = adminStartupWarning();
 if (adminWarn) console.warn(adminWarn);
+const authWarn = authStartupWarning();
+if (authWarn) console.warn(authWarn);
 
 const server = startServer(port);
 

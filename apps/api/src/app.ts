@@ -45,7 +45,7 @@ import { dropConns } from "./conns";
 import { driver } from "./drivers";
 import { portServing } from "./probe";
 import { adminDenied } from "./admin";
-import { ACTOR_TOKEN, DASHBOARD_API_PREFIX, requireAdminSession, requireInstructorSession } from "./admin-guard";
+import { ACTOR_TOKEN, DASHBOARD_API_PREFIX, requireAdminSession, requireInstructorSession, testHooksEnabled } from "./admin-guard";
 import { mountAuth } from "./auth-routes";
 import { clientIp } from "./client-ip";
 import { DISK_LOW_RETRY_SEC, diskLowBody, diskQuotaBody, diskView, hostDisk, isOverQuota, listUsage, quotaConfig } from "./disk-quota";
@@ -802,6 +802,8 @@ app.get("/api/config", (c) => {
     className: process.env.CLASS_NAME || null,
     // A live class has no prepared lessons by default; SHOW_LESSONS=1 brings them back.
     showLessons: process.env.SHOW_LESSONS === "1" || !seatsRequired,
+    // Account sign-up is closed unless the operator sets ENABLE_SIGNUP=1; the sign-in page hides "Create one" otherwise.
+    signupOpen: process.env.ENABLE_SIGNUP === "1",
   });
 });
 
@@ -934,7 +936,7 @@ mountAuth(app, () => async (req) => {
 
 // Test-only seam (E2E_TEST_HOOKS=1, never set in production): stands in for the operator's SQL so a browser test can
 // verify an email / assign a role. Requires the legacy token, so even with the hook on it is not open to the public.
-if (process.env.E2E_TEST_HOOKS === "1") {
+if (testHooksEnabled()) {
   app.post("/api/_test/user-flags", async (c) => {
     const deny = adminDeny(c);
     if (deny) return denied(c, deny);
@@ -1058,7 +1060,7 @@ app.get("/api/playgrounds/:id/agent/audit", (c) => {
 });
 
 // --- Agent server (issue #50): start/status + authenticated reverse proxy (see agent-proxy.ts) ---
-app.route("/", agentRoutes({ servers: agentServers, access: agentAccess, keyed: (id) => !!getPlayground(id)?.seatId, testHooks: process.env.E2E_TEST_HOOKS === "1" }));
+app.route("/", agentRoutes({ servers: agentServers, access: agentAccess, keyed: (id) => !!getPlayground(id)?.seatId, testHooks: testHooksEnabled() }));
 
 // --- Isolated grading (issue #10): submit → grade in fresh env, immutable ---
 app.post("/api/playgrounds/:id/grade", async (c) => {

@@ -97,6 +97,7 @@ services:
       SEAT_CODE_TTL_MIN: ${SEAT_CODE_TTL_MIN:-1440}  # class code validity after issue (minutes, absolute)
       SEAT_DEFAULT_MODEL: ${SEAT_DEFAULT_MODEL:-opencode-go/muse-spark-1.3-contributor}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env (protects kill switch / reconcile)}
+      ENABLE_SIGNUP: ${ENABLE_SIGNUP:-}        # "1" opens public account sign-up. Default CLOSED: admins are made with packages/auth/src/create-admin.ts (vps-deploy-notes.md)
       ADMIN_EMAILS: ${ADMIN_EMAILS:-}          # comma list of emails that count as admins once their email is verified (bootstrap / break-glass); see vps-deploy-notes.md
       PREVIEW_SECRET: ${PREVIEW_SECRET:?set PREVIEW_SECRET in .env}
       PREVIEW_ORIGIN_TEMPLATE: ${PREVIEW_ORIGIN_TEMPLATE:-}   # separate preview origin (#66), e.g. https://p-{label}.rarefytech.com; empty = previews stay on the lab origin under the CSP sandbox
@@ -119,6 +120,8 @@ services:
       RATE_ADMIN_FAIL_PER_MIN: ${RATE_ADMIN_FAIL_PER_MIN:-}
       RATE_AUTH_FAIL_BURST: ${RATE_AUTH_FAIL_BURST:-}
       RATE_AUTH_FAIL_PER_MIN: ${RATE_AUTH_FAIL_PER_MIN:-}
+      RATE_AUTH_FAIL_ACCOUNT_BURST: ${RATE_AUTH_FAIL_ACCOUNT_BURST:-}
+      RATE_AUTH_FAIL_ACCOUNT_PER_MIN: ${RATE_AUTH_FAIL_ACCOUNT_PER_MIN:-}
       RATE_AUTH_SIGNUP_BURST: ${RATE_AUTH_SIGNUP_BURST:-}
       RATE_AUTH_SIGNUP_PER_MIN: ${RATE_AUTH_SIGNUP_PER_MIN:-}
       RATE_GRADE_IP_BURST: ${RATE_GRADE_IP_BURST:-}

@@ -98,3 +98,15 @@ export async function requireInstructorSession(headers: Headers): Promise<{ ok: 
 
 /** Paths the dashboard owns: session-only, never the legacy token (also decides the Origin-check exemption, origin.ts). */
 export const DASHBOARD_API_PREFIX = "/api/dash/";
+
+/**
+ * Test seams (E2E_TEST_HOOKS=1: set a user's role/verification, crash an agent) exist only on a local, plain-HTTP run.
+ * Compose never passes the variable; this is the second lock: NODE_ENV=production or a public https BETTER_AUTH_URL
+ * (production sets it, vps-deploy-notes.md) turns them off even if the variable leaks into the environment.
+ */
+export function testHooksEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  if (env.E2E_TEST_HOOKS !== "1") return false;
+  if (env.NODE_ENV === "production") return false;
+  if (/^https:/i.test((env.BETTER_AUTH_URL ?? "").trim())) return false;
+  return true;
+}

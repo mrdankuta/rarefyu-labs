@@ -11,7 +11,10 @@ import { Pool } from "pg";
 const DIR = join(import.meta.dir, "..", "migrations");
 const LOCK = 7_071_071; // arbitrary constant: "ticket #71"
 
-export async function applyMigrations(pool: Pool, dir = DIR): Promise<string[]> {
+/** Longest a migration waits for a table lock before giving up (the app keeps serving; rerun when quiet). */
+const LOCK_TIMEOUT_MS = 10_000;
+
+export async function applyMigrations(pool: Pool, dir = DIR, opts: { lockTimeoutMs?: number } = {}): Promise<string[]> {
   const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
   const client = await pool.connect();
   try {
@@ -19,6 +22,9 @@ export async function applyMigrations(pool: Pool, dir = DIR): Promise<string[]> 
     for (const f of files) {
       await client.query("BEGIN");
       try {
+        // ALTER TABLE needs a brief exclusive lock. Never queue behind a long transaction while blocking every query
+        // behind us: fail fast with a clear message instead.
+        await client.query(`SET LOCAL lock_timeout = ${Math.max(1, Math.floor(opts.lockTimeoutMs ?? LOCK_TIMEOUT_MS))}`);
         await client.query(readFileSync(join(dir, f), "utf8"));
         await client.query("COMMIT");
       } catch (e) {

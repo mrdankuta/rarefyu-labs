@@ -140,3 +140,31 @@ describe("teach routes need owner or admin", () => {
     expect((await app.request("/api/teach/presence", { headers: ADMIN_AUTH })).status).toBe(401);
   });
 });
+
+import { authStartupWarning } from "../src/admin";
+import { testHooksEnabled } from "../src/admin-guard";
+
+describe("production safety switches", () => {
+  test("test hooks are on only for E2E_TEST_HOOKS=1 on a local, non-production, non-https run", () => {
+    expect(testHooksEnabled({})).toBe(false);
+    expect(testHooksEnabled({ E2E_TEST_HOOKS: "1" })).toBe(true);
+    expect(testHooksEnabled({ E2E_TEST_HOOKS: "1", BETTER_AUTH_URL: "http://localhost:5611" })).toBe(true);
+    expect(testHooksEnabled({ E2E_TEST_HOOKS: "1", NODE_ENV: "production" })).toBe(false);
+    expect(testHooksEnabled({ E2E_TEST_HOOKS: "1", BETTER_AUTH_URL: "https://ailabs.rarefytech.com" })).toBe(false);
+    expect(testHooksEnabled({ E2E_TEST_HOOKS: "true" })).toBe(false);
+  });
+  test("the user-flags seam is not mounted in this (hook-less) test app", async () => {
+    const r = await app.request("/api/_test/user-flags", { method: "POST", headers: { ...ADMIN_AUTH, "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(404);
+  });
+  test("startup warns, without printing it, about a missing, short or placeholder auth secret", () => {
+    expect(authStartupWarning({})).toBeNull(); // no database: sign-in is simply off
+    expect(authStartupWarning({ POSTGRES_URL: "x" })).toMatch(/not set/);
+    expect(authStartupWarning({ POSTGRES_URL: "x", BETTER_AUTH_SECRET: "tooshort" })).toMatch(/shorter/);
+    const ph = "replace-with-32-plus-random-chars-and-more";
+    const w = authStartupWarning({ POSTGRES_URL: "x", BETTER_AUTH_SECRET: ph })!;
+    expect(w).toMatch(/placeholder/);
+    expect(w).not.toContain(ph);
+    expect(authStartupWarning({ POSTGRES_URL: "x", BETTER_AUTH_SECRET: "a".repeat(48) })).toBeNull();
+  });
+});

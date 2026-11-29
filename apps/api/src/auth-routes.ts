@@ -10,6 +10,18 @@ import { RATES, limiter, rateLimitedBody } from "./rate-limit";
  *  - sign-ups spend from a second per-IP bucket (an open sign-up must not be a free account factory).
  * Every response is Cache-Control: no-store (they carry session cookies).
  */
+/** Lower-cased, trimmed email from a JSON sign-in body (capped so a huge body is not buffered for this), or null. */
+async function accountKey(req: Request): Promise<string | null> {
+  try {
+    const text = await req.clone().text();
+    if (text.length > 4096) return null;
+    const e = JSON.parse(text)?.email;
+    return typeof e === "string" && e.length <= 320 ? e.trim().toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function mountAuth(app: Hono<any>, getHandler: () => (req: Request) => Promise<Response> | Response) {
   app.all("/api/auth/*", async (c) => {
     const path = c.req.path;
@@ -23,16 +35,27 @@ export function mountAuth(app: Hono<any>, getHandler: () => (req: Request) => Pr
       c.header("Cache-Control", "no-store");
       return c.json(rateLimitedBody(retryAfterSec, "auth"), 429);
     };
+    // Account key: the (normalised) email in the body. Slows distributed guessing against ONE account that the per-IP
+    // bucket cannot see. Budget is generous (a person never gets near it); trade-off and break-glass are in vps-deploy-notes.md.
+    const acct = signIn ? await accountKey(c.req.raw) : null;
+    const acctCfg = RATES.authFailAccount();
     if (signIn) {
       const peek = limiter.peek(`auth-fail:${ip}`, failCfg);
       if (!peek.ok) return refuse(peek.retryAfterSec);
+      if (acct) {
+        const ap = limiter.peek(`auth-fail-acct:${acct}`, acctCfg);
+        if (!ap.ok) return refuse(ap.retryAfterSec);
+      }
     }
     if (signUp) {
       const hit = limiter.take(`auth-signup:${ip}`, RATES.authSignup());
       if (!hit.ok) return refuse(hit.retryAfterSec);
     }
     const res = await getHandler()(c.req.raw);
-    if (signIn && res.status >= 400) limiter.take(`auth-fail:${ip}`, failCfg);
+    if (signIn && res.status >= 400) {
+      limiter.take(`auth-fail:${ip}`, failCfg);
+      if (acct) limiter.take(`auth-fail-acct:${acct}`, acctCfg);
+    }
     const out = new Response(res.body, { status: res.status, statusText: res.statusText, headers: new Headers(res.headers) });
     out.headers.set("Cache-Control", "no-store");
     return out;

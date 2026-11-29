@@ -39,3 +39,15 @@ export function adminStartupWarning(): string | null {
   const p = adminTokenProblem();
   return p ? `WARNING: admin routes are DISABLED (${p}). Kill switch, pause, reconcile and seat management will answer 503 until a strong ADMIN_TOKEN is set.` : null;
 }
+
+/**
+ * Startup line when sign-in cannot work safely: a database is configured but BETTER_AUTH_SECRET is missing, short or the
+ * .env.example placeholder (same rule as packages/auth/src/auth.ts, which refuses to build the auth server then; the API
+ * stays up for class codes and answers 503 on /api/auth/*). Never prints the secret.
+ */
+export function authStartupWarning(env: Record<string, string | undefined> = process.env): string | null {
+  if (!env.POSTGRES_URL) return null;
+  const s = env.BETTER_AUTH_SECRET;
+  const why = !s ? "BETTER_AUTH_SECRET is not set" : s.length < 32 ? "BETTER_AUTH_SECRET is shorter than 32 characters" : s.trim().toLowerCase().startsWith("replace-with") ? "BETTER_AUTH_SECRET is still the placeholder from .env.example" : null;
+  return why ? `WARNING: sign-in is DISABLED (${why}). /api/auth/* answers 503 and /admin is unavailable until a strong secret is set. Class codes are unaffected.` : null;
+}

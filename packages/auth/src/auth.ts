@@ -26,7 +26,6 @@ export function authSecretProblem(secret: string | undefined): string | null {
   return null;
 }
 const secretProblem = authSecretProblem(process.env.BETTER_AUTH_SECRET);
-if (secretProblem) throw new Error(`sign-in is disabled: ${secretProblem}`);
 
 /** Sign-up is closed unless the operator opens it (ENABLE_SIGNUP=1): see docs/labs-platform/vps-deploy-notes.md. */
 export const signupOpen = () => process.env.ENABLE_SIGNUP === "1";
@@ -45,7 +44,8 @@ const db = drizzle(pool, { schema });
 const extraOrigins = () =>
   (process.env.PUBLIC_ORIGINS ?? "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
 
-export const auth = betterAuth({
+const build = () => betterAuth({
+  secret: process.env.BETTER_AUTH_SECRET,
   database: drizzleAdapter(db, { provider: "pg" }),
   emailAndPassword: { enabled: true, minPasswordLength: 10, maxPasswordLength: 128, disableSignUp: !signupOpen() },
   user: { additionalFields: { role: { type: "string", required: false, defaultValue: "user", input: false } } },
@@ -54,6 +54,14 @@ export const auth = betterAuth({
   trustedOrigins: (request) => [...extraOrigins(), ...(request ? [new URL(request.url).origin] : [])],
   plugins: [organization({ allowUserToCreateOrganization: async (user) => mayCreateOrganization(user) })],
 });
+
+/**
+ * With a missing/short/placeholder secret the auth server is never built: touching `auth` throws a clear error (the API
+ * answers 503 on /api/auth/* and logs it) while this module stays importable, because the quota helpers below live here too.
+ */
+export const auth: ReturnType<typeof build> = secretProblem
+  ? (new Proxy({}, { get: () => { throw new Error(`sign-in is disabled: ${secretProblem}`); } }) as ReturnType<typeof build>)
+  : build();
 
 export type Auth = typeof auth;
 

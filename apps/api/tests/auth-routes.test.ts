@@ -10,13 +10,15 @@ const mk = (status: number) => {
   mountAuth(a, () => handler(status));
   return a;
 };
-const signIn = (a: Hono, ip = "203.0.113.7") =>
-  a.request("/api/auth/sign-in/email", { method: "POST", headers: { "content-type": "application/json", "x-real-client-ip": ip }, body: "{}" });
+const signIn = (a: Hono, ip = "203.0.113.7", email?: string) =>
+  a.request("/api/auth/sign-in/email", { method: "POST", headers: { "content-type": "application/json", "x-real-client-ip": ip }, body: JSON.stringify(email ? { email, password: "x" } : {}) });
 
 beforeEach(() => {
   resetRateLimits();
   process.env.RATE_AUTH_FAIL_BURST = "3";
   process.env.RATE_AUTH_FAIL_PER_MIN = "1";
+  process.env.RATE_AUTH_FAIL_ACCOUNT_BURST = "4";
+  process.env.RATE_AUTH_FAIL_ACCOUNT_PER_MIN = "1";
 });
 
 describe("auth routes", () => {
@@ -39,6 +41,24 @@ describe("auth routes", () => {
     for (let i = 0; i < 3; i++) await signIn(bad);
     const good = mk(200);
     expect((await signIn(good)).status).toBe(429);
+  });
+
+  test("guessing one account from many IPs is capped per account (case and spacing do not dodge it); other accounts are unaffected", async () => {
+    const a = mk(401);
+    const variants = ["Boss@Example.test", " boss@example.test", "BOSS@EXAMPLE.TEST", "boss@example.test"];
+    for (let i = 0; i < 4; i++) expect((await signIn(a, `198.51.100.${i + 1}`, variants[i])).status).toBe(401);
+    const hit = await signIn(a, "198.51.100.77", "boss@example.test");
+    expect(hit.status).toBe(429);
+    expect(Number(hit.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect((await signIn(a, "198.51.100.77", "other@example.test")).status).toBe(401);
+  });
+
+  test("a malformed or huge body does not break the limiter or crash the route", async () => {
+    const a = mk(401);
+    const r = await a.request("/api/auth/sign-in/email", { method: "POST", headers: { "x-real-client-ip": "203.0.113.50" }, body: "not json" });
+    expect(r.status).toBe(401);
+    const big = await a.request("/api/auth/sign-in/email", { method: "POST", headers: { "x-real-client-ip": "203.0.113.51" }, body: "x".repeat(10_000) });
+    expect(big.status).toBe(401);
   });
 
   test("auth responses are no-store", async () => {

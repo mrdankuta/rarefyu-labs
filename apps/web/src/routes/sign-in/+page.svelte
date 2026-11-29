@@ -1,5 +1,6 @@
 <script lang="ts">
   import "../../app.css";
+  import { onMount } from "svelte";
   import { page } from "$app/state";
   import { safeNext } from "$lib/admin-gate";
 
@@ -9,6 +10,10 @@
   let password = $state("");
   let busy = $state(false);
   let msg = $state("");
+  let signupOpen = $state(false);
+  onMount(() => {
+    fetch("/api/config").then((r) => r.json()).then((c) => (signupOpen = c?.signupOpen === true)).catch(() => {});
+  });
 
   async function submit(e: Event) {
     e.preventDefault();
@@ -26,7 +31,7 @@
         return;
       }
       const body = await res.json().catch(() => ({}));
-      msg = res.status === 429 ? "Too many attempts. Wait a minute and try again." : res.status === 401 ? "Wrong email or password." : (body.message ?? body.error ?? "Could not sign in.");
+      msg = res.status === 429 ? "Too many attempts. Wait a minute and try again." : res.status === 401 ? "Wrong email or password." : body.code === "EMAIL_PASSWORD_SIGN_UP_DISABLED" ? "Account sign-up is closed. Ask an administrator for an account." : (body.message ?? body.error ?? "Could not sign in.");
     } catch {
       msg = "Could not reach the server.";
     } finally {
@@ -49,9 +54,9 @@
     <button type="submit" disabled={busy} data-testid="signin-submit">{mode === "in" ? "Sign in" : "Create account"}</button>
     {#if msg}<p class="err" role="alert" data-testid="signin-error">{msg}</p>{/if}
   </form>
-  <p class="muted">
+  {#if signupOpen || mode === "up"}<p class="muted">
     {#if mode === "in"}No account? <button type="button" class="link" onclick={() => (mode = "up")} data-testid="signin-toggle">Create one</button>{:else}Have an account? <button type="button" class="link" onclick={() => (mode = "in")} data-testid="signin-toggle">Sign in</button>{/if}
-  </p>
+  </p>{/if}
 </main>
 
 <style>
