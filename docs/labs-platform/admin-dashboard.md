@@ -62,8 +62,8 @@ The stock `caddy:2.11.9-alpine` image has **no `rate_limit` module** (it is a th
 
 | Route family | Bucket | Burst | Per min | Meant for |
 |---|---|---|---|---|
-| `/api/dash/*` signed-in admin | `DASH_ACCOUNT` per account | 120 | 180 | a person clicking around plus a 5 s poll of ~4 endpoints (~50/min, a page load ~10) never gets near it |
-| `/api/dash/*` signed-in admin | `DASH_IP` per IP | 240 | 240 | several admins on one office NAT |
+| `/api/dash/*` signed-in admin | `DASH_ACCOUNT` per account | 300 | 300 | a 5 s poll of ~4 endpoints is ~48/min per open tab, so 6 tabs (288/min) plus clicking around still fit; a runaway script does not |
+| `/api/dash/*` signed-in admin | `DASH_IP` per IP | 600 | 600 | several admins, several tabs each, on one office NAT |
 | `/api/dash/*` refused (401/403) | `DASH_FAIL` per IP | 20 | 10 | a stranger probing; a signed-in admin is never throttled by it |
 | `/api/admin/*` correct token | `ADMIN_OK` per IP, `ADMIN_ACTOR` for actor `token` | 300 / 600 | 300 / 600 | scripts |
 | `/api/admin/*` wrong token | `ADMIN_FAIL` per IP | 20 | 10 | token guessing; the correct token is checked first, so wrong guesses never lock the operator out |

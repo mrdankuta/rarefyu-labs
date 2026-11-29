@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { app } from "../src/app";
 import { mountAuth } from "../src/auth-routes";
-import { limiter, resetRateLimits } from "../src/rate-limit";
+import { RATES, limiter, resetRateLimits } from "../src/rate-limit";
 import { ADMIN_AUTH } from "./setup";
 
 // Rate limits on every admin route family (#74). The proxy cannot do this (stock Caddy has no rate_limit module).
@@ -13,15 +13,14 @@ beforeEach(() => resetRateLimits());
 afterEach(() => { for (const k of ENV) delete process.env[k]; });
 
 describe("dashboard API (session path)", () => {
-  test("a dashboard polling every 5 s (and a page load burst) never hits the default limits", async () => {
-    const t0 = Date.now();
-    // 10 minutes of polling 4 endpoints every 5 s, on a simulated clock: 480 calls. Burst first (page load), then paced.
-    const ipCfg = { burst: 240, perMin: 240 }, acCfg = { burst: 120, perMin: 180 };
+  test("six tabs polling 4 endpoints every 5 s (and a page-load burst) never hit the DEFAULT limits", async () => {
+    const t0 = Date.now(), tabs = 6;
     for (let i = 0; i < 12; i++) expect((await dash(admin())).status).toBe(200);
-    for (let tick = 1; tick <= 120; tick++) for (let k = 0; k < 4; k++) {
+    // 10 minutes on a simulated clock against the real default configs: 6 tabs x 4 endpoints x 120 ticks = 2880 calls
+    for (let tick = 1; tick <= 120; tick++) for (let k = 0; k < tabs * 4; k++) {
       const now = t0 + tick * 5000;
-      expect(limiter.take("sim-ip", ipCfg, now).ok).toBe(true);
-      expect(limiter.take("sim-acct", acCfg, now).ok).toBe(true);
+      expect(limiter.take("sim-ip", RATES.dashIp(), now).ok).toBe(true);
+      expect(limiter.take("sim-acct", RATES.dashAccount(), now).ok).toBe(true);
     }
   });
 
