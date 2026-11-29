@@ -4,7 +4,7 @@
 # container itself is the isolation boundary, so the API uses DRIVER=local inside it.
 ARG BASE=rarefyu/base-lab:dev
 
-FROM oven/bun:1 AS build
+FROM oven/bun:1.4.5 AS build
 WORKDIR /app
 COPY package.json bun.lock bun.lockb* ./
 COPY apps/api/package.json ./apps/api/
@@ -12,11 +12,11 @@ COPY apps/web/package.json ./apps/web/
 COPY packages/lab-sdk/package.json ./packages/lab-sdk/
 COPY packages/auth/package.json ./packages/auth/
 COPY e2e/package.json ./e2e/
-RUN bun install
+RUN bun install --frozen-lockfile
 COPY . .
 RUN cd packages/lab-sdk && bun run build && cd ../auth && bun run build && cd ../../apps/web && bun run build
 
-FROM caddy:2 AS caddy
+FROM caddy:2.11.9 AS caddy
 
 FROM ${BASE}
 USER root

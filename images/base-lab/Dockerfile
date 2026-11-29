@@ -1,6 +1,6 @@
 # Base lab image (spec #30). One image: runtimes, tmux, check helpers and the
 # coding agents the courses use. Runs as non-root under Docker + gVisor.
-FROM node:22-bookworm-slim
+FROM node:22.23.5-bookworm-slim
 
 # PIP_BREAK_SYSTEM_PACKAGES: Debian's PEP 668 marker would otherwise make a plain
 # `pip install` fail; the container is disposable, so allow it (venvs also work).
