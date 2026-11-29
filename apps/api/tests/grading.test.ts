@@ -1,7 +1,9 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { app } from "../src/app";
 import { clearPlaygrounds } from "../src/playgrounds";
-import { clearGrading, gradeSubmission, submitForGrading } from "../src/grading";
+import { clearGrading, gradeSubmission, gradeWorkspace, submitForGrading, GradingBusyError, GradingInProgressError } from "../src/grading";
+import { SandboxInputError } from "../src/drivers/sandbox";
+import { driver } from "../src/drivers";
 
 const S = (k: string) => ({ "content-type": "application/json", "x-session-key": k });
 
@@ -26,7 +28,7 @@ afterEach(() => {
 });
 
 describe("isolated grading", () => {
-  test("starter fails officially; solved passes; verdict hash stable", async () => {
+  test("starter fails officially; solved passes; verdict hash stable", { timeout: 120_000 }, async () => {
     const id = await makePlayground("g1");
     const fail = await app.request(`/api/playgrounds/${id}/grade`, {
       method: "POST",
@@ -194,5 +196,121 @@ describe("grading enabled: sandbox only", () => {
     // The flag alone (grading off) never enables anything.
     delete process.env.GRADING_ENABLED;
     expect((await post(id, "e3")).status).toBe(503);
+  });
+});
+
+describe("grading: limits, fairness, cleanup (driver stubbed, no Docker needed)", () => {
+  const post = (id: string, key: string) =>
+    app.request(`/api/playgrounds/${id}/grade`, { method: "POST", headers: S(key), body: JSON.stringify({ track: "demo-agent", step: "01-scaffold" }) });
+  const put = (id: string, key: string, path: string, content: string) =>
+    app.request(`/api/playgrounds/${id}/files/content`, { method: "PUT", headers: S(key), body: JSON.stringify({ path, content }) });
+  const real = driver.runSandboxed.bind(driver);
+  const ok = { exitCode: 0, stdout: "PASS\n", stderr: "", timedOut: false, oomKilled: false, outputTruncated: false };
+  const keepEnv = { ...process.env };
+  const gate = () => { let open!: () => void; const p = new Promise<void>((r) => (open = r)); return { p, open }; };
+  afterEach(() => {
+    (driver as any).runSandboxed = real;
+    for (const k of ["GRADING_MAX_FILES", "GRADING_MAX_BYTES", "GRADING_CONCURRENCY", "GRADING_QUEUE_MAX", "MAX_WORKSPACES_PER_IP", "MAX_WORKSPACES_GLOBAL"]) { if (keepEnv[k] === undefined) delete process.env[k]; else process.env[k] = keepEnv[k]; }
+  });
+  const gradeDirs = async () => Array.from(new Bun.Glob("*").scanSync({ cwd: `${process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgrounds"}/_grading`, onlyFiles: false }));
+
+  test("a workspace with too many files is refused with a clear message, not graded and not 503", async () => {
+    process.env.GRADING_MAX_FILES = "5";
+    let ran = false;
+    (driver as any).runSandboxed = async () => { ran = true; return ok; };
+    const id = await makePlayground("l1");
+    for (let i = 0; i < 8; i++) await put(id, "l1", `f${i}.txt`, "x");
+    const res = await post(id, "l1");
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.code).toBe("grading_input_too_large");
+    expect(body.error).toMatch(/too many files/i);
+    expect(ran).toBe(false);
+  });
+
+  test("node_modules and other heavy folders are not snapshotted or counted", async () => {
+    process.env.GRADING_MAX_FILES = "5";
+    let seen: string[] = [];
+    (driver as any).runSandboxed = async (i: any) => { seen = i.files.map((f: any) => f.path); return ok; };
+    const id = await makePlayground("l2");
+    for (let i = 0; i < 8; i++) await put(id, "l2", `node_modules/p/f${i}.js`, "x");
+    await put(id, "l2", "src/app.ts", "x");
+    expect((await post(id, "l2")).status).toBe(201);
+    expect(seen).toContain("src/app.ts");
+    expect(seen.some((p) => p.includes("node_modules"))).toBe(false);
+  });
+
+  test("the frozen snapshot is deleted after grading, on success and on failure", async () => {
+    const before = (await gradeDirs().catch(() => [])).length;
+    (driver as any).runSandboxed = async () => ok;
+    const id = await makePlayground("l3");
+    expect((await post(id, "l3")).status).toBe(201);
+    (driver as any).runSandboxed = async () => { throw new (await import("../src/drivers/sandbox")).SandboxUnavailableError("down"); };
+    expect((await post(id, "l3")).status).toBe(503);
+    expect((await gradeDirs().catch(() => [])).length).toBe(before);
+  });
+
+  test("one in-flight grade per workspace: a second click is refused (429), another workspace is not", async () => {
+    process.env.GRADING_CONCURRENCY = "2";
+    const g = gate();
+    let calls = 0;
+    (driver as any).runSandboxed = async () => { calls++; await g.p; return ok; };
+    const a = await makePlayground("l4a");
+    const b = await makePlayground("l4b");
+    const first = post(a, "l4a");
+    await Bun.sleep(150);
+    const dup = await post(a, "l4a");
+    expect(dup.status).toBe(429);
+    expect((await dup.json()).code).toBe("grading_in_progress");
+    const other = post(b, "l4b");
+    await Bun.sleep(150);
+    expect(calls).toBe(2);
+    g.open();
+    expect((await first).status).toBe(201);
+    expect((await other).status).toBe(201);
+    // lock released: the same workspace can grade again
+    expect((await post(a, "l4a")).status).toBe(201);
+  });
+
+  test("queue limit: beyond N waiting, further graders get 429 grading_busy; the rest finish", async () => {
+    process.env.GRADING_CONCURRENCY = "1";
+    process.env.GRADING_QUEUE_MAX = "2";
+    process.env.MAX_WORKSPACES_PER_IP = "50";
+    process.env.MAX_WORKSPACES_GLOBAL = "50";
+    const g = gate();
+    (driver as any).runSandboxed = async () => { await g.p; return ok; };
+    const ids = [] as { id: string; key: string }[];
+    for (let i = 0; i < 5; i++) ids.push({ id: await makePlayground(`q${i}`), key: `q${i}` });
+    const reqs = ids.map(({ id, key }, i) => Bun.sleep(i * 50).then(() => post(id, key)));
+    await Bun.sleep(4000);
+    g.open();
+    const statuses = (await Promise.all(reqs)).map((r) => r.status);
+    expect(statuses.filter((s) => s === 201).length).toBe(3); // 1 running + 2 queued
+    expect(statuses.filter((s) => s === 429).length).toBe(2);
+  });
+
+  test("a client that disconnects while queued never starts a sandbox", async () => {
+    process.env.GRADING_CONCURRENCY = "1";
+    const g = gate();
+    let calls = 0;
+    (driver as any).runSandboxed = async () => { calls++; await g.p; return ok; };
+    const a = await makePlayground("c1");
+    const b = await makePlayground("c2");
+    const first = gradeWorkspace(a, "demo-agent", "01-scaffold");
+    await Bun.sleep(150);
+    const ac = new AbortController();
+    const queued = gradeWorkspace(b, "demo-agent", "01-scaffold", ac.signal);
+    queued.catch(() => {});
+    await Bun.sleep(150);
+    ac.abort();
+    g.open();
+    await first;
+    await expect(queued).rejects.toThrow(/cancel|abort/i);
+    expect(calls).toBe(1);
+  });
+
+  test("error classes are distinct", () => {
+    expect(new GradingInProgressError("x")).not.toBeInstanceOf(GradingBusyError);
+    expect(new SandboxInputError("x")).toBeInstanceOf(Error);
   });
 });

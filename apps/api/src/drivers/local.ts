@@ -113,6 +113,13 @@ export class LocalDriver implements ExecDriver {
     return runUnsafeOnHost(input);
   }
 
+  async reapSandboxes(minAgeMs: number) {
+    try {
+      if (Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode !== 0) return { containers: 0, volumes: 0 };
+      return await new DockerSandbox({ image: "unused" }).reap(minAgeMs);
+    } catch { return { containers: 0, volumes: 0 }; }
+  }
+
   async injectCredentials(sessionId: string, files: { path: string; content: string }[]) {
     await this.mustExist(sessionId);
     const home = this.home(sessionId);

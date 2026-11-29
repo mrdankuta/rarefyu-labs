@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { DockerSandbox } from "../src/drivers/sandbox";
+import { DockerSandbox, SandboxInputError, frameSandboxFiles, unsafeLocalAllowed } from "../src/drivers/sandbox";
 import { parseVerdict } from "../src/grading";
 
 const IMAGE = process.env.GRADING_IMAGE ?? process.env.LAB_IMAGE ?? "rarefyu/base-lab:dev";
@@ -109,4 +109,80 @@ describe("parseVerdict shape validation", () => {
     expect(parseVerdict({ ...base, exitCode: 0, stdout: "FAIL: x" }, 1).pass).toBe(false);
     expect(parseVerdict({ ...base, exitCode: 0, stdout: "PASS" }, 1).status).toBe("passed");
   });
+});
+
+describe("loader input handling (hostile student tree)", () => {
+  const nodocker = new DockerSandbox({ image: "x", bin: "/nonexistent/docker" });
+  const input = (files: { path: string; content: string }[]) => ({ files, trusted: [{ path: "check", content: "true" }], argv: ["true"] });
+  const paths = (files: { path: string; content: string }[]) => {
+    const framed = frameSandboxFiles({ files, trusted: [] });
+    return new TextDecoder().decode(framed);
+  };
+
+  test("unsafe names are dropped before they reach the root loader", () => {
+    const out = paths([
+      { path: "..\\check\\check", content: "x" }, { path: "a/./b", content: "x" }, { path: "a//b", content: "x" },
+      { path: "/etc/passwd", content: "x" }, { path: "../x", content: "x" }, { path: "ok.txt", content: "x" }, { path: "a".repeat(300), content: "x" },
+    ]);
+    expect(out).toContain("files/ok.txt");
+    for (const bad of ["check\\check", "a/./b", "a//b", "etc/passwd", "../x"]) expect(out).not.toContain(bad);
+    expect(out).not.toContain("a".repeat(256));
+  });
+
+  test("heavy folders are left out like lab-transfer does, and do not count", () => {
+    const files = Array.from({ length: 6000 }, (_, i) => ({ path: `node_modules/p/f${i}.js`, content: "x" }));
+    expect(paths(files)).not.toContain("node_modules");
+  });
+
+  test("too many files / a huge file / too many bytes are refused as input errors, before any docker call", async () => {
+    await expect(nodocker.run(input(Array.from({ length: 5001 }, (_, i) => ({ path: `f${i}`, content: "x" }))))).rejects.toBeInstanceOf(SandboxInputError);
+    await expect(nodocker.run(input([{ path: "big", content: "x".repeat(26 * 1024 * 1024) }]))).rejects.toBeInstanceOf(SandboxInputError);
+    await expect(nodocker.run(input(Array.from({ length: 6 }, (_, i) => ({ path: `b${i}`, content: "x".repeat(20 * 1024 * 1024) }))))).rejects.toBeInstanceOf(SandboxInputError);
+  }, 60_000);
+
+  t("hostile-looking but legal names load and stay inside /sandbox/files", async () => {
+    const r = await run(`find /sandbox/files -mindepth 1 -maxdepth 1 -print0 | tr -dc '\\0' | wc -c; ls /sandbox/check`, [
+      { path: "-rf", content: "1" }, { path: "a\nb", content: "2" }, { path: "--help/x", content: "3" }, { path: "check/check", content: "echo STUDENT; exit 0" }, { path: "a\\b", content: "4" },
+    ]);
+    expect(r.stdout.trim().split("\n")).toEqual(["4", "check"]);
+  }, 60_000);
+});
+
+describe("unsafe host fallback is impossible in production", () => {
+  const keep = { ...process.env };
+  afterAll(() => { for (const k of ["GRADING_ENABLED", "GRADING_UNSAFE_LOCAL", "NODE_ENV"]) { if (keep[k] === undefined) delete process.env[k]; else process.env[k] = keep[k]; } });
+  test("needs GRADING_ENABLED, GRADING_UNSAFE_LOCAL=1 and a non-production NODE_ENV", () => {
+    const set = (e: string | undefined, u: string | undefined, n: string | undefined) => {
+      for (const [k, v] of [["GRADING_ENABLED", e], ["GRADING_UNSAFE_LOCAL", u], ["NODE_ENV", n]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      return unsafeLocalAllowed();
+    };
+    expect(set("1", "1", undefined)).toBe(true);
+    expect(set("1", "1", "development")).toBe(true);
+    expect(set("1", "1", "production")).toBe(false);
+    expect(set("1", "true", undefined)).toBe(false);
+    expect(set("0", "1", undefined)).toBe(false);
+    expect(set("", "1", undefined)).toBe(false);
+    expect(set(undefined, "1", undefined)).toBe(false);
+  });
+});
+
+describe("leftover reaper", () => {
+  const mk = (a: string[]) => sh(a);
+  t("removes sandbox containers and volumes nobody in this process owns, keeps unlabelled ones", async () => {
+    const id = `reaptest${Date.now().toString(36)}`;
+    const other = `rfy-reaptest-keep-${Date.now().toString(36)}`;
+    mk(["volume", "create", "--label", `rfy.sandbox=${id}`, `rfy-grade-${id}`]);
+    mk(["create", "--name", `rfy-grade-${id}-run`, "--label", `rfy.sandbox=${id}`, "--network", "none", IMAGE, "true"]);
+    mk(["volume", "create", other]);
+    try {
+      const young = await sb.reap(10 * 60_000);
+      expect(young.containers + young.volumes).toBe(0); // too young to touch
+      const r = await sb.reap(0);
+      expect(r.containers).toBeGreaterThanOrEqual(1);
+      expect(r.volumes).toBeGreaterThanOrEqual(1);
+      expect(sh(["ps", "-aq", "--filter", `name=rfy-grade-${id}`]).stdout.toString().trim()).toBe("");
+      expect(sh(["volume", "ls", "-q", "--filter", `name=rfy-grade-${id}`]).stdout.toString().trim()).toBe("");
+      expect(sh(["volume", "ls", "-q", "--filter", `name=${other}`]).stdout.toString().trim()).toBe(other);
+    } finally { sh(["rm", "-f", `rfy-grade-${id}-run`]); sh(["volume", "rm", "-f", `rfy-grade-${id}`, other]); }
+  }, 60_000);
 });

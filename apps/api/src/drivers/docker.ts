@@ -294,6 +294,10 @@ export class DockerDriver implements ExecDriver {
     return sandbox.run(input);
   }
 
+  async reapSandboxes(minAgeMs: number) {
+    return new DockerSandbox({ bin: this.bin, image: this.image }).reap(minAgeMs).catch(() => ({ containers: 0, volumes: 0 }));
+  }
+
   async archiveZip(sessionId: string, sub = "", opts?: { heavy?: boolean }): Promise<ReadableStream<Uint8Array>> {
     await this.ensureRunning(sessionId);
     const proc = Bun.spawn(

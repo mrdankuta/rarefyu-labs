@@ -59,8 +59,8 @@ import {
   takeNotices,
 } from "./teach";
 import { decideCall, getAudit as getAgentAudit, getPending, redact, submitRun } from "./agent";
-import { SandboxUnavailableError } from "./drivers/sandbox";
-import { GRADING_DISABLED_CODE, GradingBusyError, getGrade, gradingEnabled, getSubmission, gradeSubmission, submitForGrading } from "./grading";
+import { SandboxInputError, SandboxUnavailableError } from "./drivers/sandbox";
+import { GRADING_DISABLED_CODE, GradingBusyError, GradingCancelledError, GradingInProgressError, getGrade, gradingEnabled, getSubmission, gradeWorkspace } from "./grading";
 import { noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisionStart, renderMetrics } from "./metrics";
 
 /** Slice-1 stub store. Slice 2 replaces with Postgres + quota checks. */
@@ -901,15 +901,17 @@ app.post("/api/playgrounds/:id/grade", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   if (!body.track || !body.step) return c.json({ error: "need {track, step}" }, 400);
   try {
-    const sub = await submitForGrading(c.req.param("id"), String(body.track), String(body.step));
-    const grade = await gradeSubmission(sub.id);
-    return c.json({ submission: sub, grade }, 201);
+    const { submission, grade } = await gradeWorkspace(c.req.param("id"), String(body.track), String(body.step), c.req.raw.signal);
+    return c.json({ submission, grade }, 201);
   } catch (err) {
     if (err instanceof SandboxUnavailableError) {
       console.error("[grading] sandbox unavailable:", err.message);
       return c.json({ error: "grading is unavailable", code: "grading_sandbox_unavailable" }, 503);
     }
-    if (err instanceof GradingBusyError) return c.json({ error: err.message, code: "grading_busy" }, 429);
+    if (err instanceof SandboxInputError) return c.json({ error: err.message, code: "grading_input_too_large" }, 400);
+    if (err instanceof GradingInProgressError) return c.json({ error: err.message, code: "grading_in_progress" }, 429);
+    if (err instanceof GradingBusyError) return c.json({ error: err.message, code: "grading_busy" }, 429, { "retry-after": "10" });
+    if (err instanceof GradingCancelledError) return c.json({ error: err.message, code: "grading_cancelled" }, 499 as any);
     return c.json({ error: (err as Error).message }, 400);
   }
 });

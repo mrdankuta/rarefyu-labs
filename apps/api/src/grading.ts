@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { driver } from "./drivers";
-import { SandboxUnavailableError, gradingEnabled } from "./drivers/sandbox";
+import { HEAVY_DIRS, SandboxInputError, SandboxUnavailableError, gradingEnabled } from "./drivers/sandbox";
 import type { SandboxResult } from "./drivers/types";
 import { stepCheckBundle } from "./tracks";
 import { getPlayground } from "./playgrounds";
@@ -58,6 +58,8 @@ const grades = new Map<string, Grade>(); // submissionId → grade (write-once)
 export function clearGrading() {
   submissions.clear();
   grades.clear();
+  inFlight.clear();
+  gradeCount.clear();
 }
 
 const GRADE_ROOT = () => `${process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgrounds"}/_grading`;
@@ -70,23 +72,47 @@ function hashFileTree(files: { path: string; content: string }[]): string {
   return h.digest("hex");
 }
 
+const intEnv = (k: string, d: number) => { const n = Number(process.env[k]); return Number.isFinite(n) && n > 0 ? Math.floor(n) : d; };
+const SNAP_MAX_DEPTH = 12;
+const SNAP_MAX_MS = 90_000;
+
+/**
+ * Depth-first walk via the driver (dotfiles excluded by listFiles). Bounded: heavy folders (node_modules, .git, ...)
+ * are skipped, and the file count, total bytes, depth and wall time are capped, so a hostile tree cannot make the API
+ * walk millions of entries. Over a cap = SandboxInputError (a clear 400 for the student).
+ */
 async function snapshotWorkspace(sessionId: string): Promise<{ path: string; content: string }[]> {
-  // Depth-first walk via driver listing (dotfiles excluded by listFiles).
+  const maxFiles = intEnv("GRADING_MAX_FILES", 300);
+  const maxBytes = intEnv("GRADING_MAX_BYTES", 10 * 1024 * 1024);
+  const deadline = Date.now() + SNAP_MAX_MS;
   const out: { path: string; content: string }[] = [];
-  const walk = async (sub: string) => {
+  let bytes = 0;
+  let entries = 0;
+  const tooMany = () => new SandboxInputError(`too many files to grade (limit ${maxFiles}). Remove build output or unused folders.`);
+  const walk = async (sub: string, depth: number) => {
+    if (depth > SNAP_MAX_DEPTH) throw new SandboxInputError(`folders are nested too deeply to grade (limit ${SNAP_MAX_DEPTH})`);
     for (const e of await driver.listFiles(sessionId, sub)) {
-      if (e.type === "dir") await walk(e.path);
-      else {
+      if (Date.now() > deadline) throw new SandboxInputError("your workspace took too long to read for grading; remove unused files");
+      if (++entries > maxFiles * 2) throw tooMany();
+      const name = e.path.split("/").pop()!;
+      if (e.type === "dir") {
+        if (!HEAVY_DIRS.has(name)) await walk(e.path, depth + 1);
+      } else {
         try {
           const r = await driver.readFile(sessionId, e.path);
-          if (!r.truncated) out.push({ path: e.path, content: r.content });
-        } catch {
-          /* binary/unreadable: excluded from the commit, noted in log */
+          if (r.truncated) continue;
+          if (out.length + 1 > maxFiles) throw tooMany();
+          bytes += r.content.length;
+          if (bytes > maxBytes) throw new SandboxInputError(`your files are too large to grade (limit ${Math.round(maxBytes / 1024 / 1024)} MB)`);
+          out.push({ path: e.path, content: r.content });
+        } catch (err) {
+          if (err instanceof SandboxInputError) throw err;
+          /* binary/unreadable: excluded from the commit */
         }
       }
     }
   };
-  await walk("");
+  await walk("", 0);
   return out;
 }
 
@@ -161,15 +187,21 @@ export function parseVerdict(r: SandboxResult, timeoutMs: number): Verdict {
 // Bound concurrent sandboxes so a class pressing Submit at once cannot exhaust the host.
 let running = 0;
 const waiters: (() => void)[] = [];
-const MAX_QUEUE = 50;
+const MAX_QUEUE = () => intEnv("GRADING_QUEUE_MAX", 50);
 export class GradingBusyError extends Error {}
-async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
+/** This workspace already has a grade running or queued. */
+export class GradingInProgressError extends Error {}
+export class GradingCancelledError extends Error {}
+async function withSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const max = Math.max(1, Number(process.env.GRADING_CONCURRENCY ?? 2));
+  if (signal?.aborted) throw new GradingCancelledError("grading cancelled: client disconnected");
   if (running >= max) {
-    if (waiters.length >= MAX_QUEUE) throw new GradingBusyError("grading is busy, try again in a moment");
+    if (waiters.length >= MAX_QUEUE()) throw new GradingBusyError("grading is busy, try again in a moment");
     await new Promise<void>((res) => waiters.push(res));
   } else running++;
   try {
+    // Slot is ours. A client that left while queued never starts a sandbox.
+    if (signal?.aborted) throw new GradingCancelledError("grading cancelled: client disconnected");
     return await fn();
   } finally {
     const next = waiters.shift();
@@ -179,7 +211,7 @@ async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** Grade a submission inside a throwaway sandbox. Deterministic for passes/fails; write-once. */
-export async function gradeSubmission(submissionId: string): Promise<Grade> {
+export async function gradeSubmission(submissionId: string, signal?: AbortSignal): Promise<Grade> {
   assertGradingEnabled();
   const existing = grades.get(submissionId);
   if (existing) return existing; // write-once: same commit, same verdict
@@ -189,17 +221,25 @@ export async function gradeSubmission(submissionId: string): Promise<Grade> {
   const frozen: { path: string; content: string }[] = await Bun.file(
     `${GRADE_ROOT()}/${sub.id}/_files.json`,
   ).json();
+  // The frozen copy has served its purpose once the sandbox has it: never let these accumulate on disk.
+  const dropFrozen = () => Bun.$`rm -rf ${GRADE_ROOT()}/${sub.id}`.quiet().nothrow();
   // Check script + fail.sh come from the TRACK, never from the learner session.
   const trusted = await stepCheckBundle(sub.track, sub.step);
   const timeoutMs = GRADE_TIMEOUT_MS();
-  const result = await withSlot(() =>
-    driver.runSandboxed({
-      files: frozen.filter((f) => !f.path.includes("..")),
-      trusted,
-      argv: ["bash", "/sandbox/check/check"],
-      timeoutMs,
-    }),
-  );
+  let result: SandboxResult;
+  try {
+    result = await withSlot(() =>
+      driver.runSandboxed({
+        files: frozen.filter((f) => !f.path.includes("..")),
+        trusted,
+        argv: ["bash", "/sandbox/check/check"],
+        timeoutMs,
+      }),
+      signal,
+    );
+  } finally {
+    await dropFrozen();
+  }
   const verdict = parseVerdict(result, timeoutMs);
   const verdictHash = createHash("sha256")
     .update(`${sub.commitHash}:${verdict.pass}:${JSON.stringify(verdict.failures)}`)
@@ -225,4 +265,37 @@ export function getSubmission(id: string) {
 
 export function getGrade(submissionId: string) {
   return grades.get(submissionId);
+}
+
+const inFlight = new Set<string>();
+const gradeCount = new Map<string, number>();
+const MAX_GRADES_PER_WORKSPACE = 200;
+
+/**
+ * The one entry point for the route: snapshot + grade, with ONE grade per workspace at a time (a student cannot hold
+ * several queue places), a per-workspace total, and cancellation when the client disconnects while queued.
+ */
+export async function gradeWorkspace(sessionId: string, track: string, step: string, signal?: AbortSignal): Promise<{ submission: Submission; grade: Grade }> {
+  assertGradingEnabled();
+  if (inFlight.has(sessionId)) throw new GradingInProgressError("a grade for this workspace is already running; wait for it to finish");
+  if ((gradeCount.get(sessionId) ?? 0) >= MAX_GRADES_PER_WORKSPACE) throw new GradingBusyError("too many grades for this workspace");
+  inFlight.add(sessionId);
+  try {
+    gradeCount.set(sessionId, (gradeCount.get(sessionId) ?? 0) + 1);
+    const submission = await submitForGrading(sessionId, track, step);
+    try {
+      const grade = await gradeSubmission(submission.id, signal);
+      return { submission, grade };
+    } catch (e) {
+      submissions.delete(submission.id);
+      throw e;
+    }
+  } finally {
+    inFlight.delete(sessionId);
+  }
+}
+
+/** Boot-time: remove frozen snapshots a crash left behind. */
+export async function sweepGradeDirs() {
+  await Bun.$`find ${GRADE_ROOT()} -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} +`.quiet().nothrow();
 }

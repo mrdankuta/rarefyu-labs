@@ -41,9 +41,23 @@ export function gradingEnabled(): boolean {
   return ["1", "true"].includes((process.env.GRADING_ENABLED ?? "").trim().toLowerCase());
 }
 
-/** Dev/tests only: lets the LOCAL driver run a check as a plain host process when Docker is unavailable. */
+/**
+ * The student's own files are the problem (too many / too big), not the platform: shown to the student as a 400.
+ * Distinct from SandboxUnavailableError (503), which means "the platform cannot grade right now".
+ */
+export class SandboxInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SandboxInputError";
+  }
+}
+
+/**
+ * Dev/tests only: lets the LOCAL driver run a check as a plain host process when Docker is unavailable.
+ * Never in production (NODE_ENV=production), and the production compose neither sets nor forwards it.
+ */
 export function unsafeLocalAllowed(): boolean {
-  return gradingEnabled() && process.env.GRADING_UNSAFE_LOCAL === "1";
+  return gradingEnabled() && process.env.GRADING_UNSAFE_LOCAL === "1" && process.env.NODE_ENV !== "production";
 }
 
 export interface DockerSandboxOptions {
@@ -65,16 +79,38 @@ const DEFAULTS = {
   stderrBytes: 16 * 1024,
 };
 
-const SAFE_REL = (p: string) => p.length > 0 && p.length <= 400 && !p.includes("\0") && !p.startsWith("/") && !p.split("/").includes("..");
+/** Same caps as `lab-transfer put` (images/base-lab/lab-transfer), enforced here first so a too-big tree is a clear 400, not a loader crash. */
+export const SANDBOX_LIMITS = { files: 5000, file: 25 * 1024 * 1024, total: 100 * 1024 * 1024 };
+/** Folders `lab-transfer` skips (and the grading snapshot never reads). */
+export const HEAVY_DIRS = new Set(["node_modules", ".git", ".svelte-kit", ".next", ".cache", "__pycache__", ".venv", "__MACOSX"]);
+
+/**
+ * A path is only handed to the (root) loader if it is a plain relative path: no NUL, no backslash (lab-transfer would
+ * turn `..\x` into `../x` and abort), no empty/`.`/`..` segments, nothing over 255 bytes per component.
+ */
+const SAFE_REL = (p: string) =>
+  p.length > 0 && p.length <= 400 && !p.includes("\0") && !p.includes("\\") && !p.startsWith("/")
+  && p.split("/").every((seg) => seg !== "" && seg !== "." && seg !== ".." && new TextEncoder().encode(seg).length <= 255);
 
 export function frameSandboxFiles(input: Pick<SandboxInput, "files" | "trusted">): Uint8Array {
   const enc = new TextEncoder();
-  const all = [
-    ...input.files.filter((f) => SAFE_REL(f.path)).map((f) => ({ path: `files/${f.path}`, data: enc.encode(f.content) })),
-    ...input.trusted.filter((f) => SAFE_REL(f.path)).map((f) => ({ path: `check/${f.path}`, data: enc.encode(f.content) })),
-  ];
+  const student = input.files
+    .filter((f) => SAFE_REL(f.path) && !f.path.split("/").some((seg) => HEAVY_DIRS.has(seg)))
+    .map((f) => ({ path: `files/${f.path}`, data: enc.encode(f.content) }));
+  const trusted = input.trusted.filter((f) => SAFE_REL(f.path)).map((f) => ({ path: `check/${f.path}`, data: enc.encode(f.content) }));
+  const all = [...student, ...trusted];
+  if (all.length > SANDBOX_LIMITS.files) throw new SandboxInputError(`too many files to grade (${all.length}; limit ${SANDBOX_LIMITS.files}). Remove build output or unused folders.`);
+  let total = 0;
+  for (const f of all) {
+    if (f.data.length > SANDBOX_LIMITS.file) throw new SandboxInputError(`a file is larger than ${SANDBOX_LIMITS.file / 1024 / 1024} MB (${f.path.replace(/^files\//, "")})`);
+    total += f.data.length;
+  }
+  if (total > SANDBOX_LIMITS.total) throw new SandboxInputError(`your files are larger than ${SANDBOX_LIMITS.total / 1024 / 1024} MB together`);
   return frameFiles(all);
 }
+
+/** Sandbox ids this process is using right now: the reaper never touches them. */
+const active = new Set<string>();
 
 export class DockerSandbox {
   private bin: string;
@@ -152,13 +188,17 @@ export class DockerSandbox {
   }
 
   async run(input: SandboxInput): Promise<SandboxResult> {
+    const framed = frameSandboxFiles(input); // throws SandboxInputError before anything touches Docker
     await this.assertRuntime();
     const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
     const vol = `${SANDBOX_PREFIX}${id}`;
+    active.add(id);
     try {
       const v = await this.docker(this.volumeArgv(id));
       if (v.exitCode !== 0) throw new SandboxUnavailableError(`sandbox volume: ${v.stderr.trim()}`);
-      const load = await this.docker(this.loaderArgv(id), frameSandboxFiles(input));
+      const load = await this.docker(this.loaderArgv(id), framed);
+      // lab-transfer exits 2 for input it refuses (its `die`): the student's tree. Anything else is the platform.
+      if (load.exitCode === 2) throw new SandboxInputError(`your files could not be loaded for grading: ${load.stderr.trim().split("\n").pop()?.slice(0, 200) ?? "refused"}`);
       if (load.exitCode !== 0) throw new SandboxUnavailableError(`sandbox load failed: ${(load.stderr || load.stdout).trim().slice(0, 300)}`);
       return await this.runCheck(id, input);
     } finally {
@@ -167,7 +207,38 @@ export class DockerSandbox {
         this.docker(["rm", "-f", "-v", `${vol}-load`], undefined, 20_000),
       ]);
       await this.docker(["volume", "rm", "-f", vol], undefined, 20_000).catch(() => {});
+      active.delete(id);
     }
+  }
+
+  /**
+   * Remove sandbox containers and volumes (label rfy.sandbox) that no running grade in this process owns and that are
+   * at least `minAgeMs` old: leftovers of an API crash/restart or a docker call that failed mid-cleanup.
+   * Runs at API start and periodically; never touches anything without the label.
+   */
+  async reap(minAgeMs = 10 * 60_000): Promise<{ containers: number; volumes: number }> {
+    const out = { containers: 0, volumes: 0 };
+    const now = Date.now();
+    const old = (iso: string) => { const t = Date.parse(iso.trim()); return Number.isFinite(t) && now - t >= minAgeMs; };
+    const lines = (r: { stdout: string }) => r.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+    const mine = (id: string) => active.has(id);
+    const ps = await this.docker(["ps", "-a", "--filter", `label=${SANDBOX_LABEL}`, "--format", `{{.Names}}\t{{.Label "${SANDBOX_LABEL}"}}`], undefined, 20_000);
+    for (const l of ps.exitCode === 0 ? lines(ps) : []) {
+      const [name, id] = l.split("\t");
+      if (!name?.startsWith(SANDBOX_PREFIX) || !id || mine(id)) continue;
+      const created = await this.docker(["inspect", "--format", "{{.Created}}", name], undefined, 15_000);
+      if (created.exitCode !== 0 || !old(created.stdout)) continue;
+      if ((await this.docker(["rm", "-f", "-v", name], undefined, 20_000)).exitCode === 0) out.containers++;
+    }
+    const vl = await this.docker(["volume", "ls", "--filter", `label=${SANDBOX_LABEL}`, "--format", `{{.Name}}\t{{.Label "${SANDBOX_LABEL}"}}`], undefined, 20_000);
+    for (const l of vl.exitCode === 0 ? lines(vl) : []) {
+      const [name, id] = l.split("\t");
+      if (!name?.startsWith(SANDBOX_PREFIX) || !id || mine(id)) continue;
+      const created = await this.docker(["volume", "inspect", "--format", "{{.CreatedAt}}", name], undefined, 15_000);
+      if (created.exitCode !== 0 || !old(created.stdout)) continue;
+      if ((await this.docker(["volume", "rm", "-f", name], undefined, 20_000)).exitCode === 0) out.volumes++;
+    }
+    return out;
   }
 
   private async runCheck(id: string, input: SandboxInput): Promise<SandboxResult> {

@@ -89,6 +89,8 @@ export interface ExecDriver {
    * Throws SandboxUnavailableError when no sandbox can be provided (the caller must not fall back to the host).
    */
   runSandboxed(input: SandboxInput): Promise<SandboxResult>;
+  /** Remove grading-sandbox leftovers (containers/volumes labelled rfy.sandbox) older than `minAgeMs`. Never throws. */
+  reapSandboxes(minAgeMs: number): Promise<{ containers: number; volumes: number }>;
   /**
    * Write private files under the learner's home (paths relative to it, e.g.
    * ".local/share/opencode/auth.json"). Contents never appear in argv; files are
