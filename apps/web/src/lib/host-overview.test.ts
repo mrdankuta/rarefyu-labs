@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bootLevel, failureLevel, formatBytes, formatSeconds, headroomLevel, loadLevel, memLevel, parseOverview } from "./host-overview";
+import { bootLevel, failureLevel, formatBytes, formatSeconds, headroomLevel, loadLevel, memLevel, parseOverview, staleAgoLabel } from "./host-overview";
 
 const GB = 1024 ** 3, MB = 1024 ** 2;
 describe("formatting", () => {
@@ -64,5 +64,17 @@ describe("unknown host figures show a dash, never 0 or NaN", () => {
     expect(formatBytes(Number.NaN)).toBe("–");
     expect(memLevel(null, null)).toBe("unknown");
     expect(memLevel(null, 1000 * MB)).toBe("unknown");
+  });
+});
+
+describe("staleAgoLabel", () => {
+  test("formats elapsed age in seconds and minutes, and returns null on missing/invalid ISO", () => {
+    const base = 1_700_000_000_000;
+    const iso = new Date(base).toISOString();
+    expect(staleAgoLabel(iso, base)).toBe("Last updated 0 s ago");
+    expect(staleAgoLabel(iso, base + 14_000)).toBe("Last updated 14 s ago");
+    expect(staleAgoLabel(iso, base + 120_000)).toBe("Last updated 2 min ago");
+    expect(staleAgoLabel(null, base)).toBeNull();
+    expect(staleAgoLabel("not-a-date", base)).toBeNull();
   });
 });

@@ -71,3 +71,15 @@ export const updatedLabel = (iso: string | null) => {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? null : `Updated ${d.toLocaleTimeString([], { hour12: false })}`;
 };
+
+/** "Last updated 14 s ago" / "Last updated 2 min ago" while a poll is failing, or null on missing/invalid ISO. */
+export function staleAgoLabel(iso: string | null, now = Date.now()): string | null {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return null;
+  const sec = Math.max(0, Math.floor((now - t) / 1000));
+  if (sec < 60) return `Last updated ${sec} s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `Last updated ${min} min ago`;
+  return `Last updated ${Math.floor(min / 60)} h ago`;
+}

@@ -1,17 +1,19 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { ADMIN_CHANGED } from "$lib/admin-actions";
   import { signInUrl } from "$lib/admin-gate";
   import { outcomeFromStatus, startPoller, type PollOutcome } from "$lib/poller";
   import {
     bootLevel, failureLevel, formatBytes, formatLoad, formatPct, formatSeconds, headroomLevel, LEVEL_WORD, loadLevel, memLevel,
-    parseOverview, updatedLabel, type Level, type Overview,
+    parseOverview, staleAgoLabel, updatedLabel, type Level, type Overview,
   } from "$lib/host-overview";
 
-  // The admin top bar (#73): counts and numbers from GET /api/dash/overview, polled like the workspace table.
+  // The admin top bar (#73): counts and numbers from GET /api/dash/overview, polled via the shared poller (#73).
   let ov = $state<Overview | null>(null);
   let updatedAt = $state<string | null>(null);
-  let problem = $state<"" | "rate" | "error">("");
+  let problem = $state<"" | "rate" | "error" | "forbidden">("");
   let waitSec = $state(0);
+  let now = $state(Date.now());
 
   onMount(() => {
     const poller = startPoller({
@@ -23,19 +25,40 @@
         const parsed = parseOverview(await res.json().catch(() => null));
         if (!parsed) return { kind: "error" };
         ov = parsed;
-        updatedAt = new Date().toISOString();
+        const ts = Date.now();
+        updatedAt = new Date(ts).toISOString();
+        now = ts;
         return out;
       },
       onOutcome: (o) => {
+        if (o.kind === "auth") {
+          if (o.status === 401) {
+            window.dispatchEvent(new Event("admin:signing-out")); // stop sibling pollers too so only one redirect fires
+            location.assign(signInUrl("/admin"));
+            return;
+          }
+          problem = "forbidden";
+          waitSec = 0;
+          return;
+        }
         problem = o.kind === "rate" ? "rate" : o.kind === "error" ? "error" : "";
         waitSec = o.kind === "rate" ? (o.retryAfterSec ?? 10) : 0;
-        // Signed out or no longer an admin: stop and let the server-side gate decide what to show.
-        if (o.kind === "auth") location.assign(signInUrl("/admin"));
+        if (problem !== "") now = Date.now();
       },
     });
+    const ageTick = setInterval(() => {
+      if (problem !== "" && !document.hidden) now = Date.now();
+    }, 1000);
+    const onChanged = () => poller.pollNow();
     const quiet = () => poller.stop(); // the page is signing out; its own redirect wins
+    document.addEventListener(ADMIN_CHANGED, onChanged);
     window.addEventListener("admin:signing-out", quiet);
-    return () => { window.removeEventListener("admin:signing-out", quiet); poller.stop(); };
+    return () => {
+      document.removeEventListener(ADMIN_CHANGED, onChanged);
+      window.removeEventListener("admin:signing-out", quiet);
+      clearInterval(ageTick);
+      poller.stop();
+    };
   });
 
   const cls = (l: Level) => `lvl-${l}`;
@@ -49,19 +72,24 @@
   const mmLevel = $derived<Level>(h ? memLevel(h.memAvailableBytes, h.memTotalBytes) : "unknown");
   const bLevel = $derived<Level>(p ? bootLevel(p.bootP95Ms) : "unknown");
   const fLevel = $derived<Level>(p ? failureLevel(p.ok, p.failed) : "unknown");
-  const stamp = $derived(updatedLabel(updatedAt));
+  const stamp = $derived(
+    problem
+      ? (updatedAt ? staleAgoLabel(updatedAt, now) : "Unavailable")
+      : (updatedLabel(updatedAt) ?? "Loading…"),
+  );
 </script>
 
-<section class="ov" class:stale={problem !== "" && ov !== null} aria-label="Host overview" data-testid="host-overview" data-state={ov ? (problem ? "stale" : "ready") : "loading"}>
+<section class="ov" class:stale={problem !== "" && ov !== null} aria-label="Host overview" data-testid="host-overview" data-state={ov ? (problem ? "stale" : "ready") : (problem ? "error" : "loading")}>
   <div class="head">
     <h2>Host</h2>
     <span class="badges">
       {#if ov?.creation.paused}<span class="badge crit" data-testid="badge-paused"><span aria-hidden="true">⏸</span> New workspaces paused</span>{/if}
       {#if ov?.creation.diskLow}<span class="badge crit" data-testid="badge-disk-low"><span aria-hidden="true">▲</span> Disk low: creation refused</span>{/if}
-      {#if problem === "rate"}<span class="badge warn" data-testid="badge-stale">Slowed down: retrying in about {waitSec} s</span>
+      {#if problem === "forbidden"}<span class="badge crit" data-testid="badge-stale">Access revoked: not an admin</span>
+      {:else if problem === "rate"}<span class="badge warn" data-testid="badge-stale">Slowed down: retrying in about {waitSec} s</span>
       {:else if problem === "error"}<span class="badge warn" data-testid="badge-stale">Out of date: can't reach the server</span>{/if}
     </span>
-    <span class="stamp muted" data-testid="overview-updated">{stamp ?? "Loading…"}</span>
+    <span class="stamp muted" data-testid="overview-updated">{stamp}</span>
   </div>
 
   <dl class="grid">
@@ -78,7 +106,7 @@
     <div class="tile {cls(ldLevel)}" data-testid="tile-load">
       <dt>Load (1 / 5 / 15 min)</dt>
       <dd class="val">{h ? `${formatLoad(h.load[0])} / ${formatLoad(h.load[1])} / ${formatLoad(h.load[2])}` : "–"} {#if word(ldLevel)}<span class="lvl">{word(ldLevel)}</span>{/if}</dd>
-      <dd class="sub">{h ? `${h.cpus} CPU${h.cpus === 1 ? "" : "s"}` : " "}</dd>
+      <dd class="sub">{h ? (h.cpus > 0 ? `${h.cpus} CPU${h.cpus === 1 ? "" : "s"}` : "CPUs unknown") : " "}</dd>
     </div>
     <div class="tile {cls(mmLevel)}" data-testid="tile-memory">
       <dt>Memory available</dt>
