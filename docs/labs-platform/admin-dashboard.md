@@ -20,7 +20,7 @@ Admin = a signed-in account whose `role` is `admin`, OR whose email is in `ADMIN
    This sets `role=admin` and a verified email in one step: it is the vouching step.
 4. Allowlist only (you made the account some other way): nothing sends verification mail, so mark it verified by hand, or the allowlist is ignored:
    ```sh
-   $DC exec postgres psql -U labs -c "UPDATE \"user\" SET \"emailVerified\" = true WHERE email = 'you@example.com';"
+   $DC exec postgres psql -U labs -c "UPDATE \"user\" SET email_verified = true WHERE email = 'you@example.com';"
    ```
 5. Sign in at `/sign-in`, open `/admin`. Run `sudo infra/preclass-check.sh`: the "admin dashboard" section must have no FAIL.
 
@@ -30,13 +30,13 @@ Role and verification are read from the database on every request (no cookie cac
 
 ```sh
 # grant (or just re-run create-admin.ts, which also sets a password)
-$DC exec postgres psql -U labs -c "UPDATE \"user\" SET role = 'admin', \"emailVerified\" = true WHERE email = 'person@example.com';"
+$DC exec postgres psql -U labs -c "UPDATE \"user\" SET role = 'admin', email_verified = true WHERE email = 'person@example.com';"
 # revoke
 $DC exec postgres psql -U labs -c "UPDATE \"user\" SET role = 'user' WHERE email = 'person@example.com';"
 # list who is an admin
-$DC exec postgres psql -U labs -c "SELECT email, role, \"emailVerified\" FROM \"user\" WHERE role = 'admin';"
+$DC exec postgres psql -U labs -c "SELECT email, role, email_verified FROM \"user\" WHERE role = 'admin';"
 ```
-If the person is also in `ADMIN_EMAILS` (and verified), revoking the role is not enough: remove the email from `.env` and `$DC up -d api`, or set `"emailVerified" = false`. To cut one person off immediately you can also delete their rows in `session` (`DELETE FROM session WHERE "userId" = (SELECT id FROM "user" WHERE email = '...');`), though a revoked role already stops the next request.
+If the person is also in `ADMIN_EMAILS` (and verified), revoking the role is not enough: remove the email from `.env` and `$DC up -d api`, or set `email_verified = false`. To cut one person off immediately you can also delete their rows in `session` (`DELETE FROM session WHERE user_id = (SELECT id FROM "user" WHERE email = '...');`), though a revoked role already stops the next request.
 
 ## 3. Break-glass: locked out
 

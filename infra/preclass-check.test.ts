@@ -46,7 +46,7 @@ case "$a" in
   "exec c-caddy cat /etc/caddy/Caddyfile") if has stale; then echo "# old"; else cat "${REPO}/infra/Caddyfile"; fi ;;
   "exec c-caddy cat /etc/caddy/cloudflare-ips.caddy") cat "${REPO}/infra/cloudflare-ips.caddy" ;;
   "exec c-postgres cat /var/lib/postgresql/data/PG_VERSION") echo 16 ;;
-  "exec c-postgres psql "*) if has nomigrate; then echo "3|0"; elif has pgdown; then :; else echo "7|2"; fi ;;
+  "exec c-postgres psql "*) if has nomigrate; then echo "3|0"; elif has pgdown; then :; else case "$*" in *"'role','email_verified'"*) echo "7|2" ;; *) echo "7|1" ;; esac; fi ;; # the real column is snake_case (email_verified): a query naming another spelling finds 1 column, as on a real database
   "image inspect "*) exit 0 ;;
   "network create "*) exit 0 ;;
   "network inspect -f {{(index .IPAM.Config 0).Gateway}} "*) echo 10.200.0.1 ;;

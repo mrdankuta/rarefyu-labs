@@ -366,10 +366,10 @@ if [ "$DOCKER_OK" = 1 ]; then
   pc=$(cid postgres)
   if [ -n "$pc" ]; then
     # read-only catalogue query: the auth tables and the two columns the admin gate reads
-    sql="select (select count(*) from information_schema.tables where table_schema='public' and table_name in ('user','session','account','verification','organization','member','invitation')), (select count(*) from information_schema.columns where table_schema='public' and table_name='user' and column_name in ('role','emailVerified'))"
+    sql="select (select count(*) from information_schema.tables where table_schema='public' and table_name in ('user','session','account','verification','organization','member','invitation')), (select count(*) from information_schema.columns where table_schema='public' and table_name='user' and column_name in ('role','email_verified'))"
     got=$($DOCKER exec "$pc" psql -U "$(envval POSTGRES_USER labs)" -d "$(envval POSTGRES_DB labs)" -tA -c "$sql" 2>/dev/null | tr -d '[:space:]')
     case "$got" in
-      7\|2) say PASS admin-migration "auth tables present (7/7) with user.role and user.emailVerified" ;;
+      7\|2) say PASS admin-migration "auth tables present (7/7) with user.role and user.email_verified" ;;
       [0-9]*\|[0-9]*) say FAIL admin-migration "auth migration NOT fully applied (tables|columns = $got, want 7|2)" "docker compose --env-file .env -f infra/compose.yaml exec api bun packages/auth/src/migrate.ts" ;;
       *) say WARN admin-migration "could not query postgres for the auth tables" "docker compose exec postgres psql -U labs -c '\\dt'" ;;
     esac
