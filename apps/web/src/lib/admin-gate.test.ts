@@ -52,3 +52,12 @@ describe("gateOutcome: what the admin page does with the API's answer", () => {
     for (const s of [0, 404, 500, 502, 503]) expect(gateOutcome(s, { id: "u", email: "a", role: "admin", via: "role" }, "/admin").kind).toBe("unavailable");
   });
 });
+
+describe("safeNext: more redirect tricks", () => {
+  const vectors = ["//evil.com", "/\\evil.com", "/%2f/evil.com", "/%2F%2Fevil.com", "/%5cevil.com", "/\t/evil.com", "/\n/evil.com", "/\r/evil.com", "\\\\evil.com", "https:evil", "javascript:alert(1)", "/%", "/admin\r\nSet-Cookie: x=1", " //evil.com", "evil.com"];
+  for (const v of vectors) test(JSON.stringify(v), () => expect(safeNext(v)).toBe("/admin"));
+  test("keeps plain same-site paths, including encoded dots that stay on this host", () => {
+    expect(safeNext("/admin?x=1#y")).toBe("/admin?x=1#y");
+    expect(safeNext("/%252f/evil.com")).toBe("/%252f/evil.com"); // one more decode level never happens in a Location header
+  });
+});

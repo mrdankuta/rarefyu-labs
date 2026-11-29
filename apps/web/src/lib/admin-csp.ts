@@ -10,6 +10,8 @@ import { createHash } from "node:crypto";
  * bootstrap (it contains `__sveltekit_`). Any other inline script in the response is not hashed in.
  */
 export const isAdminPath = (pathname: string) => /^\/admin(\/|$)/.test(pathname);
+/** The same policy also guards the sign-in form: it takes a password, and `form-action 'self'` stops an injected form from sending it elsewhere. */
+export const isStrictCspPath = (pathname: string) => isAdminPath(pathname) || /^\/sign-in(\/|$)/.test(pathname);
 
 const INLINE = /<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi;
 const THEME_BOOTSTRAP = /^try\{var t=localStorage\.getItem\("rfy_theme"\)/;

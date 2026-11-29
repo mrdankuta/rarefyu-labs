@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { adminCsp, isAdminPath } from "./admin-csp";
+import { adminCsp, isAdminPath, isStrictCspPath } from "./admin-csp";
 
 const sha = (s: string) => `'sha256-${createHash("sha256").update(s).digest("base64")}'`;
 const THEME = `try{var t=localStorage.getItem("rfy_theme");document.documentElement.dataset.theme=t==="light"?"light":"dark"}catch(e){}`;
@@ -42,5 +42,12 @@ describe("admin page CSP", () => {
   test("dev adds the HMR websocket and nothing else changes", () => {
     expect(directive(adminCsp(page(), true), "connect-src")).toContain("ws:");
     expect(directive(adminCsp(page(), false), "connect-src")).not.toContain("ws:");
+  });
+});
+
+describe("isStrictCspPath", () => {
+  test("admin and the sign-in form (it takes a password), nothing else", () => {
+    for (const p of ["/admin", "/admin/x", "/sign-in", "/sign-in/"]) expect(isStrictCspPath(p)).toBe(true);
+    for (const p of ["/", "/lab/1", "/sign-inx", "/administrator"]) expect(isStrictCspPath(p)).toBe(false);
   });
 });
