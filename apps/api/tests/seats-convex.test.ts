@@ -6,6 +6,7 @@
  *   CONVEX_URL_TEST=http://127.0.0.1:3210 CONVEX_ADMIN_SECRET_TEST=test-admin-secret bun test seats-convex
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { seatStoreContract } from "./seat-store-contract";
 import { SeatBackendError, SeatThrottled, addSeats, findSeatByCode, getSeat, listSeats, removeSeat } from "../src/seats";
 
 const url = process.env.CONVEX_URL_TEST;
@@ -39,6 +40,8 @@ d("convex seat store", () => {
     expect(await findSeatByCode(a.code)).toBeUndefined();
     expect(await removeSeat(a.id)).toBe(false);
   });
+
+  describe("lifecycle contract (same as the file backend)", () => seatStoreContract((...ids) => made.push(...ids)));
 
   test("wrong admin secret is refused", async () => {
     process.env.CONVEX_ADMIN_SECRET = "nope";
