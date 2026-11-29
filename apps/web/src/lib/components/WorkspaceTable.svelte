@@ -227,7 +227,7 @@
     </table>
   </div>
 
-  {#if selected}<WorkspaceDrawer row={selected} onclose={closeDrawer} />{/if}
+  {#if selected}{#key selected.id}<WorkspaceDrawer row={selected} onclose={closeDrawer} />{/key}{/if}
 
   {#if data && data.total > PAGE_SIZE}
     <nav class="pager" aria-label="Workspace pages">

@@ -15,7 +15,6 @@
   let error = $state<string | null>(null);
   let missing = $state(false);
   let sessionLost = $state<"signin" | "forbidden" | null>(null);
-  let root: HTMLElement | undefined = $state();
   let heading: HTMLHeadingElement | undefined = $state();
 
   // Shown at once from the table row; replaced by the detail's own copy as soon as it loads.
@@ -39,7 +38,7 @@
     heading?.focus();
     const vis = () => (document.hidden ? poller.pause() : poller.resume());
     document.addEventListener("visibilitychange", vis);
-    if (!document.hidden) poller.start(); else poller.pause();
+    poller.start({ paused: document.hidden });
     return () => { document.removeEventListener("visibilitychange", vis); poller.stop(); };
   });
 
@@ -50,7 +49,7 @@
     onclose();
   }
   // After this workspace is destroyed from here, refresh straight away instead of waiting for the next tick.
-  const refresh = () => { poller.start(); };
+  const refresh = () => { if (!sessionLost && !missing && !document.hidden) poller.start(); };
   onMount(() => { document.addEventListener(ADMIN_CHANGED, refresh); return () => document.removeEventListener(ADMIN_CHANGED, refresh); });
 
   const clock = (iso: string) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); };
@@ -58,7 +57,7 @@
   const mem = $derived(detail?.stats ? meter(detail.stats.memoryUsedBytes, detail.stats.memoryLimitBytes) : null);
 </script>
 
-<div bind:this={root} class="drawer" role="dialog" aria-modal="false" aria-labelledby="wd-title" onkeydown={onKey} data-testid="admin-drawer" data-id={id}>
+<div class="drawer" role="dialog" aria-modal="false" tabindex="-1" aria-labelledby="wd-title" onkeydown={onKey} data-testid="admin-drawer" data-id={id}>
   <header>
     <h3 id="wd-title" tabindex="-1" bind:this={heading} data-testid="admin-drawer-title">Workspace <code title={id}>{id.slice(0, 8)}</code></h3>
     <button type="button" class="close" onclick={onclose} aria-label="Close workspace details" data-testid="admin-drawer-close">Close ✕</button>

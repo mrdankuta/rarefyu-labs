@@ -53,7 +53,7 @@ export const detailDelay = (failures: number) => (failures <= 0 ? 5000 : Math.mi
 export const submissionLabel = (status: string) => ({ passed: "passed", failed: "failed", timed_out: "timed out", resource_limit: "hit a resource limit", pending: "not graded yet" } as Record<string, string>)[status] ?? status;
 
 export type FetchOutcome = "ok" | "error" | "stop";
-export interface Poller { start(): void; stop(): void; pause(): void; resume(): void; readonly inFlight: boolean }
+export interface Poller { start(opts?: { paused?: boolean }): void; stop(): void; pause(): void; resume(): void; readonly inFlight: boolean }
 
 /**
  * Generic poll loop for the drawer. One request in flight (a new tick never starts while one is running), backs off after
@@ -89,7 +89,16 @@ export function createPoller(run: (signal: AbortSignal) => Promise<FetchOutcome>
     schedule();
   }
   return {
-    start() { stopped = false; paused = false; failures = 0; clearTimeout(timer); void tick(); },
+    start(opts?: { paused?: boolean }) {
+      stopped = false;
+      paused = !!opts?.paused;
+      failures = 0;
+      gen++;
+      running = false;
+      clearTimeout(timer);
+      ctrl?.abort();
+      if (!paused) void tick();
+    },
     stop() { stopped = true; gen++; running = false; clearTimeout(timer); ctrl?.abort(); },
     pause() { paused = true; gen++; running = false; clearTimeout(timer); ctrl?.abort(); },
     resume() { if (stopped || !paused) return; paused = false; void tick(); },

@@ -116,6 +116,37 @@ describe("createPoller", () => {
     p.stop();
     expect(n).toBeGreaterThanOrEqual(2);
   });
+  test("start({ paused: true }) waits for resume() before fetching", async () => {
+    let n = 0;
+    const p = createPoller(async () => { n++; return "ok"; }, () => 10);
+    p.start({ paused: true });
+    await sleep(40);
+    expect(n).toBe(0);
+    p.resume();
+    await sleep(10);
+    expect(n).toBeGreaterThanOrEqual(1);
+    p.stop();
+  });
+  test("calling start() while in flight aborts the previous request without overlapping", async () => {
+    let active = 0, max = 0, aborted = 0, n = 0;
+    const p = createPoller((signal) => new Promise<FetchOutcome>((res) => {
+      n++;
+      active++;
+      max = Math.max(max, active);
+      let done = false;
+      const onAbort = () => { if (done) return; done = true; aborted++; active--; res("stop"); };
+      signal.addEventListener("abort", onAbort, { once: true });
+      setTimeout(() => { if (!done) { done = true; signal.removeEventListener("abort", onAbort); active--; res("ok"); } }, 40);
+    }), () => 100);
+    p.start();
+    await sleep(10);
+    p.start();
+    await sleep(60);
+    p.stop();
+    expect(aborted).toBe(1);
+    expect(n).toBe(2);
+    expect(max).toBe(1);
+  });
 });
 
 import { fetchDetail } from "./admin-detail";
