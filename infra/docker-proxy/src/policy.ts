@@ -335,7 +335,9 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
     if (seg.length === 2 && seg[1] === "create" && method === "POST") return only([]) ?? checkVolumeCreate(r.body);
     if (seg.length === 2 && (method === "GET" || method === "DELETE")) {
       const e = only(method === "DELETE" ? ["force"] : []); if (e) return e;
-      if (!/^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}-home$/.test(seg[1]!)) return deny("not a workspace volume");
+      // GET accepts any rfy-* name (`docker inspect rfy-<id>` falls back to a volume of that name); DELETE only -home volumes.
+      const okName = method === "GET" ? NAME.test(seg[1]!) : /^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}-home$/.test(seg[1]!);
+      if (!okName) return deny("not a workspace volume");
       return (await own.volume(seg[1]!)) !== "foreign" ? OK : deny("not a workspace volume");
     }
   }

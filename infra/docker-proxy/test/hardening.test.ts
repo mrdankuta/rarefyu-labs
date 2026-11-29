@@ -178,3 +178,12 @@ describe("`docker inspect rfy-<name>` falls back to the image endpoint when the 
     await denied("POST", "/images/rfy-x/tag");
   });
 });
+
+describe("`docker inspect rfy-<name>` also falls back to a volume of that exact name", () => {
+  test("GET /volumes/rfy-x is forwarded when nothing carries that name, refused when something unlabelled does; DELETE stays -home only", async () => {
+    expect((await request(sock, "GET", "/v1.56/volumes/rfy-gone-uuid")).status).toBe(200);
+    await denied("GET", "/volumes/rfy-foreign");
+    await denied("DELETE", "/volumes/rfy-gone-uuid");
+    await denied("GET", "/volumes/pgdata");
+  });
+});
