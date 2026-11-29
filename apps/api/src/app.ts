@@ -676,7 +676,7 @@ app.all("/preview/:token/*", async (c) => {
   const t = await resolvePreviewTarget(c.req.param("token"));
   if ("error" in t) return c.json({ error: t.error }, t.status);
   const target = `http://${t.host}:${t.port}/${tail}${qs}`;
-  const headers = sanitizeRequestHeaders(c.req.raw.headers); // never leak the platform session into learner apps
+  const headers = sanitizeRequestHeaders(c.req.raw.headers, new URL(target).host); // never leak the platform session into learner apps
   const init: RequestInit = { method: c.req.method, headers };
   if (c.req.method !== "GET" && c.req.method !== "HEAD") {
     init.body = await c.req.raw.arrayBuffer();
@@ -684,7 +684,7 @@ app.all("/preview/:token/*", async (c) => {
   }
   try {
     const upstream = await fetch(target, { ...init, signal: AbortSignal.timeout(30_000), redirect: "manual" });
-    return await proxiedResponse(upstream, c.req.method);
+    return await proxiedResponse(upstream, c.req.method, { token: c.req.param("token"), target: new URL(target), labHost: c.req.header("host") ?? reqUrl.host });
   } catch {
     return c.json({ error: `app on :${t.port} stopped responding — restart it and refresh` }, 502);
   }

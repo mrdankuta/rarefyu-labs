@@ -29,6 +29,15 @@ const appServer = Bun.serve({
       h.set("set-cookie2", "legacy=1");
       return new Response("<!doctype html><html><head><title>x</title></head><body>evil</body></html>", { headers: h });
     }
+    if (u.pathname === "/host") return new Response(req.headers.get("host"));
+    if (u.pathname.startsWith("/redir-")) {
+      const to: Record<string, string> = { api: "/api/config", lab: "/lab/x", abs: "http://localhost:3000/api/config", proto: "//localhost:3000/api/config", dots: "../../../api/config", two: "two", root: "/two?a=1#h", self: `http://${req.headers.get("host")}/two`, loop: `http://127.0.0.1:${PORT}/two`, ext: "https://example.org/x", js: "javascript:alert(1)", data: "data:text/html,x", file: "file:///etc/passwd" };
+      return new Response(null, { status: 302, headers: { location: to[u.pathname.slice(7)]! } });
+    }
+    if (u.pathname === "/refresh") return new Response("x", { headers: { "content-type": "text/html", refresh: "0; url=" + (u.searchParams.get("to") ?? "") } });
+    if (u.pathname === "/latin1") return new Response(new Uint8Array([...Buffer.from("<html><head></head><body>caf"), 0xe9, ...Buffer.from("</body></html>")]), { headers: { "content-type": "text/html; charset=iso-8859-1" } });
+    if (u.pathname === "/err404") return new Response("<html><head></head><body>oops</body></html>", { status: 404, headers: { "content-type": "text/html" } });
+    if (u.pathname === "/endless") return new Response(new ReadableStream({ pull(c) { c.enqueue(new TextEncoder().encode("<!--" + "x".repeat(65536) + "-->")); } }), { headers: { "content-type": "text/html" } });
     if (u.pathname === "/plain") return new Response("just text", { headers: { "content-type": "text/plain" } });
     if (u.pathname === "/nohead") return new Response("<p>no head</p>", { headers: { "content-type": "text/html" } });
     return new Response("ok", { headers: { "content-type": "text/plain" } });
@@ -102,6 +111,57 @@ describe("preview responses", () => {
     expect(r.status).toBe(204);
     expect(r.headers.get("access-control-allow-origin")).toBe("*");
     expect(r.headers.get("access-control-allow-headers")?.toLowerCase()).toContain("content-type");
+    await driver.destroy(id);
+  });
+});
+
+describe("redirects and the reload hook", () => {
+  test("a redirect from the app can never leave /preview/<token>/ for the lab", async () => {
+    const { id, base } = await url();
+    const loc = async (n: string, host = "localhost:3000") => { const r = await get(base, `redir-${n}`, { host }); return { s: r.status, l: r.headers.get("location") }; };
+    // app-relative targets stay in the preview prefix; the app's own absolute URLs map back too
+    expect((await loc("two")).l).toBe(`${base}two`);
+    expect((await loc("root")).l).toBe(`${base}two?a=1#h`);
+    expect((await loc("loop")).l).toBe(`${base}two`);
+    expect((await loc("self")).l).toBe(`${base}two`);
+    // the lab's own URLs (path-absolute, absolute, protocol-relative, dot-dot) are not followed out of the preview: they stay under it
+    for (const n of ["api", "lab", "dots"]) expect((await loc(n)).l, n).toStartWith(base);
+    for (const n of ["abs", "proto"]) { const r = await loc(n); expect(r.s, n).toBe(502); expect(r.l, n).toBeNull(); }
+    // other sites are fine to visit, other schemes are not
+    expect((await loc("ext")).l).toBe("https://example.org/x");
+    for (const n of ["js", "data", "file"]) { const r = await loc(n); expect(r.s, n).toBe(502); expect(r.l, n).toBeNull(); }
+    await driver.destroy(id);
+  });
+
+  test("the Refresh header is mapped like a redirect", async () => {
+    const { id, base } = await url();
+    const r = (to: string) => get(base, `refresh?to=${encodeURIComponent(to)}`, { host: "localhost:3000" });
+    expect((await r("/two")).headers.get("refresh")).toBe(`0; url=${base}two`);
+    expect((await r("/api/config")).headers.get("refresh")).toBe(`0; url=${base}api/config`);
+    expect((await r("http://localhost:3000/api/config")).headers.get("refresh")).toBeNull();
+    await driver.destroy(id);
+  });
+
+  test("the app sees its own Host, not the lab's", async () => {
+    const { id, base } = await url();
+    expect(await (await get(base, "host", { host: "lab.example.test" })).text()).toBe(`127.0.0.1:${PORT}`);
+    await driver.destroy(id);
+  });
+
+  test("injection keeps the page's bytes (non-utf8 charset), covers error pages and never buffers an endless body", async () => {
+    const { id, base } = await url();
+    const bytes = new Uint8Array(await (await get(base, "latin1")).arrayBuffer());
+    expect(bytes).toContain(0xe9);
+    expect(new TextDecoder("latin1").decode(bytes)).toContain("rfy:reload");
+    const nf = await get(base, "err404");
+    expect(nf.status).toBe(404);
+    expect(await nf.text()).toContain("rfy:reload");
+    const r = await get(base, "endless");
+    const rd = r.body!.getReader();
+    let got = 0;
+    while (got < 300_000) { const { value, done } = await rd.read(); if (done) break; got += value!.length; }
+    await rd.cancel();
+    expect(got).toBeGreaterThan(200_000);
     await driver.destroy(id);
   });
 });

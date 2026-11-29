@@ -101,14 +101,18 @@
   function reloadPreviewFrame() {
     const w = previewFrame?.contentWindow;
     if (!w) { if (previewTab) void checkBrowser(previewTab.id, true); return; }
+    reloadAcked = false;
     w.postMessage("rfy:reload", "*");
+    // No listener answered (a page the API could not add it to: JSON, an image, an app CSP that blocks inline script): re-sign and reload the frame instead.
+    setTimeout(() => { if (!reloadAcked && previewTab) void checkBrowser(previewTab.id, true); }, 1200);
   }
+  let reloadAcked = false;
   // The preview page reports its scroll position before reloading and says when it has loaded; hand the position back.
   let previewScroll: { x: number; y: number } | null = null;
   function onPreviewMessage(e: MessageEvent) {
     if (!previewFrame || e.source !== previewFrame.contentWindow) return;
     const d = e.data as { rfy?: string; x?: number; y?: number } | null;
-    if (d?.rfy === "scroll") previewScroll = { x: Number(d.x) || 0, y: Number(d.y) || 0 };
+    if (d?.rfy === "scroll") { reloadAcked = true; previewScroll = { x: Number(d.x) || 0, y: Number(d.y) || 0 }; }
     else if (d?.rfy === "loaded" && previewScroll) { previewFrame.contentWindow?.postMessage({ rfy: "scrollto", ...previewScroll }, "*"); previewScroll = null; }
   }
   onMount(() => { window.addEventListener("message", onPreviewMessage); return () => window.removeEventListener("message", onPreviewMessage); });

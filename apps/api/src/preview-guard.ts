@@ -23,9 +23,11 @@ const DROPPED_RESPONSE_HEADERS = [
   "access-control-allow-methods", "access-control-expose-headers", "access-control-max-age", "cross-origin-resource-policy",
 ];
 
-export function sanitizeRequestHeaders(src: Headers): Headers {
+/** `upstreamHost` is the app's own host:port: the app must see itself, not the lab, so any absolute URL it builds is its own. */
+export function sanitizeRequestHeaders(src: Headers, upstreamHost?: string): Headers {
   const h = new Headers(src);
   for (const k of LAB_REQUEST_HEADERS) h.delete(k);
+  if (upstreamHost) h.set("host", upstreamHost);
   h.set("accept-encoding", "identity"); // so the reload hook can be added to html without re-encoding
   return h;
 }
@@ -92,24 +94,106 @@ export const PREVIEW_REFUSED = { error: "cross-site request refused", code: "bad
  * cannot call location.reload() on a sandboxed frame, so the page listens for one message from its parent and the lab hands the scroll position back after the reload.
  */
 const RELOAD_HOOK = `<script>(function(){addEventListener("message",function(e){if(e.source!==parent)return;if(e.data==="rfy:reload"){parent.postMessage({rfy:"scroll",x:scrollX,y:scrollY},"*");location.reload()}else if(e.data&&e.data.rfy==="scrollto")scrollTo(e.data.x,e.data.y)});addEventListener("load",function(){parent.postMessage({rfy:"loaded"},"*")})})()</script>`;
-export const MAX_INJECT_BYTES = 5 * 1024 * 1024;
+/** The hook goes right after <head>; only this much of the start of a page is ever held back to find the spot. */
+export const HEAD_SCAN_BYTES = 64 * 1024;
 
-export function injectReloadHook(html: string): string {
+/** Index just after the first <head>, <html> or doctype in the bytes (ASCII-compatible, so any non-UTF-16 charset works), else 0. */
+function injectionPoint(buf: Uint8Array): number {
+  const text = new TextDecoder("latin1").decode(buf);
   for (const re of [/<head(\s[^>]*)?>/i, /<html(\s[^>]*)?>/i, /<!doctype[^>]*>/i]) {
-    const m = re.exec(html);
-    if (m) return html.slice(0, m.index + m[0].length) + RELOAD_HOOK + html.slice(m.index + m[0].length);
+    const m = re.exec(text);
+    if (m) return m.index + m[0].length;
   }
-  return RELOAD_HOOK + html;
+  return -1;
 }
 
-export async function proxiedResponse(upstream: Response, method: string): Promise<Response> {
+export function injectReloadHook(html: string): string {
+  const at = injectionPoint(new TextEncoder().encode(html));
+  return at < 0 ? RELOAD_HOOK + html : html.slice(0, at) + RELOAD_HOOK + html.slice(at);
+}
+
+function concat(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+/** Streams the body through, holding back at most HEAD_SCAN_BYTES of its start to place the hook. The page's own bytes are never re-encoded. */
+export function injectStream(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  const hook = new TextEncoder().encode(RELOAD_HOOK);
+  const held: Uint8Array[] = [];
+  let size = 0;
+  let passing = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      const { value, done } = await reader.read();
+      if (passing) { if (done) ctrl.close(); else ctrl.enqueue(value!); return; }
+      if (value) { held.push(value); size += value.length; }
+      const buf = concat(held);
+      const at = injectionPoint(buf);
+      if (at < 0 && !done && size < HEAD_SCAN_BYTES) return; // pull again for more of the start
+      passing = true;
+      const cut = Math.max(at, 0);
+      ctrl.enqueue(concat([buf.slice(0, cut), hook, buf.slice(cut)]));
+      if (done) ctrl.close();
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+export type PreviewProxyContext = { token: string; target: URL; labHost: string };
+
+const LOOPBACK_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
+const sameApp = (a: URL, b: URL) => a.origin === b.origin || (a.port === b.port && a.protocol === b.protocol && LOOPBACK_HOST.test(a.hostname) && LOOPBACK_HOST.test(b.hostname));
+
+/**
+ * Where may a redirect from the student's app point? Its own pages, mapped back under /preview/<token>/ (the app thinks
+ * it lives at /), and other websites. Never the lab itself and never non-web schemes: a 302 to /api/... would end the
+ * sandboxed document, and the browser would load the lab URL with the viewer's authority. null = refuse.
+ */
+export function mapAppLocation(raw: string, ctx: PreviewProxyContext): string | null {
+  let u: URL;
+  try { u = new URL(raw.trim(), ctx.target); } catch { return null; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  if (sameApp(u, ctx.target)) return `/preview/${ctx.token}${u.pathname}${u.search}${u.hash}`;
+  if (originAllowed({ origin: u.origin, host: ctx.labHost })) return null; // the lab (or a trusted origin of it)
+  return u.href;
+}
+
+/** `Refresh: 5; url=...` navigates the document just like a redirect. */
+function mapRefresh(raw: string, ctx: PreviewProxyContext): string | null {
+  const m = /^\s*([\d.]+)\s*(?:[;,]\s*(?:url\s*=\s*)?['"]?(.*?)['"]?)?\s*$/i.exec(raw);
+  if (!m) return null;
+  if (!m[2]) return raw;
+  const to = mapAppLocation(m[2], ctx);
+  return to === null ? null : `${m[1]}; url=${to}`;
+}
+
+const REFUSED_REDIRECT = { error: "the app tried to redirect somewhere it is not allowed to (the lab itself or a non-web address)" } as const;
+
+export async function proxiedResponse(upstream: Response, method: string, ctx?: PreviewProxyContext): Promise<Response> {
   const headers = previewResponseHeaders(upstream.headers);
-  const type = upstream.headers.get("content-type") ?? "";
-  const len = Number(upstream.headers.get("content-length") ?? 0);
-  if (method !== "HEAD" && upstream.status === 200 && /^text\/html\b/i.test(type) && len <= MAX_INJECT_BYTES && !upstream.headers.get("content-encoding")) {
-    const body = injectReloadHook(await upstream.text());
-    headers.delete("content-length");
-    return new Response(body, { status: 200, headers });
+  if (ctx) {
+    const loc = upstream.headers.get("location");
+    if (loc !== null) {
+      const to = mapAppLocation(loc, ctx);
+      if (to === null) { const h = new Headers({ "content-type": "application/json" }); applyPreviewPolicy(h); return new Response(JSON.stringify(REFUSED_REDIRECT), { status: 502, headers: h }); }
+      headers.set("location", to);
+    }
+    const refresh = upstream.headers.get("refresh");
+    if (refresh !== null) {
+      const to = mapRefresh(refresh, ctx);
+      if (to === null) headers.delete("refresh"); else headers.set("refresh", to);
+    }
   }
-  return new Response(upstream.body, { status: upstream.status, headers });
+  const type = upstream.headers.get("content-type") ?? "";
+  const s = upstream.status;
+  const htmlBody = upstream.body && method !== "HEAD" && s >= 200 && s !== 204 && s !== 205 && s !== 304 && !(s >= 300 && s < 400);
+  if (htmlBody && /^text\/html\b/i.test(type) && !/charset\s*=\s*["']?utf-?16/i.test(type) && !upstream.headers.get("content-encoding")) {
+    headers.delete("content-length");
+    return new Response(injectStream(upstream.body!), { status: s, headers });
+  }
+  return new Response(upstream.body, { status: s, headers });
 }
