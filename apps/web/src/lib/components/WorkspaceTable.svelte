@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import DestroyWorkspace from "./DestroyWorkspace.svelte";
+  import WorkspaceDrawer from "./WorkspaceDrawer.svelte";
   import { ADMIN_CHANGED } from "$lib/admin-actions";
   import {
     ariaSort, buildQuery, DEFAULT_VIEW, fmtDuration, fmtExpiry, nextSort, ownerLabel, pollDelay, PAGE_SIZE, STATUS_OPTIONS,
-    type AdminListResponse, type SortKey, type View,
+    type AdminListResponse, type AdminRow, type SortKey, type View,
   } from "$lib/admin-table";
 
   // The admin workspace table (#72). Rendered only inside /admin, after the server-side gate passed; it fetches the
@@ -16,6 +17,30 @@
   let sessionLost = $state(false);
   let loaded = $state(false);
   let updatedAt = $state<number | null>(null);
+
+  // Detail drawer (#75): the selected row's id; the row object is looked up fresh so the drawer's header tracks polls.
+  let selectedId = $state<string | null>(null);
+  let lastRow: AdminRow | undefined;
+  const selected = $derived(selectedId ? (data?.workspaces.find((w) => w.id === selectedId) ?? lastRow ?? null) : null);
+  $effect(() => { if (selected) lastRow = selected; });
+  let tableEl: HTMLTableElement | undefined = $state();
+  function openRow(id: string) { selectedId = id; }
+  function closeDrawer() {
+    const id = selectedId;
+    selectedId = null;
+    queueMicrotask(() => {
+      const r = id ? tableEl?.querySelector<HTMLElement>(`tr[data-id="${CSS.escape(id)}"]`) : null;
+      (r ?? tableEl?.closest("section")?.querySelector<HTMLElement>("h2"))?.focus(); // row gone (filtered/destroyed): the heading keeps focus in a sane place
+    });
+  }
+  function rowKey(e: KeyboardEvent, id: string) {
+    if (e.target !== e.currentTarget) return; // Enter on the Destroy button is the button's, not the row's
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openRow(id); }
+  }
+  function rowClick(e: MouseEvent, id: string) {
+    if ((e.target as Element).closest("button, a, dialog")) return;
+    openRow(id);
+  }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
@@ -152,7 +177,7 @@
   {/if}
 
   <div class="scroll">
-    <table data-testid="admin-ws-table" aria-busy={!loaded}>
+    <table bind:this={tableEl} data-testid="admin-ws-table" aria-busy={!loaded}>
       <caption class="sr">Workspaces, one row each. Column headers are buttons that sort the table.</caption>
       <colgroup><col class="w-id" /><col class="w-status" /><col class="w-owner" /><col class="w-seat" /><col class="w-lesson" /><col class="w-num" /><col class="w-num" /><col class="w-num" /><col class="w-time" /><col class="w-flags" /><col class="w-act" /></colgroup>
       <thead>
@@ -177,7 +202,7 @@
           </td></tr>
         {:else}
           {#each data.workspaces as w (w.id)}
-            <tr data-testid="admin-ws-row" data-id={w.id} data-status={w.status} class:ended={!!w.endedAt}>
+            <tr data-testid="admin-ws-row" data-id={w.id} data-status={w.status} class:ended={!!w.endedAt} class:selected={w.id === selectedId} tabindex="0" aria-label={`Workspace ${w.id.slice(0, 8)}, ${w.status}. Press Enter for details.`} aria-expanded={w.id === selectedId} onclick={(e) => rowClick(e, w.id)} onkeydown={(e) => rowKey(e, w.id)}>
               <td class="c-id"><code title={w.id}>{w.id.slice(0, 8)}</code><span class="sub" title={w.labId}>{w.labId}</span></td>
               <td class="c-status">
                 <span class={`pill s-${w.status}`}>{w.status}</span>
@@ -201,6 +226,8 @@
       </tbody>
     </table>
   </div>
+
+  {#if selected}<WorkspaceDrawer row={selected} onclose={closeDrawer} />{/if}
 
   {#if data && data.total > PAGE_SIZE}
     <nav class="pager" aria-label="Workspace pages">
@@ -245,6 +272,10 @@
   .sub { display: block; font-size: 11px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
   .sub.warn { color: var(--warn); }
   tr.ended td { color: var(--muted); }
+  tbody tr[tabindex] { cursor: pointer; }
+  tbody tr[tabindex]:hover td { background: var(--surface2); }
+  tbody tr.selected td { background: var(--accent-soft); }
+  tbody tr[tabindex]:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; background: var(--accent-soft); color: var(--text); }
   .pill.s-active { background: var(--ok-soft); color: var(--ok-text); }
   .pill.s-lost { background: var(--danger-soft); color: var(--danger); }
