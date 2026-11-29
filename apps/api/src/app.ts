@@ -267,7 +267,7 @@ app.use("/api/playgrounds/:id/*", authz);
 // Anonymous playground loop — no auth (workspace-spec §5).
 // ownerKey never leaves the server: public() strips it from responses.
 function publicRec(rec: Record<string, unknown>) {
-  const { ownerKey: _dropped, seatId: _seat, ...pub } = rec;
+  const { ownerKey: _dropped, seatId: _seat, movedSids: _moved, gen: _gen, ...pub } = rec;
   return pub;
 }
 app.post("/api/playgrounds", async (c) => {

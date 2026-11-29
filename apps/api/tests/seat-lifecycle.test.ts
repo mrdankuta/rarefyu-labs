@@ -255,6 +255,8 @@ describe("reclaim rotation", () => {
     expect(phone.res.status).toBe(200);
     expect(phone.pg.id).toBe(id);
     expect(phone.pg.resumed).toBe(true);
+    const shown = JSON.stringify(phone.pg) + (await (await app.request(`/api/playgrounds/${id}`, { headers: as(phone.sid) })).text());
+    for (const secret of [laptop.sid, phone.sid, "movedSids", "ownerKey", "seatId"]) expect(shown).not.toContain(secret);
     expect(phone.sid).not.toBe("");
     expect(phone.sid).not.toBe(laptop.sid);
 
