@@ -100,11 +100,14 @@ prompt and confirm a reply comes back. This is the only step that proves the mod
 - **Do not restart the API mid-class.** Its session store is in memory; on boot the reconciler destroys every
   running workspace. A student's files are lost if that happens. (Seat keys are safe in `/data/seats`; a
   re-entered code creates a new workspace with the key.)
-- Student cannot get in: `scripts/seats.ts --list` shows whether their code is `active` or `unused`.
+- Student cannot get in: `scripts/seats.ts --list` shows each seat's `status` (`active`, `expired`, `revoked`) and
+  whether it has a workspace. Codes are masked in the listing (`AB••-••••`): they are shown in full only when issued.
 - A key stops working (rate limit or leak): revoke with `DELETE /api/admin/seats/:id`, re-add that student
   with a new key, hand out the new code. Revocation destroys that student's workspace.
+- Seat lifecycle (#63): see "Seat lifecycle" below.
 - Runaway workspace: `docker stats`, then `docker rm -f rfy-<id>`.
-- Workspaces live 8 h (`SEAT_TTL_MIN`) and hibernate after 20 idle minutes; files survive hibernation.
+- Workspaces live 8 h (`SEAT_TTL_MIN`) and hibernate after 20 idle minutes; files survive hibernation. Class codes are valid
+  24 h from issue (`SEAT_CODE_TTL_MIN`); the workspace never outlives its code.
 
 **Student guidance to put on the first slide:** open the URL, enter your code, run `opencode`. Download a
 snapshot (top-right) before you leave if you want to keep your work: the server is deleted after the class.
@@ -125,3 +128,40 @@ snapshot (top-right) before you leave if you want to keep your work: the server 
 - Claude Code is installed but unconfigured; it needs the student's own Anthropic login/key.
 - Student egress is open to the internet (they need npm/pip/the model API). Abuse control is the per-workspace
   CPU/memory/pid limits and the kill switch, not a network allowlist.
+
+
+## Seat lifecycle: expiry, revocation, reclaim rotation (security hardening #56/#63)
+
+A class code is a bearer secret for a workspace and the model key inside it, so it has a life.
+
+**Expiry (absolute, not idle).** Every seat has `expiresAt`, fixed when it is issued: now + `SEAT_CODE_TTL_MIN`
+(default 24 h), or `expiresInMin` on `POST /api/admin/seats`. Activity never extends it; idleness is separate
+(workspaces hibernate after 20 idle minutes and wake on use, which keeps the files). It is enforced at claim (`403`
+`code: seat_expired`) and on **every** workspace request, terminal/preview/agent websocket upgrade and signed preview link
+through the one workspace gate, plus a sweep each minute for sessions that make no requests. At expiry the open sockets and
+streams are closed, the work is snapshotted (kept for the normal 7-day retention, downloadable by its owner) and the
+workspace destroyed. The new workspace's own lifetime is clamped to the seat's expiry. End a class early or extend it:
+`POST /api/admin/seats/:id/expiry {"expiresInMin": 0}` (0 = now; a revoked seat cannot be extended).
+
+**Revocation.** `DELETE /api/admin/seats/:id` revokes one seat; `POST /api/admin/seats/revoke {"batch": "<id>"}` revokes
+everything one add call issued (the `batch` in the create response and listing); `{"all": true}` revokes every seat.
+Immediate: the validity cache is dropped in the same call, open sockets and streams are closed, the workspace is
+destroyed **without** a snapshot (the instructor withdrew trust; the key lives in it) and signed preview links stop. Idempotent
+(`{"ok":true,"already":true}` the second time; `404` only for an id that never existed). The seat record is kept so the
+listing says `revoked`, but its stored key is wiped. Audited: `seat-revoke` (seat id, workspace id; never the code or key) in
+the teach audit trail and as one `[audit]` log line. Revoking in the seat backend behind the API's back (Convex dashboard) is
+noticed within the 5 s validity cache.
+
+**Reclaim rotation.** Entering the class code again from another browser/device resumes the SAME workspace (files kept)
+but issues a new session id and invalidates the previous one: the old device gets `403 seat_moved` on HTTP, its terminal,
+agent and preview sockets and agent streams are closed, and its signed preview links (bound to a rotation generation) stop.
+Two tabs in the same browser share the cookie, so re-entering the code there rotates nothing. If two devices claim at once,
+the claim processed last wins, deterministically; exactly one cookie works afterwards. Rotated-away ids are remembered (last 8)
+only to tell their holder "opened on another device"; any other stranger just gets `403 not your workspace`.
+
+The lab page shows a clear message with a class-code box for each case ("This seat was opened on another device", "Your
+class has ended", "This seat was ended by your instructor") instead of a spinner.
+
+Limits: the 5-minute reconcile and a restart do not change any of this (rotation state is in the persisted session record).
+A snapshot taken at expiry contains the workspace home, including the seat's key file, like any lifetime-expiry snapshot:
+rotate the class keys after class (see above).

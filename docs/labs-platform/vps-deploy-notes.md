@@ -223,3 +223,16 @@ If workspaces cannot be created after the deploy, restore the old wiring in `inf
 - A compromised API can still fill the proxy's connection cap with long-lived hijacked terminals on its own workspaces (they are exempt from idle timeouts). That is lab-availability only, not a boundary breach; restart `docker-proxy` to clear it.
 - The proxy trusts the engine's `101` to mean "hijacked"; that is Docker's documented behaviour for exec start.
 - The proxy buffers rather than back-pressures a slow reader on very large streams (zip/tar downloads); acceptable at class scale.
+
+
+## Seat lifecycle (#56/#63)
+
+- New env: `SEAT_CODE_TTL_MIN` (default 1440): how long a class code lives after issue, absolute. Not `SEAT_TTL_MIN` (workspace
+  lifetime). Seats already in `seats.json` without an expiry get created + `SEAT_CODE_TTL_MIN` on first load.
+- With Convex, deploy the updated functions first (`bunx convex deploy`), then the API: it calls `seats:add` with new args and
+  `seats:revoke` / `seats:setExpiry`.
+- Admin: `DELETE /api/admin/seats/:id` now revokes (record kept, key wiped, workspace destroyed, idempotent) instead of deleting;
+  `POST /api/admin/seats/revoke {batch|all}`; `POST /api/admin/seats/:id/expiry`. The listing shows `status`/`expiresAt`/`revokedAt`
+  and masks codes (`AB••-••••`): save the codes printed when you issue them. Details in class-deploy.md.
+- Reclaiming a code on another device logs out the previous one (HTTP, sockets, previews). Expect "opened on another device" if a
+  student shares a code: that is intended.
