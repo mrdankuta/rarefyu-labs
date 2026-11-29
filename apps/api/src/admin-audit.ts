@@ -24,7 +24,7 @@ import { auditEvent } from "./teach";
  * What is NEVER recorded: seat codes, model keys, owner keys, cookies, file contents, terminal or agent conversations.
  * `detail` is an allowlist (DETAIL_KEYS) of short scalars: any other key a caller passes is dropped, not stored.
  */
-export const DETAIL_KEYS = ["reason", "result", "status", "minutes", "count", "paused"] as const;
+export const DETAIL_KEYS = ["reason", "result", "status", "minutes", "count", "paused", "newExpiresAt", "clamped"] as const;
 export const MAX_DETAIL_STRING = 200;
 const MAX_ID = 80;
 const MAX_EMAIL = 120;

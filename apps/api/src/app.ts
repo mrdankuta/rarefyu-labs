@@ -18,6 +18,8 @@ import {
   liveSessionFor,
   nukePlaygrounds,
   sidIsMinted,
+  beginProvisioning,
+  endProvisioning,
   isCreationPaused,
   setCreationPaused,
   snapshotRetentionUntil,
@@ -53,7 +55,8 @@ import { DISK_LOW_RETRY_SEC, diskLowBody, diskQuotaBody, diskView, hostDisk, isO
 import { RATES, limiter, rateLimitedBody, takeAll } from "./rate-limit";
 import { createHash } from "node:crypto";
 import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
-import { reconcile } from "./reconcile";
+import { reconcile, ReconcileAborted, ReconcileBusy } from "./reconcile";
+import { adminExtendWorkspace } from "./admin-actions";
 import { auditEvent } from "./teach";
 import { DEFAULT_AUDIT_LIMIT, readAdminAudit, recordAdminAction, type AuditActor } from "./admin-audit";
 import { adminDestroyWorkspace, endSeatWorkspace, enforceSeatLifecycle, lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
@@ -435,6 +438,7 @@ app.post("/api/playgrounds", async (c) => {
     }
     return c.json({ error: (err as Error).message }, 500);
   }
+  beginProvisioning(rec.id); // the reconciler leaves a workspace under construction alone, however slow the cold start (#77)
   try {
     // Provision exec workspace (warm-claim path lands here in the gVisor driver).
     noteProvisionStart(rec.id);
@@ -457,6 +461,8 @@ app.post("/api/playgrounds", async (c) => {
       return c.json({ error: "this workspace was removed by an administrator while it was starting; start a new one", code: "workspace_removed" }, 409);
     }
     return c.json({ error: `exec provisioning failed: ${(err as Error).message}` }, 500 as 500);
+  } finally {
+    endProvisioning(rec.id);
   }
   if (rec.status === "destroyed" && rec.endedReason) {
     dropBootTiming(rec.id);
@@ -1050,6 +1056,63 @@ app.post(`${DASHBOARD_API_PREFIX}workspaces/:id/destroy`, async (c) => {
   return c.json({ ok: true, already: result === "already", audited: true });
 });
 
+/**
+ * Extend a workspace (#77): see admin-actions.ts for the rules (1-240 whole minutes, seat-expiry clamp, 404/409, audit-first).
+ * Not idempotent: every call adds the minutes again.
+ */
+app.post(`${DASHBOARD_API_PREFIX}workspaces/:id/extend`, async (c) => {
+  const g = adminOf(c);
+  const id = c.req.param("id");
+  const body = await c.req.json().catch(() => null);
+  const r = await adminExtendWorkspace(id, body && typeof body === "object" ? (body as { minutes?: unknown }).minutes : undefined, (detail, seatId) =>
+    recordAdminAction(auditActorOf(g), "extend", { workspaceId: id, seatId }, detail));
+  if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status);
+  return c.json({ ok: true, minutes: r.minutes, expiresAt: r.expiresAt, clamped: r.clamped, seatExpiresAt: r.seatExpiresAt, audited: true });
+});
+
+/** The creation kill-switch state: the ONE flag /api/admin/creation and the kill switch's ?pause=1 also use. */
+app.get(`${DASHBOARD_API_PREFIX}creation`, (c) => c.json({ paused: isCreationPaused() }));
+/**
+ * Pause or resume creation of new workspaces (and waking hibernated ones); running workspaces are not touched.
+ * Audit-first, like every dashboard action: if the audit cannot be written the state does not change.
+ */
+app.post(`${DASHBOARD_API_PREFIX}creation`, async (c) => {
+  const g = adminOf(c);
+  const body = await c.req.json().catch(() => null);
+  const paused = body && typeof body === "object" ? (body as { paused?: unknown }).paused : undefined;
+  if (typeof paused !== "boolean") return c.json({ error: "need {paused: boolean}", code: "bad_body" }, 400);
+  if (!recordAdminAction(auditActorOf(g), paused ? "pause-creation" : "resume-creation", {}, { paused, result: paused === isCreationPaused() ? "unchanged" : "changed" }))
+    return c.json({ error: "the audit log could not be written, so nothing was changed", code: "audit_unavailable" }, 500);
+  setCreationPaused(paused);
+  return c.json({ ok: true, paused: isCreationPaused() });
+});
+
+const IDS_IN_RESPONSE = 200;
+/**
+ * Reconcile (#77): destructive, so it is two-step. {dryRun:true} (or ?dryRun=1) only reports what WOULD be removed: counts
+ * and workspace ids. A real run needs {confirm:true}, is audit-first (an entry with the planned count is written before
+ * anything is touched, a second with the outcome after), one at a time (409 reconcile_running) and time-bounded.
+ */
+app.post(`${DASHBOARD_API_PREFIX}reconcile`, async (c) => {
+  const g = adminOf(c);
+  const body = (await c.req.json().catch(() => null)) as { dryRun?: unknown; confirm?: unknown } | null;
+  const dryRun = c.req.query("dryRun") === "1" || body?.dryRun === true;
+  if (!dryRun && body?.confirm !== true) return c.json({ error: "reconcile destroys orphaned workspaces: send {confirm:true} (or {dryRun:true} to preview)", code: "confirm_required" }, 400);
+  const actor = auditActorOf(g);
+  try {
+    const r = await reconcile({ dryRun, onPlan: (p) => recordAdminAction(actor, "reconcile", {}, { count: p.orphans.length + p.lost.length, status: "started" }) });
+    const counts = { orphans: r.orphans.length, lost: r.lost.length };
+    const ids = (a: string[]) => a.slice(0, IDS_IN_RESPONSE);
+    if (dryRun) return c.json({ ok: true, dryRun: true, counts, orphans: ids(r.orphans), lost: ids(r.lost), durationMs: r.durationMs });
+    recordAdminAction(actor, "reconcile-done", {}, { count: r.removed, status: `errors=${r.errors}${r.timedOut ? " timed-out" : ""}` });
+    return c.json({ ok: true, dryRun: false, removed: r.removed, lost: r.lost.length, errors: r.errors, timedOut: r.timedOut, durationMs: r.durationMs, orphans: ids(r.orphansDestroyed) });
+  } catch (e) {
+    if (e instanceof ReconcileBusy) return c.json({ error: "a reconcile run is already in progress", code: "reconcile_running" }, 409);
+    if (e instanceof ReconcileAborted) return c.json({ error: "the audit log could not be written, so nothing was removed", code: "audit_unavailable" }, 500);
+    return c.json({ error: "the workspace backend could not be read", code: "backend_unavailable" }, 502);
+  }
+});
+
 /** The admin audit log, newest first, allowlisted fields, bounded pages (?limit=1-200&before=<next>). */
 app.get(`${DASHBOARD_API_PREFIX}audit`, (c) => {
   const q = new URL(c.req.url).searchParams;
@@ -1354,5 +1417,14 @@ app.post("/api/admin/creation", async (c) => {
 app.post("/api/admin/reconcile", async (c) => {
   const deny = adminDeny(c);
   if (deny) return denied(c, deny);
-  return c.json(await reconcile());
+  // Shares the implementation (and its one-at-a-time lock and runtime bound) with the dashboard route; audited as "token".
+  // The audit write is best effort here: a full disk must not stop the operator.
+  try {
+    const r = await reconcile({ onPlan: (p) => { recordAdminAction({ id: ACTOR_TOKEN }, "reconcile", {}, { count: p.orphans.length + p.lost.length, status: "started" }); return true; } });
+    recordAdminAction({ id: ACTOR_TOKEN }, "reconcile-done", {}, { count: r.removed, status: `errors=${r.errors}${r.timedOut ? " timed-out" : ""}` });
+    return c.json(r);
+  } catch (e) {
+    if (e instanceof ReconcileBusy) return c.json({ error: "a reconcile run is already in progress", code: "reconcile_running" }, 409);
+    throw e;
+  }
 });

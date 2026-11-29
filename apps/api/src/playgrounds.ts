@@ -49,8 +49,18 @@ export function isCreationPaused() {
   return creationPaused;
 }
 
+/**
+ * Workspaces whose backend resources are being built right now (the create route marks them). The reconciler must not
+ * treat one as an orphan or as lost, however long a cold start takes (#77).
+ */
+const provisioning = new Set<string>();
+export const beginProvisioning = (id: string) => void provisioning.add(id);
+export const endProvisioning = (id: string) => void provisioning.delete(id);
+export const isProvisioning = (id: string) => provisioning.has(id);
+
 export function clearPlaygrounds() {
   playgrounds.clear();
+  provisioning.clear();
   clearEnded();
   creationPaused = false;
 }
