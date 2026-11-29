@@ -1,8 +1,10 @@
 import adapter from "svelte-adapter-bun";
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
-  // checkOrigin off: hooks.server.ts applies the API's host-based Origin rule (the node sees http behind Caddy's TLS).
-  kit: { adapter: adapter(), csrf: { checkOrigin: false } },
+  // csrf.checkOrigin stays ON (default). svelte-adapter-bun builds the request URL as https:// unless PROTOCOL_HEADER/ORIGIN say
+  // otherwise, which is what production serves (Cloudflare -> Caddy). A local production build over plain http sets
+  // PROTOCOL_HEADER=x-forwarded-proto (Caddy sends it) or ORIGIN=http://localhost:PORT. hooks.server.ts adds a host-based second layer.
+  kit: { adapter: adapter() },
 };
 
 export default config;

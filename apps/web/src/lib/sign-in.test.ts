@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formOriginAllowed, signInMessage, stripCredentialParams } from "./sign-in";
+import { formOriginAllowed, originCheckApplies, signInMessage, stripCredentialParams } from "./sign-in";
 
 describe("formOriginAllowed", () => {
   test("production topology: https Origin host equals Host", () => {
@@ -29,5 +29,17 @@ describe("signInMessage", () => {
     expect(signInMessage(401)).toBe(signInMessage(400));
     expect(signInMessage(429)).toContain("Too many");
     expect(signInMessage(403, "EMAIL_PASSWORD_SIGN_UP_DISABLED")).toContain("closed");
+  });
+});
+
+describe("originCheckApplies", () => {
+  test("every state-changing method, any path outside /api/, not safe methods", () => {
+    for (const m of ["POST", "PUT", "PATCH", "DELETE", "post", "Delete"]) expect(originCheckApplies(m, "/sign-in")).toBe(true);
+    for (const m of ["GET", "HEAD", "OPTIONS"]) expect(originCheckApplies(m, "/sign-in")).toBe(false);
+    expect(originCheckApplies("PUT", "/anything/at/all")).toBe(true);
+  });
+  test("the API guards itself (apps/api origin rule)", () => {
+    expect(originCheckApplies("POST", "/api/auth/sign-in/email")).toBe(false);
+    expect(originCheckApplies("POST", "/apix")).toBe(true);
   });
 });

@@ -1,10 +1,19 @@
 /** Pure helpers for the server-side sign-in form action (routes/sign-in/+page.server.ts). */
 
+/** Methods that change state: every one of them is Origin-checked (SvelteKit's own check covers POST/PUT/PATCH/DELETE too). */
+const UNSAFE = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** The second-layer Origin rule applies to every state-changing request except /api/* (the API enforces its own rule there). */
+export function originCheckApplies(method: string, pathname: string): boolean {
+  return UNSAFE.has(method.toUpperCase()) && !pathname.startsWith("/api/");
+}
+
 /**
- * Same rule as the API's Origin check (apps/api/src/origin.ts) for a browser form POST to this server: a cross-site
+ * Second layer behind SvelteKit's csrf.checkOrigin (which stays ON: this adapter treats the request as https unless told otherwise,
+ * and production is https). Same rule as the API's Origin check (apps/api/src/origin.ts) for a browser form POST to this server: a cross-site
  * Sec-Fetch-Site is refused; an Origin must be a bare origin whose host:port equals the Host header (production: Caddy passes
  * Host through, the browser Origin is https://<same host>); both loopback is fine (local dev). No Origin = not a browser form.
- * SvelteKit's own csrf.checkOrigin compares against the scheme the node sees (http behind Caddy), so it is off and this runs instead.
+ * It cannot see the scheme (an http:// Origin for the same host passes here), which is what the built-in check adds.
  */
 export function formOriginAllowed(h: { origin?: string | null; host?: string | null; secFetchSite?: string | null }): boolean {
   if (h.secFetchSite?.toLowerCase() === "cross-site") return false;
