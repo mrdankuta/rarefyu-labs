@@ -32,3 +32,19 @@ grading or snapshots.
 
 `e2e/tests/student-journey.spec.ts` walks one student's day (class code, terminal, files, reload, preview, grade, second device, foreign Origin, unknown id, revoke) with the hardening on. Start the API production-shaped and leave rate limits, `MAX_WORKSPACES_PER_IP`, `PUBLIC_ORIGINS` and `GRADING_ENABLED` unset: `ADMIN_TOKEN=$(openssl rand -hex 16) SEATS_REQUIRED=1 DRIVER=local E2E_TEST_HOOKS=1 API_PORT=3611 bun apps/api/src/index.ts`, plus `API_PORT=3611 bunx vite dev --port 5611` in `apps/web` (build `packages/lab-sdk` and `packages/auth` first).
 Then `cd e2e && E2E_BASE_URL=http://localhost:5611 E2E_ADMIN_TOKEN=<the same token> bunx playwright test student-journey --workers=1`. It takes about 15 s and creates (and revokes) its own seats; run it serially, and expect a skip if the API is not in `SEATS_REQUIRED` mode.
+
+## Admin gate (#71)
+
+`e2e/tests/admin-gate.spec.ts` covers sign-in and the gated `/admin` page: anonymous redirect to sign-in (and back), signed-in non-admin forbidden page (403), admin sees the shell, allowlisted email admitted only once verified, legacy token refused by the dashboard. It needs a real Postgres with the auth tables, and the test seam that stands in for the operator's SQL:
+
+```sh
+docker run -d --name rfy-pg-e2e -e POSTGRES_USER=labs -e POSTGRES_PASSWORD=labs -e POSTGRES_DB=labs -p 127.0.0.1:55432:5432 postgres:16.16-alpine
+export POSTGRES_URL=postgres://labs:labs@127.0.0.1:55432/labs
+bun packages/auth/src/migrate.ts                                   # idempotent; builds nothing else
+(cd packages/lab-sdk && bun run build) && (cd packages/auth && bun run build)
+ADMIN_TOKEN=$(openssl rand -hex 16) BETTER_AUTH_SECRET=$(openssl rand -hex 24) BETTER_AUTH_URL=http://localhost:5611 \
+  ADMIN_EMAILS=e2e-allow@example.test DRIVER=local E2E_TEST_HOOKS=1 API_PORT=3611 bun apps/api/src/index.ts
+# in apps/web:  API_PORT=3611 bunx vite dev --port 5611
+cd e2e && E2E_BASE_URL=http://localhost:5611 E2E_ADMIN_TOKEN=<the token> bunx playwright test admin-gate --workers=1
+```
+`E2E_TEST_HOOKS=1` adds `POST /api/_test/user-flags` (needs the admin token), which sets `emailVerified` / `role` on a user. Never set it in production. The auth package's own tests (migration idempotence, sign-up/sign-in/session, role and owner lookup) run against the same container: `TEST_POSTGRES_URL=postgres://labs:labs@127.0.0.1:55432/labs bun test` in `packages/auth` (skipped when unset).

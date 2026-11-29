@@ -932,6 +932,26 @@ mountAuth(app, () => async (req) => {
   }
 });
 
+// Test-only seam (E2E_TEST_HOOKS=1, never set in production): stands in for the operator's SQL so a browser test can
+// verify an email / assign a role. Requires the legacy token, so even with the hook on it is not open to the public.
+if (process.env.E2E_TEST_HOOKS === "1") {
+  app.post("/api/_test/user-flags", async (c) => {
+    const deny = adminDeny(c);
+    if (deny) return denied(c, deny);
+    const b = await c.req.json().catch(() => ({}));
+    if (typeof b.email !== "string") return c.json({ error: "need {email}" }, 400);
+    const { auth } = await import("@rarefyu/auth");
+    const ctx = await auth.$context;
+    const found = await ctx.internalAdapter.findUserByEmail(b.email.toLowerCase());
+    if (!found) return c.json({ error: "no such user" }, 404);
+    await ctx.internalAdapter.updateUser(found.user.id, {
+      ...(typeof b.emailVerified === "boolean" ? { emailVerified: b.emailVerified } : {}),
+      ...(b.role === "admin" || b.role === "user" ? { role: b.role } : {}),
+    });
+    return c.json({ ok: true });
+  });
+}
+
 // Dashboard routes live under /api/dash/* and accept ONLY a signed-in admin session: the legacy ADMIN_TOKEN is not read
 // here, and the Origin check gives the token no exemption on this prefix (origin.ts). Later tickets add their routes below.
 app.use(`${DASHBOARD_API_PREFIX}*`, async (c, next) => {
