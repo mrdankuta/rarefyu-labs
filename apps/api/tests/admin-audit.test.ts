@@ -22,9 +22,10 @@ afterEach(() => {
 });
 
 describe("admin audit store", () => {
-  test("records who, what, which workspace; newest first; survives a 'restart' (fresh read, reset clock)", () => {
+  test("records who, what, which workspace; newest first; survives a 'restart' (fresh read, reset clock)", async () => {
     expect(recordAdminAction(admin, "destroy", { workspaceId: "w1" }, { result: "destroyed" })).toBe(true);
     recordAdminAction({ id: "token" }, "seat-revoke", { workspaceId: "w2", seatId: "s1" });
+    await Bun.sleep(3); // a restart takes far longer than a millisecond
     resetAdminAuditClock(); // a new process starts its counter from scratch
     recordAdminAction(admin, "destroy", { workspaceId: "w3" }, { result: "already" });
     const { entries } = readAdminAudit();
