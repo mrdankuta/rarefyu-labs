@@ -168,22 +168,8 @@ describe("the proxy cannot be wedged", () => {
   });
 });
 
-describe("`docker inspect rfy-<name>` falls back to the image endpoint when the container is gone", () => {
-  test("GET /images/rfy-x/json is forwarded (so the engine answers 404), other image calls stay denied", async () => {
-    expect((await request(sock, "GET", "/v1.56/images/rfy-contract-x-1a2b/json")).status).toBe(200);
-    await denied("GET", "/images/alpine/json");
-    await denied("GET", "/images/json");
-    await denied("GET", "/images/rfy-x/history");
-    await denied("DELETE", "/images/rfy-x");
-    await denied("POST", "/images/rfy-x/tag");
-  });
-});
-
-describe("`docker inspect rfy-<name>` also falls back to a volume of that exact name", () => {
-  test("GET /volumes/rfy-x is forwarded when nothing carries that name, refused when something unlabelled does; DELETE stays -home only", async () => {
-    expect((await request(sock, "GET", "/v1.56/volumes/rfy-gone-uuid")).status).toBe(200);
-    await denied("GET", "/volumes/rfy-foreign");
-    await denied("DELETE", "/volumes/rfy-gone-uuid");
-    await denied("GET", "/volumes/pgdata");
+describe("untyped `docker inspect` walks image/volume/plugin/swarm endpoints: none of them are open (the driver uses `docker container inspect`)", () => {
+  test("fallback endpoints stay denied", async () => {
+    for (const t of ["/images/rfy-x/json", "/volumes/rfy-x", "/plugins/rfy-x/json", "/nodes/rfy-x", "/services/rfy-x", "/tasks/rfy-x", "/secrets/rfy-x", "/configs/rfy-x"]) await denied("GET", t);
   });
 });

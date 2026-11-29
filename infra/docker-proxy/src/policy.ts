@@ -299,10 +299,6 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
     }
   }
 
-  // --- `docker inspect rfy-<name>` tries the container, then falls back to an image of that name. No image can have
-  // such a name through the proxy (pull/build/tag are denied), so this only ever returns the engine's 404. ---
-  if (seg[0] === "images" && seg.length === 3 && seg[2] === "json" && method === "GET" && NAME.test(seg[1]!)) return only([]) ?? OK;
-
   // --- exec instances (hijacked streams) ---
   if (seg[0] === "exec" && seg.length === 3 && HEX.test(seg[1]!)) {
     const act = seg[2];
@@ -335,9 +331,7 @@ export async function decide(cfg: PolicyConfig, own: Ownership, r: Req): Promise
     if (seg.length === 2 && seg[1] === "create" && method === "POST") return only([]) ?? checkVolumeCreate(r.body);
     if (seg.length === 2 && (method === "GET" || method === "DELETE")) {
       const e = only(method === "DELETE" ? ["force"] : []); if (e) return e;
-      // GET accepts any rfy-* name (`docker inspect rfy-<id>` falls back to a volume of that name); DELETE only -home volumes.
-      const okName = method === "GET" ? NAME.test(seg[1]!) : /^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}-home$/.test(seg[1]!);
-      if (!okName) return deny("not a workspace volume");
+      if (!/^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}-home$/.test(seg[1]!)) return deny("not a workspace volume");
       return (await own.volume(seg[1]!)) !== "foreign" ? OK : deny("not a workspace volume");
     }
   }

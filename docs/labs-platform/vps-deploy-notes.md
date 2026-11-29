@@ -177,8 +177,7 @@ An off-the-shelf socket proxy (tecnativa style) filters by API section only and 
 | `POST /exec/{id}/start`, `/resize`, `GET /exec/{id}/json` | only execs that belong to a workspace container; `start` may hijack the connection (HTTP Upgrade), nothing else may. The connection becomes a raw tunnel only after the engine answers `101`; any other answer (error, `Detach:true`) keeps it a filtered HTTP connection |
 | `POST /networks/create` | name `rfy-<id>`, driver bridge, label, the only option is `com.docker.network.bridge.name=rfyws<10 hex>` (#61), not internal/attachable |
 | `GET/DELETE /networks/{ref}` | `rfy-*` name or id; same label check as containers |
-| `POST /volumes/create`, `GET/DELETE /volumes/{name}` | name `rfy-<id>-home`, local driver, label, **no driver options** (those can bind-mount host paths); GET/DELETE on an existing volume require the label; DELETE only `-home` names |
-| `GET /images/rfy-*/json` | forwarded only so `docker inspect rfy-<id>` (which falls back to images) gets the engine's 404 instead of a denial; no image can have that name here |
+| `POST /volumes/create`, `GET/DELETE /volumes/{name}` | name `rfy-<id>-home`, local driver, label, **no driver options** (those can bind-mount host paths) ; GET/DELETE on an existing volume require the label |
 | Everything else: image pull/build/load/list, commit, archive/cp, attach, kill, update, rename, stats, events, prune, swarm, plugins, secrets, system, exec on non-workspace containers, other volumes/networks | denied |
 
 Availability: a request must arrive completely within 10 s, a connection idle for 120 s is dropped (hijacked terminals are exempt), and at most 256 client connections are held (extra ones are closed at once). Request framing is also strict: no `Transfer-Encoding`, duplicate or conflicting `Content-Length`, obsolete folding or bare-LF heads are rejected; paths with `..`, `//` or encoded slashes are rejected; only whitelisted query parameters survive.

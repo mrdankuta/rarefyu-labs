@@ -201,7 +201,7 @@ describe("other endpoints the driver uses", () => {
 describe("everything else is denied", () => {
   const rows: [string, string][] = [
     ["POST", "/images/create?fromImage=alpine"], ["POST", "/build"], ["POST", "/images/load"], ["GET", "/images/json"],
-    ["GET", "/images/alpine/json"], ["DELETE", "/images/alpine"], ["POST", "/commit?container=rfy-abc123"],
+    ["GET", "/images/rfy-x/json"], ["DELETE", "/images/alpine"], ["POST", "/commit?container=rfy-abc123"],
     ["GET", "/containers/json?all=1&filters=%7B%22label%22%3A%7B%22rfy.workspace%22%3Atrue%7D%7D&x=1"],
     ["POST", "/containers/prune"], ["POST", "/networks/prune"], ["POST", "/volumes/prune"], ["POST", "/system/prune"],
     ["GET", "/events"], ["GET", "/system/df"], ["GET", "/swarm"], ["POST", "/swarm/init"], ["GET", "/services"], ["GET", "/secrets"],
