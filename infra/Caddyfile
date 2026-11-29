@@ -14,8 +14,9 @@
   header @notpreview X-Frame-Options DENY
   # Grading is disabled while the API's GRADING_ENABLED switch is off (the
   # default). Belt and braces: even if the switch is flipped by mistake, the
-  # public proxy never forwards the grade route. Remove this block only when
-  # grading runs in an isolated sandbox (see docs/labs-platform/vps-deploy-notes.md).
+  # public proxy never forwards the grade route. Since #65 grading runs only in
+  # a throwaway sandbox, so to turn it on in production remove this block AND set
+  # GRADING_ENABLED=1 (steps in docs/labs-platform/vps-deploy-notes.md).
   @grade path_regexp ^/api/playgrounds/[^/]+/grade/?$
   handle @grade {
     respond `{"error":"grading is unavailable","code":"grading_disabled"}` 503 {

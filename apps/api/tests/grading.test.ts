@@ -153,3 +153,46 @@ describe("grading disabled (default)", () => {
     expect((await grade("no-such-id", "d3")).status).toBe(404);
   });
 });
+
+describe("grading enabled: sandbox only", () => {
+  const SENTINEL = "/tmp/labs-grading-enabled-sentinel";
+  const post = (id: string, key: string) =>
+    app.request(`/api/playgrounds/${id}/grade`, { method: "POST", headers: S(key), body: JSON.stringify({ track: "demo-agent", step: "01-scaffold" }) });
+  const put = (id: string, key: string, path: string, content: string) =>
+    app.request(`/api/playgrounds/${id}/files/content`, { method: "PUT", headers: S(key), body: JSON.stringify({ path, content }) });
+  const img = process.env.GRADING_IMAGE;
+  afterEach(() => { if (img === undefined) delete process.env.GRADING_IMAGE; else process.env.GRADING_IMAGE = img; delete process.env.GRADING_UNSAFE_LOCAL; });
+
+  test("planted fail.sh and check never touch the host, verdict is still a normal fail", async () => {
+    const id = await makePlayground("e1");
+    await Bun.$`rm -f ${SENTINEL}`.quiet();
+    await put(id, "e1", "fail.sh", `touch ${SENTINEL}\n`);
+    await put(id, "e1", "check", `#!/bin/sh\ntouch ${SENTINEL}\n`);
+    const res = await post(id, "e1");
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.grade.pass).toBe(false);
+    expect(body.grade.status).toBe("failed");
+    expect(await Bun.file(SENTINEL).exists()).toBe(false);
+  });
+
+  test("no sandbox and no explicit unsafe flag: 503, nothing runs on the host", async () => {
+    process.env.GRADING_IMAGE = "rfy-nonexistent-image:none";
+    const id = await makePlayground("e2");
+    const res = await post(id, "e2");
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe("grading_sandbox_unavailable");
+  });
+
+  test("GRADING_UNSAFE_LOCAL=1 (dev only, no Docker image) runs on the host and still grades", async () => {
+    process.env.GRADING_IMAGE = "rfy-nonexistent-image:none";
+    process.env.GRADING_UNSAFE_LOCAL = "1";
+    const id = await makePlayground("e3");
+    const res = await post(id, "e3");
+    expect(res.status).toBe(201);
+    expect((await res.json()).grade.pass).toBe(false);
+    // The flag alone (grading off) never enables anything.
+    delete process.env.GRADING_ENABLED;
+    expect((await post(id, "e3")).status).toBe(503);
+  });
+});

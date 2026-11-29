@@ -26,4 +26,4 @@ grading or snapshots.
 
 ## Grading switch
 
-`scripts/labs-local.sh` has no grading. When running the full stack (`bun run dev:api`), "Submit for grade" is disabled unless `GRADING_ENABLED=1` is set for the API; otherwise the lab shows "Grading is unavailable right now". Set it only on your own machine if you are working on grading.
+`scripts/labs-local.sh` has no grading. When running the full stack (`bun run dev:api`), "Submit for grade" is disabled unless `GRADING_ENABLED=1` is set for the API; otherwise the lab shows "Grading is unavailable right now". With it set, checks run in a throwaway Docker container (runc locally; `GRADING_RUNTIME` overrides, image from `LAB_IMAGE`), no network, read-only input. If Docker or the image is missing the route answers 503; `GRADING_UNSAFE_LOCAL=1` (with `GRADING_ENABLED=1`) runs the check on the host with no isolation, for throwaway dev machines only.

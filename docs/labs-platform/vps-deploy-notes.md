@@ -35,11 +35,20 @@ Under `runsc`, Docker's embedded resolver (127.0.0.11) does not answer on the pe
 
 Panels have draggable dividers in the 12px gaps (Classic: Learn | Explorer | editor | terminal; Chat: Learn | chat | preview, plus the left edge of the terminal and files drawers). Each divider is keyboard-operable (arrows ±16px, Shift ±64, Home/End, Enter collapses, double-click resets), and the Learn, Explorer, terminal and chat panels collapse to a 32px rail with a chevron. Sizes live in the browser (`localStorage` key `rfy_panes_v1`); a "Reset panels" button appears in the header while anything is customised. No server state or config. Dividers are hidden when the layout stacks (Classic below 1200px, Chat below 760px). The terminal follows its panel: dragging it wider gives the shell more columns.
 
-## Lesson grading is disabled (temporary, security hardening #56/#57)
+## Lesson grading (sandboxed, #65) - OFF by default
 
-The official "Submit for grade" route runs a lesson check script as a process on the API host, which is unsafe on a shared host. It is off by default: `GRADING_ENABLED` is unset or `0` in `.env`, and the API answers the grade route with HTTP 503 and `{"error":"grading is unavailable","code":"grading_disabled"}` without running anything. The lab page shows "Grading is unavailable right now". The Caddyfile also answers that route with the same 503 so a mistaken `GRADING_ENABLED=1` is still not reachable from outside. The in-lab "Check" button is unaffected: with the Docker drivers it runs inside the student's own workspace container (with `DRIVER=local`, a dev-only mode, everything runs on the host anyway).
+"Submit for grade" runs the lesson's check script inside a throwaway container, never on the API host: runtime `runsc` (same as workspaces, `DRIVER=docker-gvisor`; the API refuses to grade if runsc is not registered), `--network none` (no bridge at all), read-only root, the student's files in a named volume mounted `:ro`, tmpfs scratch only, uid 1001, all caps dropped, no-new-privileges, 512 MB memory, 1 CPU, 128 pids, no log driver, killed on a 30 s timeout or at 64 KB of output, then removed. No docker socket, env or secrets enter it. The exact `docker` argv lives in one place, `apps/api/src/drivers/sandbox.ts` (names `rfy-grade-<id>[-load|-run]`, label `rfy.sandbox=<id>`); the docker-socket proxy (#67) must allow that shape (`volume create/rm`, `run`, `kill`, `inspect`, `rm`).
 
-Only set `GRADING_ENABLED=1` on a laptop for local development (the grading tests do this themselves). Re-enable on the VPS only after grading runs in an isolated sandbox, and remove the Caddyfile block at the same time. After changing the switch: `docker compose --env-file .env -f infra/compose.yaml up -d api`.
+Verdicts: `passed`, `failed`, `timed_out` (hung or looping check; the student sees a clear message), `resource_limit` (memory, processes or output). Only the validated verdict (exit status plus up to 20 `FAIL:` lines of 300 chars) is recorded.
+
+Turn it on in production (default stays off):
+
+1. In `.env` set `GRADING_ENABLED=1` (optionally `GRADING_TIMEOUT_MS`, `GRADING_CONCURRENCY`; the sandbox uses `LAB_IMAGE`, or `GRADING_IMAGE`). Do NOT set `GRADING_UNSAFE_LOCAL`.
+2. Remove the `@grade` block from `infra/Caddyfile` (the 503 for `/api/playgrounds/*/grade`).
+3. `docker compose --env-file .env -f infra/compose.yaml up -d api` and `docker compose --env-file .env -f infra/compose.yaml up -d --force-recreate caddy`.
+4. Smoke test: Submit for grade on step 1 of demo-agent gives an official FAIL with a hint; `docker ps -a --filter label=rfy.sandbox` and `docker volume ls --filter label=rfy.sandbox` are empty afterwards.
+
+To turn it off again, set `GRADING_ENABLED=0` (and restore the Caddy block). The in-lab "Check" button is unaffected: it runs in the student's own workspace.
 
 ## Workspaces are created in one place only (security hardening #56/#58)
 
