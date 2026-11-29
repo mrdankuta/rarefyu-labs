@@ -3,6 +3,7 @@ import { upstreamPath } from "./agent-proxy";
 import { driver } from "./drivers";
 import { BAD_ORIGIN, requestOriginAllowed } from "./origin";
 import { resolvePreviewTarget } from "./preview-proxy";
+import { routeByHost } from "./preview-origin";
 import { previewRequestAllowed, previewRequestHeadersOf } from "./preview-guard";
 import { trackConn } from "./conns";
 
@@ -36,6 +37,10 @@ export function startServer(port: number, hostname: string = bindHost()) {
       // Preview sockets (HMR) come from a sandboxed page whose Origin is "null"; the signed token is their credential
       // and preview-guard.ts decides about Origin for them. Every other socket keeps the strict check.
       const isPreviewWs = url.pathname.startsWith("/preview/");
+      if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        const refused = routeByHost(req); // separate preview origin (#66): the right host for the right route, else 404
+        if (refused) return refused;
+      }
       if (req.headers.get("upgrade")?.toLowerCase() === "websocket" && !(isPreviewWs ? previewRequestAllowed(previewRequestHeadersOf(req)) : requestOriginAllowed(req))) {
         return new Response(JSON.stringify(BAD_ORIGIN), { status: 403, headers: { "content-type": "application/json" } });
       }
@@ -67,7 +72,7 @@ export function startServer(port: number, hostname: string = bindHost()) {
       }
       if (url.pathname.startsWith("/preview/") && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
         const [, , token, ...rest] = url.pathname.split("/");
-        const t = await resolvePreviewTarget(token ?? "");
+        const t = await resolvePreviewTarget(token ?? "", req.headers.get("host") ?? url.host);
         if ("error" in t) return new Response(t.error, { status: t.status });
         const data: WsData = {
           kind: "preview",

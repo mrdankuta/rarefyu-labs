@@ -1,4 +1,5 @@
 import { originAllowed } from "./origin";
+import { labFrameAncestors, originOkOnPreviewHost, previewOriginConfig, type PreviewOriginConfig } from "./preview-origin";
 
 /**
  * Preview isolation stopgap (spec #56, ticket #60; the durable fix is a separate preview origin, ticket #66).
@@ -10,7 +11,8 @@ import { originAllowed } from "./origin";
  * preview route accepts; the lab session is never needed for, or forwarded to, a preview.
  */
 
-export const PREVIEW_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'self'";
+const PREVIEW_SANDBOX = "sandbox allow-scripts allow-forms allow-popups allow-modals";
+export const PREVIEW_CSP = `${PREVIEW_SANDBOX}; frame-ancestors 'self'`;
 
 /** Headers that carry the lab's authority and must never be forwarded to the student's app. */
 const LAB_REQUEST_HEADERS = ["cookie", "authorization", "proxy-authorization", "x-session-key"];
@@ -33,28 +35,47 @@ export function sanitizeRequestHeaders(src: Headers, upstreamHost?: string): Hea
 }
 
 /** Remove everything dangerous the app set, then apply the lab's policy. Works on a fresh Headers copy. */
-export function previewResponseHeaders(src: Headers): Headers {
+export function previewResponseHeaders(src: Headers, cfg: PreviewOriginConfig | null = previewOriginConfig()): Headers {
   const h = new Headers(src);
+  const cookies = h.getSetCookie();
   for (const k of DROPPED_RESPONSE_HEADERS) h.delete(k);
-  applyPreviewPolicy(h);
+  // A preview with its own origin may keep its own cookies, but only host-only ones: a Domain= attribute could widen them to
+  // the lab's (parent) domain, so it is removed and the cookie stays on the preview host.
+  if (cfg?.mode === "per-workspace") for (const c of cookies) h.append("set-cookie", stripCookieDomain(c));
+  applyPreviewPolicy(h, cfg);
   return h;
 }
 
+export function stripCookieDomain(cookie: string): string {
+  return cookie.split(";").filter((part, i) => i === 0 || !/^\s*domain\s*=/i.test(part)).join(";");
+}
+
 /** The lab's own policy headers, applied to app responses and to the proxy's own errors alike. */
-export function applyPreviewPolicy(h: Headers): void {
-  h.set("content-security-policy", PREVIEW_CSP);
-  h.set("x-frame-options", "SAMEORIGIN");
+export function applyPreviewPolicy(h: Headers, cfg: PreviewOriginConfig | null = previewOriginConfig()): void {
   h.set("x-content-type-options", "nosniff");
   h.set("referrer-policy", "no-referrer");
+  if (cfg) {
+    // The browser's own origin isolation does the main work here. frame-ancestors names the lab (X-Frame-Options cannot allow
+    // a different origin, so it is not sent). Per-workspace origins drop the CSP sandbox so the app gets real storage; the
+    // shared origin keeps it (all students share that origin, so it must stay opaque) and keeps the permissive CORS.
+    h.delete("x-frame-options");
+    if (cfg.mode === "per-workspace") { h.set("content-security-policy", `frame-ancestors ${labFrameAncestors()}`); h.delete("access-control-allow-origin"); return; }
+    h.set("content-security-policy", `${PREVIEW_SANDBOX}; frame-ancestors ${labFrameAncestors()}`);
+    h.set("access-control-allow-origin", "*");
+    h.set("vary", "Origin");
+    return;
+  }
+  h.set("content-security-policy", PREVIEW_CSP);
+  h.set("x-frame-options", "SAMEORIGIN");
   // The page has an opaque origin, so reading its own app's responses is a cross-origin read. No credentials are ever
   // involved (cookies are not sent from an opaque origin and the app never sees lab cookies), and the token is the capability.
   h.set("access-control-allow-origin", "*");
   h.set("vary", "Origin");
 }
 
-export function preflightResponse(reqHeaders: Headers): Response {
+export function preflightResponse(reqHeaders: Headers, cfg: PreviewOriginConfig | null = previewOriginConfig()): Response {
   const h = new Headers();
-  applyPreviewPolicy(h);
+  applyPreviewPolicy(h, cfg);
   h.set("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
   h.set("access-control-allow-headers", reqHeaders.get("access-control-request-headers") ?? "*");
   h.set("access-control-max-age", "600");
@@ -70,7 +91,8 @@ const EMBED_DESTS = new Set(["embed", "object", "fencedframe"]);
  * are all "cross-site" with Origin "null" or none, so those must pass; a foreign website's requests carry its real
  * Origin and do not. Another site framing the preview is stopped by frame-ancestors (iframe) and here (embed/object).
  */
-export function previewRequestAllowed(h: PreviewRequestHeaders): boolean {
+export function previewRequestAllowed(h: PreviewRequestHeaders, cfg: PreviewOriginConfig | null = previewOriginConfig()): boolean {
+  if (cfg) return originOkOnPreviewHost(h.origin, h.host ?? "", cfg); // preview host: the page's own origin or none; the signed token is the credential
   const site = h.secFetchSite?.toLowerCase() ?? "";
   const origin = h.origin ?? "";
   if (origin !== "" && origin !== "null") return originAllowed({ origin, host: h.host, secFetchSite: h.secFetchSite });
@@ -95,7 +117,9 @@ export const PREVIEW_REFUSED = { error: "cross-site request refused", code: "bad
  * Lets the lab reload the page inside the (opaque-origin) iframe in place, which keeps the scroll position. The parent
  * cannot call location.reload() on a sandboxed frame, so the page listens for one message from its parent and the lab hands the scroll position back after the reload.
  */
-const RELOAD_HOOK = `<script>(function(){try{localStorage.length}catch(e){var mk=function(){var d={};return{getItem:function(k){return k in d?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}};try{Object.defineProperty(window,"localStorage",{value:mk(),configurable:true});Object.defineProperty(window,"sessionStorage",{value:mk(),configurable:true})}catch(_){}try{var ck={};Object.defineProperty(document,"cookie",{configurable:true,get:function(){return Object.keys(ck).map(function(k){return k+"="+ck[k]}).join("; ")},set:function(v){var p=String(v).split(";")[0],i=p.indexOf("=");if(i>0)ck[p.slice(0,i).trim()]=p.slice(i+1)}})}catch(_){}}addEventListener("message",function(e){if(e.source!==parent)return;if(e.data==="rfy:reload"){parent.postMessage({rfy:"scroll",x:scrollX,y:scrollY},"*");location.reload()}else if(e.data&&e.data.rfy==="scrollto")scrollTo(e.data.x,e.data.y)});addEventListener("load",function(){parent.postMessage({rfy:"loaded"},"*")})})()</script>`;
+const RELOAD_HEAD_STANDIN = `try{localStorage.length}catch(e){var mk=function(){var d={};return{getItem:function(k){return k in d?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}};try{Object.defineProperty(window,"localStorage",{value:mk(),configurable:true});Object.defineProperty(window,"sessionStorage",{value:mk(),configurable:true})}catch(_){}try{var ck={};Object.defineProperty(document,"cookie",{configurable:true,get:function(){return Object.keys(ck).map(function(k){return k+"="+ck[k]}).join("; ")},set:function(v){var p=String(v).split(";")[0],i=p.indexOf("=");if(i>0)ck[p.slice(0,i).trim()]=p.slice(i+1)}})}catch(_){}}`;
+const RELOAD_TAIL = `addEventListener("message",function(e){if(e.source!==parent)return;if(e.data==="rfy:reload"){parent.postMessage({rfy:"scroll",x:scrollX,y:scrollY},"*");location.reload()}else if(e.data&&e.data.rfy==="scrollto")scrollTo(e.data.x,e.data.y)});addEventListener("load",function(){parent.postMessage({rfy:"loaded"},"*")})})()`;
+const hookFor = (cfg: PreviewOriginConfig | null = previewOriginConfig()) => `<script>(function(){${cfg?.mode === "per-workspace" ? "" : RELOAD_HEAD_STANDIN}${RELOAD_TAIL}</script>`;
 /** The hook goes right after <head>; only this much of the start of a page is ever held back to find the spot. */
 export const HEAD_SCAN_BYTES = 64 * 1024;
 
@@ -109,7 +133,8 @@ function injectionPoint(buf: Uint8Array): number {
   return -1;
 }
 
-export function injectReloadHook(html: string): string {
+export function injectReloadHook(html: string, cfg: PreviewOriginConfig | null = previewOriginConfig()): string {
+  const RELOAD_HOOK = hookFor(cfg);
   const at = injectionPoint(new TextEncoder().encode(html));
   return at < 0 ? RELOAD_HOOK + html : html.slice(0, at) + RELOAD_HOOK + html.slice(at);
 }
@@ -122,7 +147,8 @@ function concat(parts: Uint8Array[]): Uint8Array {
 }
 
 /** Streams the body through, holding back at most HEAD_SCAN_BYTES of its start to place the hook. The page's own bytes are never re-encoded. */
-export function injectStream(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+export function injectStream(body: ReadableStream<Uint8Array>, cfg: PreviewOriginConfig | null = previewOriginConfig()): ReadableStream<Uint8Array> {
+  const RELOAD_HOOK = hookFor(cfg);
   const reader = body.getReader();
   const hook = new TextEncoder().encode(RELOAD_HOOK);
   const held: Uint8Array[] = [];
@@ -175,13 +201,13 @@ function mapRefresh(raw: string, ctx: PreviewProxyContext): string | null {
 
 const REFUSED_REDIRECT = { error: "the app tried to redirect somewhere it is not allowed to (the lab itself or a non-web address)" } as const;
 
-export async function proxiedResponse(upstream: Response, method: string, ctx?: PreviewProxyContext): Promise<Response> {
-  const headers = previewResponseHeaders(upstream.headers);
+export async function proxiedResponse(upstream: Response, method: string, ctx?: PreviewProxyContext, cfg: PreviewOriginConfig | null = previewOriginConfig()): Promise<Response> {
+  const headers = previewResponseHeaders(upstream.headers, cfg);
   if (ctx) {
     const loc = upstream.headers.get("location");
     if (loc !== null) {
       const to = mapAppLocation(loc, ctx);
-      if (to === null) { const h = new Headers({ "content-type": "application/json" }); applyPreviewPolicy(h); return new Response(JSON.stringify(REFUSED_REDIRECT), { status: 502, headers: h }); }
+      if (to === null) { const h = new Headers({ "content-type": "application/json" }); applyPreviewPolicy(h, cfg); return new Response(JSON.stringify(REFUSED_REDIRECT), { status: 502, headers: h }); }
       headers.set("location", to);
     }
     const refresh = upstream.headers.get("refresh");
@@ -195,7 +221,7 @@ export async function proxiedResponse(upstream: Response, method: string, ctx?: 
   const htmlBody = upstream.body && method !== "HEAD" && s >= 200 && s !== 204 && s !== 205 && s !== 304 && !(s >= 300 && s < 400);
   if (htmlBody && /^text\/html\b/i.test(type) && !/charset\s*=\s*["']?utf-?16/i.test(type) && !upstream.headers.get("content-encoding")) {
     headers.delete("content-length");
-    return new Response(injectStream(upstream.body!), { status: s, headers });
+    return new Response(injectStream(upstream.body!, cfg), { status: s, headers });
   }
   return new Response(upstream.body, { status: s, headers });
 }

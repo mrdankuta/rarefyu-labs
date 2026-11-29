@@ -57,6 +57,7 @@ import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
 import { ensurePreview } from "./preview-start";
 import { resolvePreviewTarget } from "./preview-proxy";
+import { previewIsolationOf, previewOriginConfig, previewUrlFor, routeByHost } from "./preview-origin";
 import { PREVIEW_REFUSED, applyPreviewPolicy, preflightResponse, previewRequestAllowed, previewRequestHeadersOf, proxiedResponse, sanitizeRequestHeaders } from "./preview-guard";
 import { AgentServers } from "./agent-server";
 import { agentRoutes } from "./agent-proxy";
@@ -89,9 +90,19 @@ import { noteHeartbeat, noteKill, noteProvisionErr, noteProvisionOk, noteProvisi
 /** Slice-1 stub store. Slice 2 replaces with Postgres + quota checks. */
 const sessions = new Map<string, unknown>();
 
+// A bad PREVIEW_ORIGIN_TEMPLATE stops the API at boot instead of serving previews on the wrong origin.
+previewOriginConfig();
+
 export const app = new Hono();
 
 // Cross-site protection: state-changing requests carrying a foreign browser Origin never reach a route (see origin.ts).
+// Separate preview origin (#66, off by default): by Host, the preview host serves only /preview/* and the lab host never does.
+app.use("*", async (c, next) => {
+  const refused = routeByHost(c.req.raw);
+  if (refused) return refused;
+  await next();
+});
+
 app.use("*", async (c, next) => {
   // /preview/* has its own rule (preview-guard.ts): the sandboxed preview page legitimately sends Origin "null".
   if (!c.req.path.startsWith("/preview/") && isStateChanging(c.req.method) && !requestOriginAllowed(c.req.raw)) return c.json(BAD_ORIGIN, 403);
@@ -735,7 +746,7 @@ app.get("/api/playgrounds/:id/preview", async (c) => {
   }
   if (!ready) return c.json({ ready: false, port, hint: `waiting for :${port} — start your app, this pane goes live` });
   const token = signPreview(rec.id, port, undefined, rec.gen ?? 0);
-  return c.json({ ready: true, port, url: `/preview/${token}/`, expiresInSec: PREVIEW_TTL_SEC });
+  return c.json({ ready: true, port, url: previewUrlFor(rec.id, token), isolation: previewIsolationOf(), expiresInSec: PREVIEW_TTL_SEC });
 });
 
 // Chat layout: make sure a web project is being served (starts it through the driver's terminal when it is
@@ -748,7 +759,7 @@ app.post("/api/playgrounds/:id/preview/ensure", async (c) => {
     const st = await ensurePreview(rec.id, { retry: body.retry === true });
     if (st.state !== "ready") return c.json(st);
     const token = signPreview(rec.id, st.port, undefined, rec.gen ?? 0);
-    return c.json({ ...st, url: `/preview/${token}/`, expiresInSec: PREVIEW_TTL_SEC });
+    return c.json({ ...st, url: previewUrlFor(rec.id, token), isolation: previewIsolationOf(), expiresInSec: PREVIEW_TTL_SEC });
   } catch (err) {
     return c.json({ error: `could not check the preview: ${(err as Error).message}` }, 502);
   }
@@ -760,7 +771,7 @@ app.all("/preview/:token/*", async (c) => {
   // Everything after /preview/<token>/ (Hono's wildcard param is not reliable across versions).
   const tail = reqUrl.pathname.split("/").slice(3).join("/");
   const qs = reqUrl.search;
-  const t = await resolvePreviewTarget(c.req.param("token"));
+  const t = await resolvePreviewTarget(c.req.param("token"), c.req.header("host") ?? reqUrl.host);
   if ("error" in t) return c.json({ error: t.error }, t.status);
   const target = `http://${t.host}:${t.port}/${tail}${qs}`;
   const headers = sanitizeRequestHeaders(c.req.raw.headers, new URL(target).host); // never leak the platform session into learner apps
@@ -786,6 +797,7 @@ app.get("/api/config", (c) => {
     className: process.env.CLASS_NAME || null,
     // A live class has no prepared lessons by default; SHOW_LESSONS=1 brings them back.
     showLessons: process.env.SHOW_LESSONS === "1" || !seatsRequired,
+    previewIsolation: previewIsolationOf(),
   });
 });
 
