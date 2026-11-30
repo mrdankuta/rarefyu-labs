@@ -130,6 +130,16 @@ function fileSetExpiry(id: string, expiresAt: string): boolean {
   return true;
 }
 
+function fileSetKey(id: string, key: string): "ok" | "unknown" | "revoked" {
+  load();
+  const s = seats.get(id);
+  if (!s) return "unknown";
+  if (s.revokedAt) return "revoked";
+  s.key = key;
+  save();
+  return "ok";
+}
+
 function fileGet(id: string): Seat | undefined {
   load();
   return seats.get(id);
@@ -181,9 +191,9 @@ const secret = () => process.env.CONVEX_ADMIN_SECRET ?? "";
 
 // --- Public API (async; backend chosen per call) ---
 
-export async function addSeats(input: { label: string; key: string }[], opts: { expiresInMin?: number } = {}): Promise<Seat[]> {
+export async function addSeats(input: { label: string; key: string }[], opts: { expiresInMin?: number; batch?: string } = {}): Promise<Seat[]> {
   const expiresAt = new Date(Date.now() + (opts.expiresInMin ?? seatCodeTtlMin()) * 60_000).toISOString();
-  const batch = crypto.randomUUID();
+  const batch = opts.batch ?? crypto.randomUUID();
   if (!convexUrl()) return fileAdd(input, expiresAt, batch);
   const made = await convex<{ id: string; code: string; label: string }[]>("mutation", "seats:add", { secret: secret(), seats: input, expiresAt: Date.parse(expiresAt), batch });
   return made.map((m, i) => ({ ...m, key: input[i].key, createdAt: new Date().toISOString(), expiresAt, batch }));
@@ -274,6 +284,16 @@ export async function setSeatExpiry(id: string, at: number): Promise<boolean> {
   return ok;
 }
 
+/**
+ * Replace a seat's model key (rotation). The code stays the same. Unknown and revoked seats are refused (a revoked seat's key
+ * stays wiped). Takes effect for NEW workspaces at once; an already running one needs the key pushed in (seat-rotate.ts).
+ */
+export async function setSeatKey(id: string, key: string): Promise<"ok" | "unknown" | "revoked"> {
+  const r = convexUrl() ? await convex<"ok" | "unknown" | "revoked">("mutation", "seats:setKey", { secret: secret(), id, key }) : fileSetKey(id, key);
+  validity.delete(id);
+  return r;
+}
+
 const SEAT_VALID_TTL_MS = 5_000;
 const validity = new Map<string, { seat: Pick<Seat, "expiresAt" | "revokedAt"> | null; at: number }>();
 
@@ -354,13 +374,16 @@ export function credentialFiles(seat: Seat, model = process.env.SEAT_DEFAULT_MOD
 export const SEAT_CREDENTIAL_ID = "cred_seat";
 // Output goes to a temp file, not a pipe: `opencode` leaves its background service holding
 // inherited stdout open, so a captured pipe would never reach EOF and the exec would hang.
-const IMPORT_CMD =
+const importCmd = (replace: boolean) =>
   'unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME; ' +
   'bin="${OPENCODE_BIN:-opencode}"; f=$(mktemp) || exit 1; ' +
   // Local driver only (shared host network): give this workspace's service its own port.
   '[ -z "$OPENCODE_SERVICE_PORT" ] || "$bin" service set port "$OPENCODE_SERVICE_PORT" >/dev/null 2>&1 </dev/null; ' +
   'list() { "$bin" auth list >"$f" 2>/dev/null </dev/null; grep -q "OpenCode Go" "$f"; }; ' +
-  'list || { "$bin" auth import >/dev/null 2>&1 && list; }; ok=$?; ' +
+  (replace
+    ? // Rotation: `auth import` skips a credential id that is already stored ("already present"), so the old one is logged out first.
+      `"$bin" auth logout opencode-go ${SEAT_CREDENTIAL_ID} >/dev/null 2>&1 </dev/null; ` + '"$bin" auth import >/dev/null 2>&1 && list; ok=$?; '
+    : 'list || { "$bin" auth import >/dev/null 2>&1 && list; }; ok=$?; ') +
   // Fill the model-catalog cache while the service is up (the student's first `opencode` otherwise pays for it),
   // then stop the service: a warm one holds ~650 MB per workspace.
   '"$bin" models >/dev/null 2>&1 </dev/null; ' +
@@ -369,10 +392,11 @@ export async function installSeatKey(
   d: { run(id: string, cmd: string, o?: { timeoutMs?: number; stdin?: string }): Promise<{ exitCode: number; stderr: string }> },
   sessionId: string,
   seat: Pick<Seat, "key">,
+  opts: { replace?: boolean } = {},
 ): Promise<boolean> {
   const cred = [{ id: SEAT_CREDENTIAL_ID, integrationID: "opencode-go", label: "OpenCode Go", active: true, value: { type: "key", key: seat.key } }];
   try {
-    const r = await d.run(sessionId, IMPORT_CMD, { stdin: JSON.stringify(cred), timeoutMs: 30_000 });
+    const r = await d.run(sessionId, importCmd(!!opts.replace), { stdin: JSON.stringify(cred), timeoutMs: 30_000 });
     if (r.exitCode === 0) return true;
     console.warn(`seat key import failed for ${sessionId} (exit ${r.exitCode})`); // never log stdout/stderr: could echo input
   } catch (err) {

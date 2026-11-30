@@ -152,6 +152,20 @@ export const setExpiry = mutation({
   },
 });
 
+/** Replace a seat's model key (rotation). Returns "unknown" / "revoked" without touching anything; a revoked seat keeps its wiped key. */
+export const setKey = mutation({
+  args: { secret: v.string(), id: v.string(), key: v.string() },
+  handler: async (ctx, { secret, id, key }) => {
+    requireAdmin(secret);
+    const nid = ctx.db.normalizeId("seats", id);
+    const row = nid ? await ctx.db.get(nid) : null;
+    if (!nid || !row) return "unknown" as const;
+    if (row.revokedAt) return "revoked" as const;
+    await ctx.db.patch(nid, { key });
+    return "ok" as const;
+  },
+});
+
 // Housekeeping: drop old throttle rows. Cheap; call from a cron or by hand.
 export const sweepMisses = mutation({
   args: { secret: v.string() },

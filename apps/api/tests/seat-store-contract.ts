@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { addSeats, listSeats, redeemSeatCode, revokeAllSeats, revokeBatch, revokeSeat, seatIsValid, seatState, setSeatExpiry } from "../src/seats";
+import { addSeats, getSeat, listSeats, redeemSeatCode, revokeAllSeats, revokeBatch, revokeSeat, seatIsValid, seatState, setSeatExpiry, setSeatKey } from "../src/seats";
 
 /**
  * Behaviour every seat store backend (file, Convex) must share. The store interface in seats.ts is the single place of
@@ -48,5 +48,27 @@ export function seatStoreContract(track: (...ids: string[]) => void) {
     expect(await seatIsValid(other!.id)).toBe(true);
     expect(await revokeAllSeats()).toContain(other!.id);
     expect(await seatIsValid(other!.id)).toBe(false);
+  });
+
+  test("setSeatKey replaces the stored key, keeps the code, refuses unknown and revoked seats, and never lists the key", async () => {
+    const [a] = await addSeats([{ label: "kay", key: "sk-old-key-0001" }]);
+    track(a!.id);
+    expect(await setSeatKey(a!.id, "sk-new-key-0002")).toBe("ok");
+    expect((await getSeat(a!.id))!.key).toBe("sk-new-key-0002");
+    expect((await redeemSeatCode(a!.code)).ok).toBe(true);
+    const r = await redeemSeatCode(a!.code);
+    expect(r.ok && r.seat.key).toBe("sk-new-key-0002");
+    expect(JSON.stringify(await listSeats())).not.toContain("sk-new-key");
+    expect(await setSeatKey("no-such-seat", "sk-new-key-0003")).toBe("unknown");
+    await revokeSeat(a!.id);
+    expect(await setSeatKey(a!.id, "sk-new-key-0004")).toBe("revoked");
+    expect((await getSeat(a!.id))!.key).toBe(""); // a revoked seat stays empty
+  });
+
+  test("addSeats uses a caller-supplied batch id (so the audit entry can name it before the seats exist)", async () => {
+    const made = await addSeats([{ label: "z1", key: "sk-z1-key-00001" }], { batch: "batch-from-caller" });
+    track(...made.map((s) => s.id));
+    expect(made[0]!.batch).toBe("batch-from-caller");
+    expect((await listSeats()).find((s) => s.id === made[0]!.id)?.batch).toBe("batch-from-caller");
   });
 }
