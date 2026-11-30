@@ -97,9 +97,9 @@ prompt and confirm a reply comes back. This is the only step that proves the mod
 
 **During:**
 - `watch -n5 'docker stats --no-stream | head -20; uptime; free -h'` in a spare terminal.
-- **Do not restart the API mid-class.** Its session store is in memory; on boot the reconciler destroys every
-  running workspace. A student's files are lost if that happens. (Seat keys are safe in `/data/seats`; a
-  re-entered code creates a new workspace with the key.)
+- **Restarting the API is safe for workspaces** (`session-store.ts` flushes sessions to `/data/seats/sessions.json` every 5 s and on
+  shutdown, and `index.ts` reloads them before the reconciler runs; students' home volumes and snapshots are on disk). Still, avoid
+  it mid-class: open terminals and agent streams drop for a few seconds, and in-memory counters and rate-limit buckets reset.
 - Student cannot get in: `scripts/seats.ts --list` shows each seat's `status` (`active`, `expired`, `revoked`) and
   whether it has a workspace. Codes are masked in the listing (`AB••-••••`): they are shown in full only when issued.
 - A key stops working (rate limit or leak): revoke with `DELETE /api/admin/seats/:id`, re-add that student
@@ -222,7 +222,7 @@ docker compose --env-file .env -f infra/compose.yaml up -d --force-recreate cadd
 bunx convex deploy                                                                       # ONLY if seats live in Convex (CONVEX_URL set), from a machine with the Convex login; see convex-seats.md
 ```
 **Rollback:** `git checkout <previous-commit>`, rsync again, `up -d --build --force-recreate`, or retag the saved images
-(`docker tag rfy-prev/api:<date> <image>`). The api restart destroys running workspaces (in-memory sessions): never mid-class.
+(`docker tag rfy-prev/api:<date> <image>`). The api restart keeps workspaces (sessions are restored from `/data/seats/sessions.json`) but drops open terminals for a few seconds: avoid it mid-class.
 Postgres 16.x data is compatible; never start a different major on the volume. The Convex backend has not been exercised against a
 deployed instance: test one seat end to end before relying on it.
 
@@ -311,7 +311,7 @@ Finish with `sudo infra/preclass-check.sh --probe | tee ~/preclass-after.txt`: *
 - Proxy denials: `docker compose --env-file .env -f infra/compose.yaml logs -f docker-proxy | grep -i deny` (a denial is an API bug or an attack, never routine).
 - 429 rates: `docker compose ... logs api | grep -c 'rate_limited'` per minute; a burst of `quota_ip` means `MAX_WORKSPACES_PER_IP` is too low, a stream of
   wrong-code claims from one IP means someone is guessing (`RATE_CLAIM_MISS_PER_MIN`).
-- Do not restart the api mid-class. Kill switch and seat revocation: `infra/RUNBOOK.md` section 2 and "Seat lifecycle" above.
+- Avoid restarting the api mid-class (workspaces survive it; open terminals drop). Kill switch and seat revocation: `infra/RUNBOOK.md` section 2 and "Seat lifecycle" above.
 
 ### j. After the class
 ```sh
@@ -325,3 +325,18 @@ docker ps -a --filter label=rfy.workspace; docker volume ls --filter label=rfy.w
 3. Rotate `ADMIN_TOKEN`, `PREVIEW_SECRET` and `BETTER_AUTH_SECRET` before any reuse of the box.
 4. Take down the box (hourly billing; a stopped server still bills its disk) or shrink it.
 5. If the box stays: `systemctl list-timers | grep rfy-egress` is empty, no `rfy-egress-rollback` unit remains, keep `egress-lockdown.service` enabled, and record the real capacity in `load-test.md`.
+
+## Multi-day programs (one code for the whole program)
+
+Three clocks decide how long a student keeps their workspace and files; for a program of N days all three must cover it:
+
+| Setting (`.env`) | Default | For a 10-day program |
+|---|---|---|
+| `SEAT_CODE_TTL_MIN` | 1440 (24 h) | `20160` (14 days; max 60 days). Absolute from the day the code is issued: issue it on the first day. |
+| `SEAT_TTL_MIN` | 480 (8 h) | `20160`. The workspace lives to the earlier of this (from first claim) and the code's expiry. |
+| `SID_COOKIE_MAX_AGE_SEC` | 86400 (24 h) | `1296000` (15 days). The browser forgets the workspace after this and the student must re-enter the code (which resumes the SAME workspace; files kept). Set only when the cookie is issued (claim/create), no sliding renewal. |
+
+Idle workspaces hibernate after 20 minutes and wake on use, keeping their files (home volume), so a student can leave and return
+days later. Sessions survive API restarts. Budget disk: every student's home volume stays for the whole program (`WORKSPACE_DISK_SOFT_MB`
+x students). Shorten or extend later with `POST /api/admin/seats/:id/expiry {"expiresInMin": N}`. When the code expires the work is
+snapshotted and kept 7 days (`SNAPSHOT_RETENTION_DAYS`) for download: collect it then.

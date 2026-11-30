@@ -22,6 +22,22 @@ describe("session cookie name", () => {
     expect(res.headers.get("set-cookie")).toMatch(/^rfy_sid=[\w-]+; Max-Age=86400; Path=\/; HttpOnly; Secure; SameSite=Lax$/);
   });
 
+  test("SID_COOKIE_MAX_AGE_SEC sets the cookie lifetime (multi-day programs); bad values fall back to 24 h", async () => {
+    const was = process.env.SID_COOKIE_MAX_AGE_SEC;
+    try {
+      process.env.SID_COOKIE_MAX_AGE_SEC = String(15 * 86_400);
+      expect((await create({ "x-forwarded-proto": "https" })).headers.get("set-cookie")).toMatch(/Max-Age=1296000;/);
+      for (const bad of ["0", "-5", "abc", "1.5", ""]) {
+        process.env.SID_COOKIE_MAX_AGE_SEC = bad;
+        expect((await create({ "x-forwarded-proto": "https" })).headers.get("set-cookie")).toMatch(/Max-Age=86400;/);
+      }
+      process.env.SID_COOKIE_MAX_AGE_SEC = String(10 * 365 * 86_400); // capped at 60 days
+      expect((await create({ "x-forwarded-proto": "https" })).headers.get("set-cookie")).toMatch(/Max-Age=5184000;/);
+    } finally {
+      if (was === undefined) delete process.env.SID_COOKIE_MAX_AGE_SEC; else process.env.SID_COOKIE_MAX_AGE_SEC = was;
+    }
+  });
+
   test("with a separate preview origin over https it is __Host-rfy_sid: Secure, Path=/, no Domain", async () => {
     process.env.PREVIEW_ORIGIN_TEMPLATE = ORIGIN_MODE;
     const res = await create({ "x-forwarded-proto": "https" });

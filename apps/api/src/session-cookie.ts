@@ -26,7 +26,13 @@ export function sidFromCookie(cookieHeader: string | null | undefined, forwarded
 
 export const sidFromHeaders = (h: Headers): string => sidFromCookie(h.get("cookie"), h.get("x-forwarded-proto"));
 
+/** Cookie lifetime: 24 h by default; `SID_COOKIE_MAX_AGE_SEC` raises it for multi-day programs (whole seconds, 1 s to 60 days, same cap as a class code). */
+export function sidCookieMaxAgeSec(): number {
+  const n = Number(process.env.SID_COOKIE_MAX_AGE_SEC);
+  return Number.isInteger(n) && n >= 1 ? Math.min(n, 60 * 86_400) : 86_400;
+}
+
 export function issueSidCookie(c: Context, sid: string): void {
   const secure = c.req.header("x-forwarded-proto") === "https";
-  setCookie(c, sidCookieName(c.req.header("x-forwarded-proto")), sid, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 86_400, secure });
+  setCookie(c, sidCookieName(c.req.header("x-forwarded-proto")), sid, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: sidCookieMaxAgeSec(), secure });
 }
