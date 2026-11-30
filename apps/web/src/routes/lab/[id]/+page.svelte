@@ -1,7 +1,7 @@
 <script lang="ts">
   import "../../../app.css";
   import { page } from "$app/stores";
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, tick } from "svelte";
   import { gradeMessage } from "$lib/grade";
   import { collectDropped, collectInput, describe as describeUpload, downloadUrl, upload } from "$lib/transfer";
   import { currentTheme, toggleTheme, type Theme } from "$lib/theme";
@@ -11,6 +11,8 @@
   import { ChatController } from "$lib/agent/chat.svelte";
   import ChatPanel from "$lib/components/ChatPanel.svelte";
   import type { EditHost } from "$lib/agent/edits";
+  import FileTree from "$lib/components/FileTree.svelte";
+  import { baseName, remapPath, type Move } from "$lib/file-tree";
   import PreviewStatus from "$lib/components/PreviewStatus.svelte";
   import Gutter from "$lib/components/Gutter.svelte";
   import { isCustom, paneVars, readPanes, resetPane, setWidth, storePanes, toggleCollapsed, emptyPanes, type PaneKey, type PaneState } from "$lib/panes";
@@ -232,33 +234,6 @@
   let expanded = $state<Set<string>>(new Set());
   let selDir = $state(""); // where new files / uploads land
   let treeSeeded = false;
-  const kidsOf = $derived.by(() => {
-    const m = new Map<string, Entry[]>();
-    for (const e of tree) {
-      const i = e.path.lastIndexOf("/");
-      const p = i < 0 ? "" : e.path.slice(0, i);
-      const l = m.get(p);
-      if (l) l.push(e); else m.set(p, [e]);
-    }
-    return m;
-  });
-  const rows = $derived.by(() => {
-    const out: { e: Entry; depth: number }[] = [];
-    const walk = (p: string, depth: number) => {
-      const list = [...(kidsOf.get(p) ?? [])].sort((a, b) => (a.type === b.type ? a.path.localeCompare(b.path) : a.type === "dir" ? -1 : 1));
-      for (const e of list) {
-        out.push({ e, depth });
-        if (e.type === "dir" && expanded.has(e.path) && !e.collapsed) walk(e.path, depth + 1);
-      }
-    };
-    walk("", 0);
-    return out;
-  });
-  function toggleDir(p: string) {
-    const n = new Set(expanded);
-    if (n.has(p)) n.delete(p); else n.add(p);
-    expanded = n;
-  }
 
   // Editor tabs: each open file is a tab; one CodeMirror view swaps per-tab EditorState.
   const edTabs = $derived(tabs.filter((t) => t.type === "editor"));
@@ -727,6 +702,7 @@
     }
   }
   function onDrop(e: DragEvent) {
+    if (!e.dataTransfer?.types.includes("Files")) return; // an explorer move is handled by FileTree
     e.preventDefault();
     dragOver = false;
     if (e.dataTransfer) { const dt = e.dataTransfer; void doUpload(() => collectDropped(dt)); }
@@ -738,60 +714,36 @@
     el.value = "";
   }
 
-  // --- explorer: new file/folder, rename, delete ---
-  let newFileName = $state<string | null>(null);
-  let newIsFolder = $state(false);
-  let renamingPath = $state<string | null>(null);
-  let renameTo = $state("");
-  let deletingPath = $state<string | null>(null);
-  async function createEntry() {
-    const name = (newFileName ?? "").trim().replace(/^\/+|\/+$/g, "");
-    const folder = newIsFolder;
-    newFileName = null; newIsFolder = false;
-    if (!name) return;
-    const path = selDir ? `${selDir}/${name}` : name;
-    const r = await fetch(`${API}/api/playgrounds/${id}/files/content`, {
-      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: folder ? `${path}/.gitkeep` : path, content: "" }),
-    });
-    if (!r.ok) { fileNotice = `cannot create: ${(await r.json()).error}`; return; }
-    if (selDir) expanded = new Set([...expanded, selDir]);
-    if (folder) expanded = new Set([...expanded, path]);
-    await refreshTree();
-    if (!folder) await openFile(path);
-  }
-  async function renameEntry() {
-    const from = renamingPath; const to = renameTo.trim().replace(/^\/+/, "");
-    renamingPath = null;
-    if (!from || !to || to === from) return;
-    const r = await fetch(`${API}/api/playgrounds/${id}/files/rename`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from, to }),
-    });
-    if (!r.ok) { fileNotice = `rename failed: ${(await r.json()).error}`; return; }
+  // --- explorer: FileTree.svelte does the UI and API calls; these keep tabs and change tracking in step ---
+  let fileTree: FileTree | undefined = $state();
+  async function newEntry(kind: "file" | "folder") { sideView = "files"; await tick(); fileTree?.startCreate(kind); }
+  const rekey = <T,>(m: Map<string, T>, moves: Move[]) => {
+    for (const [k, v] of [...m]) { const n = remapPath(k, moves); if (n !== k) { m.delete(k); m.set(n, v); } }
+  };
+  const rekeySet = (m: Set<string>, moves: Move[]) => { for (const k of [...m]) { const n = remapPath(k, moves); if (n !== k) { m.delete(k); m.add(n); } } };
+  /** A move or rename happened on disk: open tabs follow it (keeping unsaved edits) and tracking keeps its history. */
+  function applyMoves(moves: Move[]) {
     for (const t of tabs) {
       const p = t.params.path as string | undefined;
       if (t.type !== "editor" || !p) continue;
-      if (p === from || p.startsWith(`${from}/`)) {
-        const np = to + p.slice(from.length);
-        t.params.path = np; t.title = np.split("/").pop() ?? np;
-      }
+      const np = remapPath(p, moves);
+      if (np !== p) { t.params.path = np; t.title = baseName(np); }
     }
-    baseline.clear(); sigs.clear(); baselineReady = false; changes = {};
+    for (const m of [baseline, sigs, curCache, changeVer, resolutions]) rekey(m as Map<string, unknown>, moves);
+    rekeySet(editedByStudent, moves); rekeySet(initialPaths, moves);
+    const nc: Record<string, Change> = {};
+    for (const [k, v] of Object.entries(changes)) nc[remapPath(k, moves)] = v;
+    changes = nc;
     persistLayout();
-    await refreshTree();
   }
-  async function deleteEntry() {
-    const path = deletingPath;
-    deletingPath = null;
-    if (!path) return;
-    const r = await fetch(`${API}/api/playgrounds/${id}/files?path=${encodeURIComponent(path)}`, { method: "DELETE" });
-    if (!r.ok) { fileNotice = `delete failed: ${(await r.json()).error}`; return; }
-    for (const t of [...edTabs]) {
-      const p = t.params.path as string;
-      if (p === path || p.startsWith(`${path}/`)) closeEditor(t.id, true);
-    }
-    baseline.delete(path);
-    await refreshTree();
+  function applyDeleted(paths: string[]) {
+    const under = (p: string) => paths.some((d) => p === d || p.startsWith(`${d}/`));
+    for (const t of [...edTabs]) if (under(t.params.path as string)) closeEditor(t.id, true);
+    for (const m of [baseline, sigs, curCache, changeVer, resolutions] as Map<string, unknown>[]) for (const k of [...m.keys()]) if (under(k)) m.delete(k);
+    for (const k of [...editedByStudent]) if (under(k)) editedByStudent.delete(k);
+    changes = Object.fromEntries(Object.entries(changes).filter(([k]) => !under(k)));
   }
+  const hasUnsavedUnder = (paths: string[]) => edTabs.some((t) => dirtyIds.has(t.id) && paths.some((d) => t.params.path === d || (t.params.path as string).startsWith(`${d}/`)));
   let confirmResetFile = $state(false);
   let confirmResetProject = $state(false);
   let confirmStop = $state(false);
@@ -962,7 +914,7 @@
   }
   function addTab(type: Tab["type"]) {
     chooser = null;
-    if (type === "editor") { newFileName = ""; return; }
+    if (type === "editor") { void newEntry("file"); return; }
     if (tabs.length >= 30) { showToast("tab limit reached — close some tabs first"); return; }
     const label = type === "browser" ? "Browser" : "Term";
     let n = 1;
@@ -1385,44 +1337,20 @@
     </section>
 
     <aside class="files card" bind:this={filesEl} class:railed={panes.collapsed.files && shell === "classic"} data-rail="Files" class:dragover={dragOver} aria-label="explorer"
-      ondragover={(e) => { e.preventDefault(); dragOver = true; }} ondragleave={(e) => { if (e.currentTarget === e.target) dragOver = false; }} ondrop={onDrop}>
+      ondragover={(e) => { if (!e.dataTransfer?.types.includes("Files")) return; e.preventDefault(); dragOver = true; }} ondragleave={(e) => { if (e.currentTarget === e.target) dragOver = false; }} ondrop={onDrop}>
       <div class="fh">
         <button class="dclose" aria-label="close files" onclick={() => (drawer = null)}>×</button>
         <button class="sv" class:on={sideView === "files"} onclick={() => (sideView = "files")}>Files</button>
         <button class="sv" class:on={sideView === "search"} onclick={() => { sideView = "search"; setTimeout(() => document.getElementById("proj-search")?.focus(), 0); }} title="search all files (Ctrl+Shift+F)">Search</button>
         <span class="sp"></span>
-        <button class="xbtn" aria-label="new file" title="new file" onclick={() => { newIsFolder = false; newFileName = ""; sideView = "files"; }}>＋</button>
-        <button class="xbtn" aria-label="new folder" title="new folder" onclick={() => { newIsFolder = true; newFileName = ""; sideView = "files"; }}>▭＋</button>
+        <button class="xbtn" aria-label="new file" title="new file" onclick={() => void newEntry("file")}>＋</button>
+        <button class="xbtn" aria-label="new folder" title="new folder" onclick={() => void newEntry("folder")}>▭＋</button>
         <button class="xbtn" aria-label="upload folder" title="upload a folder from your computer" onclick={() => dirPick?.click()}>⬆</button>
       </div>
       {#if sideView === "files"}
         {#if dragOver}<div class="dropnote">Drop files or folders to upload{selDir ? ` into ${selDir}` : ""}</div>{/if}
-        {#if newFileName !== null}
-          <input class="xin" aria-label={newIsFolder ? "new folder name" : "new file name"} placeholder={newIsFolder ? "folder name" : "name.ext"} bind:value={newFileName} use:focusEl onkeydown={(e) => { if (e.key === "Enter") createEntry(); else if (e.key === "Escape") newFileName = null; }} onblur={() => (newFileName = null)} />
-        {/if}
-        <div class="tree" role="tree">
-          <div class="root" class:selroot={selDir === ""} role="treeitem" aria-selected={selDir === ""} onclick={() => (selDir = "")}>{`~/workspace`}</div>
-          {#each rows as { e, depth } (e.path)}
-            {#if renamingPath === e.path}
-              <input class="xin" aria-label="rename" bind:value={renameTo} use:focusEl onkeydown={(ev) => { if (ev.key === "Enter") renameEntry(); else if (ev.key === "Escape") renamingPath = null; }} onblur={() => (renamingPath = null)} />
-            {:else if deletingPath === e.path}
-              <div class="tr warn">delete {e.path.split("/").pop()}? <a href="#" onmousedown={(ev) => (ev.preventDefault(), deleteEntry())}>yes</a> · <a href="#" onmousedown={(ev) => (ev.preventDefault(), deletingPath = null)}>no</a></div>
-            {:else}
-              <div class="tr" class:sel={e.type === "file" ? openPath === e.path : selDir === e.path} role="treeitem" aria-selected={openPath === e.path} title={e.path} data-path={e.path}
-                style:padding-left="{10 + depth * 14}px"
-                onclick={() => { if (e.type === "dir") { selDir = e.path; if (!e.collapsed) toggleDir(e.path); } else void openFile(e.path); }}>
-                <span class="chev">{e.type === "dir" ? (expanded.has(e.path) && !e.collapsed ? "▾" : "▸") : ""}</span>
-                <span class="fic" class:dirc={e.type === "dir"}>{e.type === "dir" ? "" : fileIcon(e.path.split("/").pop() ?? "", e.type)}</span>
-                <span class="fname" class:dim={e.collapsed}>{e.path.split("/").pop()}</span>
-                {#if changes[e.path]}<span class="cdot" title="changed outside the editor"></span>{/if}
-                <span class="racts"><a class="dl" aria-label="download {e.path}" title={e.type === "dir" ? "download folder as .zip" : "download file"} href={downloadUrl(API, id, e.path)} onclick={(ev) => ev.stopPropagation()}>⬇</a><button aria-label="rename {e.path}" onclick={(ev) => { ev.stopPropagation(); renamingPath = e.path; renameTo = e.path; }}>✎</button><button aria-label="delete {e.path}" onclick={(ev) => { ev.stopPropagation(); deletingPath = e.path; }}>🗑</button></span>
-              </div>
-            {/if}
-          {:else}
-            <div class="empty">Empty so far. Create a file, or drop a folder here.</div>
-          {/each}
-          {#if treeTruncated}<div class="empty">Large project: showing the first files only.</div>{/if}
-        </div>
+        <FileTree bind:this={fileTree} api={API} {id} entries={tree} truncated={treeTruncated} bind:expanded bind:selDir {openPath} {changes} {fileIcon}
+          onopen={(p) => openFile(p)} onmoved={applyMoves} ondeleted={applyDeleted} onrefresh={refreshTree} hasUnsaved={hasUnsavedUnder} />
         <div class="dropzone">Drop files or a folder to upload{selDir ? ` into ${selDir}/` : ""}</div>
         {#if hasLesson}
           {#if confirmResetProject}
@@ -1741,19 +1669,10 @@
   .sv{background:none;border:0;color:var(--muted);font:600 11px var(--sans);letter-spacing:.08em;text-transform:uppercase;padding:5px 7px;border-radius:6px;cursor:pointer}
   .sv.on{color:var(--text);background:var(--accent-soft)}
   .xbtn{white-space:nowrap;background:none;border:0;color:var(--muted);border-radius:6px;font-size:13px;cursor:pointer;padding:3px 6px}.xbtn:hover{background:var(--accent-soft);color:var(--text)}
-  .xin{width:calc(100% - 16px);box-sizing:border-box;background:var(--surface2);color:var(--text);border:1px solid var(--accent);border-radius:6px;font:12.5px var(--mono);padding:5px 8px;margin:6px 8px;outline:none}
-  .tree{flex:1;overflow:auto;padding:4px 0}
-  .root{font:600 11px var(--mono);color:var(--faint);padding:4px 12px;cursor:pointer}.root.selroot{color:var(--accent)}
   .tr{display:flex;align-items:center;gap:6px;height:27px;padding-right:8px;font:13px var(--sans);color:var(--text);cursor:pointer;white-space:nowrap;user-select:none}
   .tr:hover{background:var(--accent-soft)}
   .tr.sel{background:var(--accent-soft);color:var(--accent);font-weight:500}
   .tr.warn{color:var(--danger);padding-left:12px}
-  .chev{width:12px;color:var(--muted);font-size:12px;flex:none;text-align:center}
-  .fic{width:14px;text-align:center;color:var(--faint);font-size:12px;flex:none}
-  .fname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}.fname.dim{color:var(--faint)}
-  .cdot{width:7px;height:7px;border-radius:50%;background:var(--accent);flex:none}
-  .racts{display:none;gap:2px;align-items:center}.tr:hover .racts{display:inline-flex}
-  .racts button,.racts .dl{background:none;border:0;color:var(--muted);font-size:11px;cursor:pointer;padding:0 3px;text-decoration:none}
   .empty{padding:10px 14px;font-size:12.5px;color:var(--muted);line-height:1.5}
   .dropzone{margin:8px 12px 12px;border:1.5px dashed var(--border);border-radius:10px;padding:12px;font-size:12px;line-height:1.5;color:var(--muted);text-align:center;flex:none}
   .dropnote{color:var(--accent);font-size:12px;padding:6px 12px}
