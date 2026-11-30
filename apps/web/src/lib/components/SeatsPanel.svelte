@@ -1,0 +1,229 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { ADMIN_CHANGED, notifyAdminChanged } from "$lib/admin-actions";
+  import { checkKey, daysToMinutes, listSeats, revokeSeat, rotateSeatKey, setSeatExpiry, statusWord, type Applied, type SeatDefaults, type SeatRow } from "$lib/admin-seats";
+  import CreateSeats from "./CreateSeats.svelte";
+
+  // Class seats (dashboard): list, create, revoke, extend/shorten, replace the key. Nothing is edited optimistically: every
+  // success refetches the list from the server. Labels are rendered as text only (Svelte escapes; no {@html}). A seat's
+  // class code is shown masked here, as everywhere after it was issued; an agent key is never shown and is only ever typed
+  // into the write-only "Replace key" box below.
+  let seats = $state<SeatRow[]>([]);
+  let defaults = $state<SeatDefaults>({ ttlMin: 1440, maxTtlMin: 86_400, maxPerCall: 500 });
+  let loaded = $state(false);
+  let error = $state<string | null>(null);
+  let signedOut = $state(false);
+  let loading = $state(false);
+  let notice = $state<string | null>(null);
+  let create: CreateSeats | undefined = $state();
+  let seq = 0;
+
+  async function load() {
+    const mine = ++seq;
+    loading = true;
+    const r = await listSeats();
+    if (mine !== seq) return;
+    loading = false;
+    if (r.ok) { seats = r.seats; defaults = r.defaults; loaded = true; error = null; signedOut = false; return; }
+    error = r.message; signedOut = r.kind === "signin";
+  }
+  onMount(() => {
+    void load();
+    const on = () => void load();
+    document.addEventListener(ADMIN_CHANGED, on);
+    return () => document.removeEventListener(ADMIN_CHANGED, on);
+  });
+
+  const counts = $derived({ active: seats.filter((s) => s.status === "active").length, expired: seats.filter((s) => s.status === "expired").length, revoked: seats.filter((s) => s.status === "revoked").length, inUse: seats.filter((s) => s.inUse).length });
+  const when = (iso: string) => { const t = Date.parse(iso); return Number.isFinite(t) ? new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "—"; };
+  const left = (iso: string) => { const m = Math.round((Date.parse(iso) - Date.now()) / 60_000); if (!Number.isFinite(m)) return ""; if (m <= 0) return "ended"; return m >= 2880 ? `in ${Math.round(m / 1440)} days` : m >= 120 ? `in ${Math.round(m / 60)} h` : `in ${m} min`; };
+
+  // --- one small dialog per action, shared by all rows ---
+  type Which = "revoke" | "expiry" | "key";
+  let target = $state<SeatRow | null>(null);
+  let which = $state<Which | null>(null);
+  let dlg: HTMLDialogElement | undefined = $state();
+  let busy = $state(false);
+  let dlgError = $state<string | null>(null);
+  let dlgSignedOut = $state(false);
+  let days = $state("14");
+  let newKey = $state("");
+  let keyTouched = $state(false);
+  let keyDone = $state<Applied | null>(null);
+  let keyInput: HTMLInputElement | undefined = $state();
+
+  function openFor(w: Which, s: SeatRow) {
+    target = s; which = w; dlgError = null; dlgSignedOut = false; busy = false; newKey = ""; keyTouched = false; keyDone = null;
+    days = String(Math.max(1, Math.round(defaults.ttlMin / 1440)));
+    dlg?.showModal();
+    if (w === "key") queueMicrotask(() => keyInput?.focus());
+  }
+  const closeDlg = () => { if (!busy) dlg?.close(); };
+  function after(msg: string) { notice = msg; dlg?.close(); notifyAdminChanged(); }
+  function fail(r: { message: string; kind: string }) { dlgError = r.message; dlgSignedOut = r.kind === "signin"; }
+
+  async function doRevoke() {
+    if (busy || !target) return;
+    busy = true; dlgError = null;
+    const r = await revokeSeat(target.id);
+    busy = false;
+    if (!r.ok) return fail(r);
+    after(r.already ? `"${target.label}" was already revoked.` : `"${target.label}" revoked.${r.workspaceEnded ? " Its workspace was ended." : ""}`);
+  }
+  const daysNum = $derived(/^[0-9]+$/.test(days.trim()) ? Number(days) : NaN);
+  const daysOk = $derived(Number.isInteger(daysNum) && daysNum >= 0 && daysNum * 1440 <= defaults.maxTtlMin);
+  async function doExpiry(minutes: number) {
+    if (busy || !target) return;
+    busy = true; dlgError = null;
+    const r = await setSeatExpiry(target.id, minutes);
+    busy = false;
+    if (!r.ok) return fail(r);
+    after(minutes === 0 ? `"${target.label}" ends now.` : `"${target.label}" now expires ${when(r.expiresAt)}.`);
+  }
+  const keyCheck = $derived(checkKey(newKey));
+  async function doKey(e: Event) {
+    e.preventDefault();
+    if (busy || !target) return;
+    keyTouched = true;
+    if (!keyCheck.ok) { keyInput?.focus(); return; }
+    busy = true; dlgError = null;
+    const key = newKey;
+    newKey = ""; if (keyInput) keyInput.value = ""; // emptied before the request is sent
+    const r = await rotateSeatKey(target.id, key);
+    busy = false;
+    if (!r.ok) { fail(r); return; }
+    keyDone = r.applied;
+    notice = `Key replaced for "${target.label}".`;
+    notifyAdminChanged();
+  }
+  const appliedText = (a: Applied) => a === "live" ? "The running workspace has the new key now (the chat agent restarts on its next use)." : a === "next-start" ? "The workspace is asleep or could not be reached: it gets the new key the next time the student opens it. New workspaces use it immediately." : "This seat has no workspace right now: its next workspace starts with the new key.";
+</script>
+
+<div class="card" data-testid="admin-seats">
+  <div class="head">
+    <h2>Seats</h2>
+    <p class="sum" data-testid="seats-summary">{#if loaded}{seats.length} seat{seats.length === 1 ? "" : "s"}: {counts.active} active ({counts.inUse} in use), {counts.expired} expired, {counts.revoked} revoked.{:else}Loading…{/if}</p>
+    <div class="head-actions">
+      <button type="button" onclick={load} disabled={loading} data-testid="seats-refresh">{loading ? "Refreshing…" : "Refresh"}</button>
+      <button type="button" class="primary" onclick={() => create?.open()} aria-haspopup="dialog" data-testid="seats-create-open">Create seats…</button>
+    </div>
+  </div>
+  {#if notice}<p class="ok" role="status" data-testid="seats-notice">{notice}</p>{/if}
+  {#if error}<p class="err" role="alert" data-testid="seats-error">{error}{#if signedOut}<a href="/sign-in?next=%2Fadmin">Sign in</a>{/if}</p>{/if}
+  <div class="scroll">
+    <table data-testid="seats-table">
+      <caption class="sr">Class seats</caption>
+      <thead><tr><th>Label</th><th>Code</th><th>Status</th><th>Expires</th><th>Batch</th><th>Workspace</th><th><span class="sr">Actions</span></th></tr></thead>
+      <tbody>
+        {#each seats as s (s.id)}
+          <tr data-testid="seat-row" data-seat-id={s.id} data-status={s.status}>
+            <td class="label">{s.label}</td>
+            <td><code>{s.code}</code></td>
+            <td><span class={`st st-${s.status}`}>{statusWord(s.status)}</span></td>
+            <td title={s.expiresAt}>{#if s.status === "revoked"}—{:else}{when(s.expiresAt)} <span class="muted">{left(s.expiresAt)}</span>{/if}</td>
+            <td><code title={s.batch ?? ""}>{s.batch ? s.batch.slice(0, 8) : "—"}</code></td>
+            <td>{s.inUse ? "In use" : "None"}</td>
+            <td class="acts">
+              {#if s.status !== "revoked"}
+                <button type="button" onclick={() => openFor("expiry", s)} aria-haspopup="dialog" aria-label={`Change expiry of ${s.label}`} data-testid="seat-expiry">Expiry</button>
+                <button type="button" onclick={() => openFor("key", s)} aria-haspopup="dialog" aria-label={`Replace key of ${s.label}`} data-testid="seat-key">Replace key</button>
+                <button type="button" class="danger" onclick={() => openFor("revoke", s)} aria-haspopup="dialog" aria-label={`Revoke ${s.label}`} data-testid="seat-revoke">Revoke</button>
+              {/if}
+            </td>
+          </tr>
+        {:else}
+          <tr><td colspan="7" class="empty" data-testid="seats-empty">{loaded ? "No seats yet. Create seats to hand out class codes." : "Loading…"}</td></tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+  <p class="foot">Class codes are shown in full once, when you create them. Agent keys are write-only: they are never displayed, not even here.</p>
+</div>
+
+<CreateSeats bind:this={create} {defaults} onclosed={() => void load()} />
+
+<dialog bind:this={dlg} aria-labelledby="sp-title" oncancel={(e) => { if (busy) e.preventDefault(); }} onclose={() => { newKey = ""; target = null; which = null; dlgError = null; }} data-testid="seat-dialog">
+  {#if target && which === "revoke"}
+    <h3 id="sp-title">Revoke "{target.label}"?</h3>
+    <p>The class code stops working at once{target.inUse ? " and the student's running workspace is ended" : ""}. The stored key is wiped. A revoked code is never brought back. Recorded in the audit log under your name.</p>
+  {:else if target && which === "expiry"}
+    <h3 id="sp-title">Expiry of "{target.label}"</h3>
+    <p>Now expires {when(target.expiresAt)}. The new expiry counts from now; a running workspace follows it.</p>
+    <div class="row">
+      <label for="sp-days">Expires in (days, 0 = end now)</label>
+      <input id="sp-days" bind:value={days} inputmode="numeric" autocomplete="off" disabled={busy} aria-invalid={daysOk ? undefined : "true"} data-testid="seat-expiry-days" />
+    </div>
+    <div class="quick">{#each [1, 3, 7, 14, 30] as d (d)}<button type="button" onclick={() => (days = String(d))} disabled={busy}>{d} d</button>{/each}</div>
+    {#if !daysOk}<p class="err" role="alert">Use a whole number of days from 0 to {Math.floor(defaults.maxTtlMin / 1440)}.</p>{/if}
+  {:else if target && which === "key"}
+    <form onsubmit={doKey} novalidate autocomplete="off">
+      <h3 id="sp-title">Replace the key of "{target.label}"</h3>
+      {#if keyDone}
+        <p class="ok" role="status" data-testid="seat-key-done">{appliedText(keyDone)}</p>
+      {:else}
+        <p>The class code stays the same. The old key is overwritten and cannot be read back.</p>
+        <label for="sp-key">New agent API key</label>
+        <input id="sp-key" type="password" bind:this={keyInput} bind:value={newKey} disabled={busy} autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" aria-invalid={keyTouched && !keyCheck.ok ? "true" : undefined} data-testid="seat-key-input" />
+        {#if keyTouched && !keyCheck.ok}<p class="err" role="alert" data-testid="seat-key-error">{keyCheck.message}</p>{/if}
+      {/if}
+      {#if dlgError}<p class="err" role="alert" data-testid="seat-dialog-error">{dlgError}{#if dlgSignedOut}<a href="/sign-in?next=%2Fadmin">Sign in</a>{/if}</p>{/if}
+      <div class="buttons">
+        <button type="button" onclick={closeDlg} disabled={busy} data-testid="seat-dialog-cancel">{keyDone ? "Close" : "Cancel"}</button>
+        {#if !keyDone}<button type="submit" class="primary" disabled={busy} data-testid="seat-key-submit">{busy ? "Saving…" : "Replace key"}</button>{/if}
+      </div>
+    </form>
+  {/if}
+  {#if which !== "key"}
+    {#if dlgError}<p class="err" role="alert" data-testid="seat-dialog-error">{dlgError}{#if dlgSignedOut}<a href="/sign-in?next=%2Fadmin">Sign in</a>{/if}</p>{/if}
+    <div class="buttons">
+      <button type="button" onclick={closeDlg} disabled={busy} data-testid="seat-dialog-cancel">Cancel</button>
+      {#if which === "revoke"}<button type="button" class="primary danger" onclick={doRevoke} disabled={busy} data-testid="seat-revoke-confirm">{busy ? "Revoking…" : "Revoke"}</button>{/if}
+      {#if which === "expiry"}<button type="button" class="primary" onclick={() => doExpiry(daysToMinutes(daysNum))} disabled={busy || !daysOk} data-testid="seat-expiry-confirm">{busy ? "Saving…" : daysNum === 0 ? "End now" : "Set expiry"}</button>{/if}
+    </div>
+  {/if}
+</dialog>
+
+<style>
+  .card { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 14px 16px; margin: 0 0 24px; }
+  .head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-bottom: 10px; }
+  h2 { font-family: var(--display); font-size: 16px; margin: 0; }
+  .sum { margin: 0; font-size: 13px; color: var(--muted); }
+  .head-actions { margin-left: auto; display: flex; gap: 8px; }
+  button { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface2); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--link); border-color: var(--link); color: #fff; }
+  button.danger { color: var(--danger); }
+  button.primary.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  button:disabled { opacity: .6; cursor: default; }
+  :is(button, input, select):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .scroll { overflow-x: auto; max-height: 420px; overflow-y: auto; }
+  table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--surface); }
+  td { padding: 6px 10px; border-top: 1px solid var(--border); vertical-align: middle; overflow-wrap: anywhere; }
+  td.label { font-weight: 500; }
+  td.empty { text-align: center; color: var(--muted); padding: 18px 10px; }
+  td.acts { white-space: nowrap; text-align: right; }
+  td.acts button { padding: 3px 9px; font-size: 12px; margin-left: 4px; }
+  code { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); }
+  .st { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); }
+  .st-active { border-color: var(--ok, #2e9e5b); }
+  .st-revoked { color: var(--danger); border-color: var(--danger); }
+  .st-expired { color: var(--muted); }
+  .foot { margin: 10px 0 0; font-size: 12px; color: var(--muted); }
+  .ok, .err { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; margin: 0 0 10px; }
+  .ok { border-left: 3px solid var(--ok, #2e9e5b); }
+  .err { border-left: 3px solid var(--danger); }
+  .err a { color: var(--link); margin-left: 6px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  dialog { margin: auto; max-width: min(460px, calc(100vw - 32px)); padding: 20px 22px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); white-space: normal; text-align: left; }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+  h3 { font-family: var(--display); font-size: 16px; margin: 0 0 8px; overflow-wrap: anywhere; }
+  dialog p { margin: 0 0 12px; font-size: 14px; line-height: 1.45; }
+  dialog label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  dialog input { width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface2); color: var(--text); }
+  dialog input[aria-invalid="true"] { border-color: var(--danger); }
+  .row { margin-bottom: 8px; }
+  .row input { width: 110px; }
+  .quick { display: flex; gap: 8px; margin-bottom: 12px; }
+  .buttons { display: flex; gap: 10px; justify-content: flex-end; margin-top: 12px; }
+</style>
