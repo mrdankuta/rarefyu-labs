@@ -76,6 +76,8 @@ idle between commands, and idle workspaces hibernate after 20 minutes.
 ADMIN_TOKEN=... API=https://labs.yourdomain.com bun scripts/seats.ts students.csv > codes.csv
 ```
 
+Or from the browser: sign in as an admin, open `/admin`, **Seats > Create seats...** (paste the same `label,key` lines, or give labels plus one shared key), then copy or download the codes (shown once). The same section revokes, shortens/extends and replaces keys; see `admin-dashboard.md` section 7c for what it does and the secrecy rules. The script keeps working.
+
 `codes.csv` is `label,code`. Hand each student their own code (slide, printed slip, or DM). Then set
 `SEATS_REQUIRED=1` in `.env` and re-up so only code holders can start workspaces.
 

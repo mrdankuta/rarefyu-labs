@@ -16,6 +16,7 @@ Local test backend, no account: `CONVEX_AGENT_MODE=anonymous npx convex dev` (po
 
 Load seats exactly as before: `scripts/seats.ts` talks to the API admin routes, which use
 Convex whenever `CONVEX_URL` is set. Keys are stored in Convex in plaintext (see known gaps).
+The dashboard's "Replace key" (`POST /api/dash/seats/:id/key`) calls the `seats:setKey` mutation: after pulling this change run `npx convex deploy` so the deployment has it (creating, revoking and expiry need nothing new).
 
 ## Single-container image (`images/lab-local`)
 `docker build -f images/lab-local/Dockerfile -t rarefyu/lab-local:dev .` (needs `rarefyu/base-lab:dev`).

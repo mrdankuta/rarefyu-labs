@@ -141,8 +141,8 @@
   .field { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
   textarea, input[type="password"], select { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface2); color: var(--text); }
   textarea { font-family: var(--mono); resize: vertical; }
-  textarea.masked { -webkit-text-security: disc; text-security: disc; }
-  select { width: auto; }
+  textarea.masked { -webkit-text-security: disc; }
+  
   .row { display: flex; gap: 10px; align-items: center; margin: 12px 0 4px; font-size: 14px; }
   .help { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
   .count { margin: 10px 0 6px; font-size: 13px; color: var(--muted); }
