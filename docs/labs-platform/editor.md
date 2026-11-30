@@ -40,8 +40,8 @@ Measured with `vite build` on the lab route (page chunk plus its static imports,
 
 | | raw | gzip |
 | --- | --- | --- |
-| before (main `878544c`) | 889,588 B | 313,649 B |
-| after | see the PR description | |
+| before (main `b39b8bb`) | 910,784 B | 321,501 B |
+| after | 699,098 B (-23%) | 236,273 B (-26%) |
 
 The first load drops because the six existing languages are no longer in the initial chunk; each language
 (10–35 KB gzip) is fetched when a file of that type is first opened. Highlighting appears a moment after the text.
