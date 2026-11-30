@@ -121,6 +121,7 @@ test("an admin extends a workspace, pauses and resumes creation, and reconciles 
       paused = true;
       await expect(page.getByTestId("admin-creation-state")).toContainText("Paused");
       await expect(toggle).toHaveText("Resume creation");
+      await expect(page.getByTestId("badge-paused")).toBeVisible({ timeout: 15_000 }); // the host overview bar (#73) follows the toggle
       const refused = await newcomer.post(`${base}/api/playgrounds`, { data: { track: "demo-agent" } });
       expect(refused.status()).toBe(503);
       expect((await refused.json()).code).toBe("paused");
@@ -133,6 +134,7 @@ test("an admin extends a workspace, pauses and resumes creation, and reconciles 
       await page.getByTestId("admin-pause-toggle").click();
       paused = false;
       await expect(page.getByTestId("admin-creation-state")).toContainText("Open");
+      await expect(page.getByTestId("badge-paused")).toBeHidden({ timeout: 15_000 });
       const ok = await newcomer.post(`${base}/api/playgrounds`, { data: { track: "demo-agent" } });
       expect(ok.status(), await ok.text()).toBe(201);
       await newcomer.delete(`${base}/api/playgrounds/${(await ok.json()).id}`).catch(() => {});

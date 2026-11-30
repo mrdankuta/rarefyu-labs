@@ -215,6 +215,17 @@ describe("pause / resume creation from the dashboard", () => {
     const e = readAdminAudit().entries.map((x) => `${x.actor}:${x.action}`);
     expect(e).toEqual(["token:pause-creation", "user:adm1:pause-creation", "token:resume-creation", "user:adm1:pause-creation"]);
   });
+  test("the host overview bar (#73) reads the very same flag: dashboard POST, token route and a refused (unaudited) POST all agree", async () => {
+    const ov = async () => ((await (await app.request("/api/dash/overview", { headers: adminH })).json()) as { creation: { paused: boolean } }).creation.paused;
+    expect(await ov()).toBe(false);
+    expect((await post("/api/dash/creation", { paused: true })).status).toBe(200);
+    expect(await ov()).toBe(true);
+    expect((await app.request("/api/admin/creation", { method: "POST", headers: { ...json, ...ADMIN_AUTH }, body: JSON.stringify({ paused: false }) })).status).toBe(200);
+    expect(await ov()).toBe(false);
+    process.env.AUDIT_FILE = "/proc/nope/audit.jsonl"; // dashboard is audit-first: refused, so the bar must not flip
+    expect((await post("/api/dash/creation", { paused: true })).status).toBe(500);
+    expect(await ov()).toBe(false);
+  });
   test("body must be {paused: boolean}", async () => {
     for (const bad of [{}, { paused: "true" }, { paused: 1 }, { paused: null }, "garbage", "[]"]) {
       const r = await post("/api/dash/creation", bad);
