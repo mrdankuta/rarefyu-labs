@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { ADMIN_CHANGED, notifyAdminChanged } from "$lib/admin-actions";
-  import { checkKey, daysToMinutes, listSeats, revokeSeat, rotateSeatKey, setSeatExpiry, statusWord, type Applied, type SeatDefaults, type SeatRow } from "$lib/admin-seats";
+  import { checkKey, daysToMinutes, listSeats, revealSeatCode, revokeSeat, rotateSeatKey, setSeatExpiry, statusWord, type Applied, type SeatDefaults, type SeatRow } from "$lib/admin-seats";
   import CreateSeats from "./CreateSeats.svelte";
 
   // Class seats (dashboard): list, create, revoke, extend/shorten, replace the key. Nothing is edited optimistically: every
@@ -39,7 +39,7 @@
   const left = (iso: string) => { const m = Math.round((Date.parse(iso) - Date.now()) / 60_000); if (!Number.isFinite(m)) return ""; if (m <= 0) return "ended"; return m >= 2880 ? `in ${Math.round(m / 1440)} days` : m >= 120 ? `in ${Math.round(m / 60)} h` : `in ${m} min`; };
 
   // --- one small dialog per action, shared by all rows ---
-  type Which = "revoke" | "expiry" | "key";
+  type Which = "revoke" | "expiry" | "key" | "code";
   let target = $state<SeatRow | null>(null);
   let which = $state<Which | null>(null);
   let dlg: HTMLDialogElement | undefined = $state();
@@ -51,12 +51,27 @@
   let keyTouched = $state(false);
   let keyDone = $state<Applied | null>(null);
   let keyInput: HTMLInputElement | undefined = $state();
+  let shownCode = $state<string | null>(null);
+  let copied = $state(false);
 
   function openFor(w: Which, s: SeatRow) {
-    target = s; which = w; dlgError = null; dlgSignedOut = false; busy = false; newKey = ""; keyTouched = false; keyDone = null;
+    target = s; which = w; dlgError = null; dlgSignedOut = false; busy = false; newKey = ""; keyTouched = false; keyDone = null; shownCode = null; copied = false;
     days = String(Math.max(1, Math.round(defaults.ttlMin / 1440)));
     dlg?.showModal();
     if (w === "key") queueMicrotask(() => keyInput?.focus());
+    if (w === "code") void doReveal();
+  }
+  async function doReveal() {
+    if (busy || !target) return;
+    busy = true; dlgError = null;
+    const r = await revealSeatCode(target.id);
+    busy = false;
+    if (!r.ok) return fail(r);
+    shownCode = r.code;
+  }
+  async function copyCode() {
+    if (!shownCode) return;
+    try { await navigator.clipboard.writeText(shownCode); copied = true; } catch { copied = false; }
   }
   const closeDlg = () => { if (!busy) dlg?.close(); };
   function after(msg: string) { notice = msg; dlg?.close(); notifyAdminChanged(); }
@@ -125,6 +140,7 @@
             <td>{s.inUse ? "In use" : "None"}</td>
             <td class="acts">
               {#if s.status !== "revoked"}
+                <button type="button" onclick={() => openFor("code", s)} aria-haspopup="dialog" aria-label={`Show code of ${s.label}`} data-testid="seat-show-code">Show code</button>
                 <button type="button" onclick={() => openFor("expiry", s)} aria-haspopup="dialog" aria-label={`Change expiry of ${s.label}`} data-testid="seat-expiry">Expiry</button>
                 <button type="button" onclick={() => openFor("key", s)} aria-haspopup="dialog" aria-label={`Replace key of ${s.label}`} data-testid="seat-key">Replace key</button>
                 <button type="button" class="danger" onclick={() => openFor("revoke", s)} aria-haspopup="dialog" aria-label={`Revoke ${s.label}`} data-testid="seat-revoke">Revoke</button>
@@ -137,15 +153,21 @@
       </tbody>
     </table>
   </div>
-  <p class="foot">Class codes are shown in full once, when you create them. Agent keys are write-only: they are never displayed, not even here.</p>
+  <p class="foot">Class codes are masked here; "Show code" reveals one (audited). Agent keys are write-only: they are never displayed, not even here.</p>
 </div>
 
 <CreateSeats bind:this={create} {defaults} onclosed={() => void load()} />
 
-<dialog bind:this={dlg} aria-labelledby="sp-title" oncancel={(e) => { if (busy) e.preventDefault(); }} onclose={() => { newKey = ""; target = null; which = null; dlgError = null; }} data-testid="seat-dialog">
+<dialog bind:this={dlg} aria-labelledby="sp-title" oncancel={(e) => { if (busy) e.preventDefault(); }} onclose={() => { shownCode = null; newKey = ""; target = null; which = null; dlgError = null; }} data-testid="seat-dialog">
   {#if target && which === "revoke"}
     <h3 id="sp-title">Revoke "{target.label}"?</h3>
     <p>The class code stops working at once{target.inUse ? " and the student's running workspace is ended" : ""}. The stored key is wiped. A revoked code is never brought back. Recorded in the audit log under your name.</p>
+  {:else if target && which === "code"}
+    <h3 id="sp-title">Class code of "{target.label}"</h3>
+    {#if shownCode}
+      <p><code class="bigcode" data-testid="seat-code-shown">{shownCode}</code></p>
+      <p class="muted">Anyone with this code can start a workspace on this seat's key. Showing it is recorded in the audit log under your name.</p>
+    {:else if !dlgError}<p>Loading…</p>{/if}
   {:else if target && which === "expiry"}
     <h3 id="sp-title">Expiry of "{target.label}"</h3>
     <p>Now expires {when(target.expiresAt)}. The new expiry counts from now; a running workspace follows it.</p>
@@ -177,6 +199,7 @@
     {#if dlgError}<p class="err" role="alert" data-testid="seat-dialog-error">{dlgError}{#if dlgSignedOut}<a href="/sign-in?next=%2Fadmin">Sign in</a>{/if}</p>{/if}
     <div class="buttons">
       <button type="button" onclick={closeDlg} disabled={busy} data-testid="seat-dialog-cancel">Cancel</button>
+      {#if which === "code" && shownCode}<button type="button" class="primary" onclick={copyCode} data-testid="seat-code-copy">{copied ? "Copied" : "Copy"}</button>{/if}
       {#if which === "revoke"}<button type="button" class="primary danger" onclick={doRevoke} disabled={busy} data-testid="seat-revoke-confirm">{busy ? "Revoking…" : "Revoke"}</button>{/if}
       {#if which === "expiry"}<button type="button" class="primary" onclick={() => doExpiry(daysToMinutes(daysNum))} disabled={busy || !daysOk} data-testid="seat-expiry-confirm">{busy ? "Saving…" : daysNum === 0 ? "End now" : "Set expiry"}</button>{/if}
     </div>
@@ -204,6 +227,7 @@
   td.acts { white-space: nowrap; text-align: right; }
   td.acts button { padding: 3px 9px; font-size: 12px; margin-left: 4px; }
   code { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+  code.bigcode { font-size: 22px; letter-spacing: .08em; user-select: all; }
   .muted { color: var(--muted); }
   .st { white-space: nowrap; font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); }
   .st-active { border-color: var(--ok, #2e9e5b); }

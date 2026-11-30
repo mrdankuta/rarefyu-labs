@@ -17,6 +17,17 @@
 
 # Site address comes from SITE_ADDRESS (default ":80" = plain HTTP; set to your domain for automatic HTTPS).
 {$SITE_ADDRESS::80} {
+  # Access log (stdout -> docker logs). Request/response headers carry cookies and tokens, so the whole header sets are dropped;
+  # only method, URI, status, size and timing stay. Lets an edge error (Cloudflare 520) be traced to what the origin actually sent.
+  log {
+    output stdout
+    format filter {
+      request>headers delete
+      resp_headers delete
+      request>tls delete
+      wrap json
+    }
+  }
   # Security headers on every response (bench + prod).
   header {
     X-Content-Type-Options nosniff

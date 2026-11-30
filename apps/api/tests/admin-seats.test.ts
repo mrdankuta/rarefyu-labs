@@ -366,3 +366,18 @@ describe("the operator-token scripts keep working next to the dashboard", () => 
 });
 
 void addSeats;
+
+describe("reveal", () => {
+  test("admin re-shows a code (audited, no key); member 403; revoked 409; unknown 404", async () => {
+    const made = (await create({ sharedKey: KEY, seats: [{ label: "a" }] })).json().seats[0];
+    const ok = await call("POST", `/${made.id}/reveal`, {});
+    expect(ok.res.status).toBe(200);
+    expect(ok.json().code).toBe(made.code);
+    noCanary("reveal body", ok.text);
+    expect(auditText()).toContain("seat-code-reveal");
+    expect((await call("POST", `/${made.id}/reveal`, {}, memberH)).res.status).toBe(403);
+    expect((await call("POST", `/nope/reveal`, {})).res.status).toBe(404);
+    await call("POST", `/${made.id}/revoke`, {});
+    expect((await call("POST", `/${made.id}/reveal`, {})).res.status).toBe(409);
+  });
+});

@@ -7,6 +7,7 @@ export type ErrorKind =
   | "quota" // key exhausted / out of budget
   | "rate_limit"
   | "model" // provider/model failed on its side
+  | "model_policy" // the provider account refuses this model (e.g. it trains on request data and the account has not allowed that)
   | "no_key" // no class key set up for this workspace
   | "agent_start" // the agent server could not start
   | "agent_down" // the agent server stopped responding
@@ -19,6 +20,7 @@ export interface UiError { kind: ErrorKind; title: string; hint: string }
 /** OpenCode `Session.StructuredError` (openapi 2.4.1). `response.body` is provider text, never displayed. */
 export interface StructuredError { type?: string; message?: string; status?: number; response?: { body?: string }; retryAfterMs?: number }
 
+const POLICY = /trains? on (request|your|user) data|allow paid endpoints|privacy#training/i;
 const QUOTA = /quota|credit|exhaust|insufficient|billing|budget|usage limit|limit (reached|exceeded)|out of (tokens|funds)|payment|spend/i;
 
 export const ERR: Record<ErrorKind, UiError> = {
@@ -26,6 +28,7 @@ export const ERR: Record<ErrorKind, UiError> = {
   quota: { kind: "quota", title: "Your model key has run out of budget.", hint: "Ask your facilitator to top it up, then try again." },
   rate_limit: { kind: "rate_limit", title: "The model is busy or your key hit its rate limit.", hint: "Wait a minute, then send your message again." },
   model: { kind: "model", title: "The model had a problem on its side.", hint: "Try again in a moment. If it keeps happening, start a new conversation." },
+  model_policy: { kind: "model_policy", title: "The class model is not switched on yet.", hint: "Tell your facilitator: the model account needs a setting changed before the agent can answer. Your files, code and terminal still work." },
   no_key: { kind: "no_key", title: "No model key is set up for this workspace.", hint: "Join with your class code from the start page, or ask your facilitator." },
   agent_start: { kind: "agent_start", title: "The agent could not start.", hint: "Press Restart to try again. Your files, code and terminal are not affected." },
   agent_down: { kind: "agent_down", title: "The agent stopped responding.", hint: "Press Restart to start it again. Your files, code and terminal are not affected." },
@@ -46,6 +49,7 @@ export function mapAgentError(e: StructuredError | undefined | null): UiError | 
   const type = (e.type ?? "").toLowerCase();
   const status = e.status;
   const text = `${e.message ?? ""} ${e.response?.body ?? ""}`;
+  if (POLICY.test(text)) return ERR.model_policy;
   if (status === 402 || (QUOTA.test(text) && status !== 500)) return ERR.quota;
   if (status === 401 || status === 403 || type === "provider.auth") return ERR.auth;
   if (status === 429 || type === "provider.rate-limit") return ERR.rate_limit;

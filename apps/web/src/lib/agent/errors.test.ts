@@ -62,3 +62,11 @@ describe("errors redacted by the API proxy still classify", () => {
     expect(mapAgentError({ type: "provider.go-limit", status: 429, response: { body: "[redacted: Insufficient]" } } as any)).toBe(ERR.quota);
   });
 });
+
+import { mapAgentError as __map } from "./errors";
+import { test as __t, expect as __e } from "bun:test";
+__t("provider privacy-policy refusal gets its own message and shows no provider text", () => {
+  const r = __map({ type: "provider.api", status: 400, message: 'This OpenCode Go model trains on request data. Turn on "Allow paid endpoints that train on request data" at https://opencode.ai/console/org_X/settings/privacy#training' });
+  __e(r?.kind).toBe("model_policy");
+  __e(JSON.stringify(r)).not.toContain("opencode.ai");
+});

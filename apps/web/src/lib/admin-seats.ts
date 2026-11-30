@@ -150,6 +150,14 @@ export async function revokeSeat(id: string, f: typeof fetch = fetch): Promise<{
   return { ok: true, already: b.already === true, workspaceEnded: b.workspaceEnded === true };
 }
 
+export async function revealSeatCode(id: string, f: typeof fetch = fetch): Promise<{ ok: true; code: string; label: string } | Failure> {
+  const r = await send(f, `/api/dash/seats/${encodeURIComponent(id)}/reveal`, "POST", {});
+  if (!r) return NETWORK("showing the code");
+  if (!r.ok) return failure(r, "showing the code");
+  const b = (await r.json().catch(() => ({}))) as { code?: string; label?: string };
+  return { ok: true, code: String(b.code ?? ""), label: String(b.label ?? "") };
+}
+
 export async function setSeatExpiry(id: string, expiresInMin: number, f: typeof fetch = fetch): Promise<{ ok: true; expiresAt: string } | Failure> {
   const r = await send(f, `/api/dash/seats/${encodeURIComponent(id)}/expiry`, "POST", { expiresInMin });
   if (!r) return NETWORK("the expiry change");

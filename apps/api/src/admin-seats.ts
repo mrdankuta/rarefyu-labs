@@ -117,6 +117,19 @@ export function mountDashSeats(app: Hono, deps: { prefix: string; seatTtlMin: ()
     }
   });
 
+  // Re-show a code. Codes are shown once at creation, but a lost response (e.g. a proxy 520) must not strand them. POST (so the
+  // Origin check applies), audit-first, never cached, refused for revoked seats. The agent key is never part of this answer.
+  app.post(`${base}/:id/reveal`, async (c) => {
+    const limited = throttled(c);
+    if (limited) return limited;
+    const id = c.req.param("id");
+    const seat = await getSeat(id);
+    if (!seat) return err(c, 404, "not_found", "no such seat");
+    if (seat.revokedAt) return err(c, 409, "seat_revoked", "this seat is revoked; a revoked code is never brought back");
+    if (!recordAdminAction(actorOf(c), "seat-code-reveal", { seatId: id }, { result: "shown" })) return err(c, 500, "audit_unavailable", AUDIT_DOWN);
+    return c.json({ ok: true, code: seat.code, label: seat.label, expiresAt: seat.expiresAt, audited: true });
+  });
+
   app.post(`${base}/:id/revoke`, async (c) => {
     const limited = throttled(c);
     if (limited) return limited;
