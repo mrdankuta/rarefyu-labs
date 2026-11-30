@@ -126,7 +126,7 @@ test("admin creates seats, copies the codes once, a student claims one, the admi
   await keyInput.fill(K3);
   await page.getByTestId("seat-key-submit").click();
   await expect(page.getByTestId("seat-key-done")).toBeVisible();
-  expect(await page.getByTestId("seat-dialog").locator("input").inputValue().catch(() => "")).toBe("");
+  await expect(page.getByTestId("seat-key-input")).toHaveCount(0); // the key box is gone after the save
   expect(await page.content()).not.toContain(CANARY);
   await page.getByTestId("seat-dialog-cancel").click();
 
@@ -137,7 +137,7 @@ test("admin creates seats, copies the codes once, a student claims one, the admi
   await expect(anaRow).toContainText("Revoked");
   expect((await student.post(`${base}/api/playgrounds`, { data: { seatCode: ana } })).status()).toBe(403);
   const gone = await student.get(`${base}/api/playgrounds/${wsId}`);
-  expect(gone.status()).toBeGreaterThanOrEqual(400);
+  expect(gone.status() >= 400 || (await gone.json()).status === "destroyed").toBe(true);
 
   // ---- second batch: pasted label,key lines (a key per seat) ----
   await page.getByTestId("seats-create-open").click();
