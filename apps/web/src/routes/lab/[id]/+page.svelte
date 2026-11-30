@@ -1179,18 +1179,6 @@
   setInterval(pollNotices, 15000);
   $effect(() => { if (runTab === "Agent") refreshAgent(); });
 
-  function fileIcon(name: string, type: string): string {
-    if (type === "dir") return "▸";
-    const ext = name.split(".").pop()?.toLowerCase() ?? "";
-    if (["ts", "js", "jsx", "tsx", "svelte"].includes(ext)) return "◈";
-    if (["py"].includes(ext)) return "⬣";
-    if (["md", "txt"].includes(ext)) return "☰";
-    if (["json", "yaml", "yml", "toml"].includes(ext)) return "⚙";
-    if (["css", "scss"].includes(ext)) return "#";
-    if (["html", "htm"].includes(ext)) return "‹›";
-    if (BINARY.test(name)) return "▣";
-    return "◦";
-  }
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   onMount(() => {
     theme = currentTheme();
@@ -1334,7 +1322,7 @@
       </div>
       {#if sideView === "files"}
         {#if dragOver}<div class="dropnote">Drop files or folders to upload{selDir ? ` into ${selDir}` : ""}</div>{/if}
-        <FileTree bind:this={fileTree} api={API} {id} entries={tree} truncated={treeTruncated} bind:expanded bind:selDir {openPath} {changes} {fileIcon}
+        <FileTree bind:this={fileTree} api={API} {id} entries={tree} truncated={treeTruncated} bind:expanded bind:selDir {openPath} {changes}
           onopen={(p) => openFile(p)} onmoved={applyMoves} ondeleted={applyDeleted} onrefresh={refreshTree} hasUnsaved={hasUnsavedUnder} />
         <div class="dropzone">Drop files or a folder to upload{selDir ? ` into ${selDir}/` : ""}</div>
         {#if hasLesson}

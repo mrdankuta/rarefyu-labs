@@ -52,7 +52,8 @@ RUN useradd -m -s /bin/bash -u 1001 student
 # Matt Pocock's agent skills (https://www.aihero.dev/skills, MIT, github.com/mattpocock/skills), pinned to one commit and
 # installed for every learner: the exact set his plugin manifest publishes (engineering + productivity), nothing from
 # `in-progress` or `misc`. The pristine copy lives at /opt/lab-skills (read-only root fs); each workspace's home gets an
-# editable copy in the two places the agents look (Claude Code: ~/.claude/skills, OpenCode: ~/.config/opencode/skills).
+# editable copy at ~/.agents/skills (the cross-agent location: OpenCode, Codex and the `npx skills` installer read it), and
+# ~/.claude/skills is a symlink to it for Claude Code, which reads only that path. One copy, so no agent lists a skill twice.
 # Home is a named volume, so a NEW workspace receives these files on first mount; a workspace created before this layer existed does not.
 # To update: bump SKILLS_SHA, rebuild, run verify.sh.
 ARG SKILLS_SHA=adadb05629fd2a12717e1db6b4aa698116b6c3c9
@@ -63,8 +64,10 @@ RUN set -e; d="$(mktemp -d)"; cd "$d" \
     && cp LICENSE /opt/lab-skills/LICENSE-mattpocock-skills \
     && echo "mattpocock/skills@${SKILLS_SHA}" > /opt/lab-skills/SOURCE \
     && [ "$(ls -d /opt/lab-skills/*/ | wc -l)" -ge 27 ] \
-    && for t in /home/student/.claude/skills /home/student/.config/opencode/skills; do mkdir -p "$t" && cp -r /opt/lab-skills/*/ "$t/"; done \
-    && chown -R student:student /home/student/.claude /home/student/.config \
+    && mkdir -p /home/student/.agents/skills /home/student/.claude \
+    && cp -r /opt/lab-skills/*/ /home/student/.agents/skills/ \
+    && ln -s ../.agents/skills /home/student/.claude/skills \
+    && chown -R student:student /home/student/.agents /home/student/.claude \
     && rm -rf "$d"
 USER student
 WORKDIR /home/student

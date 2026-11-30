@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { iconFor } from "$lib/file-icons";
   // The lab's file explorer: VS Code-style tree with drag-to-move, inline create/rename, context menu,
   // multi-select and keyboard control. Pure logic lives in $lib/file-tree; this file is DOM + API calls.
   // The page owns editor tabs and change tracking and is told what happened via onmoved / ondeleted.
@@ -20,7 +21,6 @@
     openPath: string | null;
     /** Paths changed outside the editor (agent, terminal): shown with a dot. */
     changes?: Record<string, unknown>;
-    fileIcon: (name: string, type: string) => string;
     onopen: (path: string) => void | Promise<void>;
     /** Called right after each successful move so tabs and tracking can follow it. */
     onmoved: (moves: Move[]) => void;
@@ -30,7 +30,7 @@
     hasUnsaved?: (paths: string[]) => boolean;
   }
   let {
-    api, id, entries, truncated = false, expanded = $bindable(), selDir = $bindable(), openPath, changes = {}, fileIcon,
+    api, id, entries, truncated = false, expanded = $bindable(), selDir = $bindable(), openPath, changes = {},
     onopen, onmoved, ondeleted, onrefresh, hasUnsaved = () => false,
   }: Props = $props();
 
@@ -451,7 +451,7 @@
           draggable="true" style:padding-left="{10 + depth * 14}px"
           onclick={(ev) => onRowClick(ev, e)} onfocus={() => (focused = e.path)} ondragstart={(ev) => onDragStart(ev, e)}>
           <span class="chev" aria-hidden="true">{e.type === "dir" ? (isOpen(e) ? "▾" : "▸") : ""}</span>
-          <span class="fic" class:dirc={e.type === "dir"} aria-hidden="true">{e.type === "dir" ? "" : fileIcon(baseName(e.path), e.type)}</span>
+          <span class="fic" style:color={iconFor(baseName(e.path), e.type, e.type === "dir" && isOpen(e)).color} aria-hidden="true">{@html iconFor(baseName(e.path), e.type, e.type === "dir" && isOpen(e)).svg}</span>
           <span class="fname" class:dim={e.collapsed}>{baseName(e.path)}</span>
           {#if changes[e.path]}<span class="cdot" title="changed outside the editor" role="img" aria-label="changed outside the editor"></span>{/if}
           <button class="more" tabindex="-1" aria-label="actions for {e.path}" aria-haspopup="menu" onclick={(ev) => { ev.stopPropagation(); if (!sel.has(e.path)) { sel = new Set([e.path]); anchor = e.path; } focused = e.path; const r = (ev.currentTarget as HTMLElement).getBoundingClientRect(); openMenu(r.right - 4, r.bottom, e.path); }}>⋯</button>
@@ -540,7 +540,8 @@
   .tr.drop{background:var(--accent-soft);outline:1.5px solid var(--accent);outline-offset:-2px}
   .tr.dragsrc{opacity:.5}
   .chev{width:12px;color:var(--muted);font-size:12px;flex:none;text-align:center}
-  .fic{width:14px;text-align:center;color:var(--faint);font-size:12px;flex:none}
+  .fic{width:16px;height:16px;display:inline-flex;flex:none}
+  .fic :global(svg){display:block}
   .fname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}.fname.dim{color:var(--faint)}
   .cdot{width:7px;height:7px;border-radius:50%;background:var(--accent);flex:none}
   .more{display:none;background:none;border:0;color:var(--muted);font-size:16px;line-height:1;cursor:pointer;padding:0 6px;border-radius:6px;height:22px}
