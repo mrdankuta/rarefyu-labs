@@ -1,6 +1,6 @@
 /** Builds the CodeMirror state for one open file and keeps the pieces that must not live in the lab page:
  *  per-file language/indent/mode, lazy language loading, settings compartments, status reporting, scroll memory. */
-import { Compartment, EditorState, Prec, type Extension, type StateEffect } from "@codemirror/state";
+import { Compartment, EditorState, Prec, StateEffect, StateField, type Extension } from "@codemirror/state";
 import { EditorView, ViewPlugin, placeholder, highlightTrailingWhitespace, highlightWhitespace, keymap, type ViewUpdate } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { completeAnyWord } from "@codemirror/autocomplete";
@@ -105,6 +105,7 @@ export function createEditorState(o: CreateOpts): EditorState {
       ])),
       basicSetup,
       fileInfoFacet.of(info),
+      scrollMemory,
       info.eol === "CRLF" ? EditorState.lineSeparator.of("\r\n") : [],
       EditorState.readOnly.of(readOnly),
       langComp.of(EMPTY),
@@ -133,13 +134,27 @@ export function applySettings(view: EditorView, s: EditorSettings): void {
   view.dispatch({ effects: [indentComp.reconfigure(indentExt(next)), wrapComp.reconfigure(wrapExt(s, info.mode)), wsComp.reconfigure(info.mode !== "normal" ? EMPTY : wsExt(s))] });
 }
 
-const scrolls = new WeakMap<EditorState, StateEffect<unknown>>();
-/** Switch tabs: remember where the outgoing file was scrolled, show the incoming state, restore its scroll and settings. */
+interface ScrollMemo { snap: StateEffect<unknown>; top: number; left: number }
+const rememberScroll = StateEffect.define<ScrollMemo>();
+/** Lives on each file's own state, so it travels with it whatever transactions (lint, settings) happen in between. */
+const scrollMemory = StateField.define<ScrollMemo | null>({
+  create: () => null,
+  update: (v, tr) => { for (const e of tr.effects) if (e.is(rememberScroll)) return e.value; return v; },
+});
+
+/** Call when leaving a file: returns the state to keep for it, carrying its scroll position. */
+export function captureState(view: EditorView): EditorState {
+  view.dispatch({ effects: rememberScroll.of({ snap: view.scrollSnapshot(), top: view.scrollDOM.scrollTop, left: view.scrollDOM.scrollLeft }) });
+  return view.state;
+}
+
+/** Show another file's state and restore its scroll and the student's settings. */
 export function swapState(view: EditorView, next: EditorState, s: EditorSettings): void {
-  scrolls.set(view.state, view.scrollSnapshot());
   view.setState(next);
-  const snap = scrolls.get(next);
-  const effects: StateEffect<unknown>[] = snap ? [snap] : [];
-  if (fileInfo(next).path) view.dispatch({ effects });
-  if (fileInfo(next).path) applySettings(view, s);
+  if (!fileInfo(next).path) return;
+  const at = next.field(scrollMemory, false) ?? null;
+  view.dispatch({ effects: at ? [at.snap] : [] });
+  applySettings(view, s);
+  // CodeMirror's snapshot is anchored to estimated line heights; if the pixel position still drifted, put it back
+  if (at && at.top > 0) requestAnimationFrame(() => requestAnimationFrame(() => { if (Math.abs(view.scrollDOM.scrollTop - at.top) > 40) { view.scrollDOM.scrollTop = at.top; view.scrollDOM.scrollLeft = at.left; } }));
 }

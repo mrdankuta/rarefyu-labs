@@ -106,7 +106,9 @@ test("per-tab state: cursor, scroll and undo history survive tab switches; CRLF 
   await page.locator(".cm-content").click();
   await page.keyboard.press("Control+Home");
   await page.keyboard.type("ADDED ");
+  await page.waitForTimeout(400); // typing scrolls the cursor into view; scroll away only after that has settled, as a user does
   await page.evaluate(() => { const s = document.querySelector(".cm-scroller") as HTMLElement; s.scrollTop = 2000; });
+  await page.waitForTimeout(500); // let CodeMirror process the scroll event before we leave the tab
   const top = await page.evaluate(() => (document.querySelector(".cm-scroller") as HTMLElement).scrollTop);
   expect(top).toBeGreaterThan(1000);
   await openFile(page, "two.txt");

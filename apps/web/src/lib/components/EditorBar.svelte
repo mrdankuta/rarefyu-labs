@@ -55,7 +55,7 @@
   const saveText = $derived(info?.mode === "readonly" || info?.mode === "binary" ? "Read-only" : conflict ? "Changed on disk" : dirty ? (autosave ? "Saving soon…" : "Unsaved") : "Saved");
 </script>
 
-<div class="bar" bind:this={root} role="toolbar" aria-label="Editor status and settings" tabindex="-1" onkeydown={onKey}>
+<div class="wrap"><div class="bar" bind:this={root} role="toolbar" aria-label="Editor status and settings" tabindex="-1" onkeydown={onKey}>
   {#if hasFile && st}
     <button class="it" onclick={() => { const v = getView(); if (v) { gotoLine(v); } }} title="Go to line (Ctrl/Cmd+G)" aria-label="Line {st.line}, column {st.col}. Go to line">Ln {st.line}, Col {st.col}</button>
     {#if st.selections > 1 || st.selected > 0}<span class="it">{st.selections > 1 ? `${st.selections} cursors` : ""}{st.selections > 1 && st.selected ? " · " : ""}{st.selected ? `${st.selected} selected` : ""}</span>{/if}
@@ -65,9 +65,9 @@
     <span class="sp"></span>
     <button class="it opt" onclick={() => (open = true)} title="Indentation (change in settings)">{info?.indent.tabs ? "Tabs" : `Spaces: ${info?.indent.size}`}</button>
     <span class="it opt">{st.langLabel}</span>
-    <span class="it opt" title="Files are saved as UTF-8">UTF-8</span>
-    <span class="it opt" title="Line endings of this file">{info?.eol}</span>
-    <button class="it opt" aria-pressed={settings.wrap} onclick={() => change({ wrap: !settings.wrap })} title="Wrap long lines">Wrap: {settings.wrap ? "on" : "off"}</button>
+    <span class="it opt2" title="Files are saved as UTF-8">UTF-8</span>
+    <span class="it opt2" title="Line endings of this file">{info?.eol}</span>
+    <button class="it opt2" aria-pressed={settings.wrap} onclick={() => change({ wrap: !settings.wrap })} title="Wrap long lines">Wrap: {settings.wrap ? "on" : "off"}</button>
     <span class="it" role="status" aria-live="polite" class:warn={conflict}>{saveText}{note ? ` · ${note}` : ""}</span>
   {:else}
     <span class="it">No file open</span><span class="sp"></span>
@@ -85,9 +85,10 @@
       <p class="hint"><kbd>Ctrl/Cmd</kbd>+ <kbd>/</kbd> comment · <kbd>G</kbd> go to line · <kbd>D</kbd> next match · <kbd>F</kbd> find · <kbd>P</kbd> open file · <kbd>Alt</kbd>+<kbd>↑↓</kbd> move line · <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>↓</kbd> duplicate line</p>
     </div>
   {/if}
-</div>
+</div></div>
 
 <style>
+  .wrap{container-type:inline-size;flex:none}
   .bar{position:relative;display:flex;align-items:center;flex-wrap:wrap;gap:2px 4px;padding:2px 8px;border-top:1px solid var(--border);font:12px var(--sans);color:var(--muted);flex:none;min-height:26px}
   .sp{flex:1}
   .it{background:none;border:0;color:inherit;font:inherit;padding:2px 6px;border-radius:4px;white-space:nowrap}
@@ -102,5 +103,6 @@
   .fsb button{background:var(--surface2,var(--surface));color:inherit;border:1px solid var(--border);border-radius:5px;padding:1px 8px;cursor:pointer}
   .hint{margin:0;font-size:12px;color:var(--muted);line-height:1.5}
   kbd{font:11px var(--mono);border:1px solid var(--border);border-radius:3px;padding:0 3px}
-  @media (max-width:640px){.opt{display:none}}
+  @container (max-width:560px){.opt2{display:none}}
+  @container (max-width:380px){.opt{display:none}}
 </style>

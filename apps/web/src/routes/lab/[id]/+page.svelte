@@ -19,7 +19,7 @@
   import { PreviewController, previewFrameSrc, previewMessageOk, previewSandbox, previewTargetOrigin, type PreviewIsolation, type PreviewUi } from "$lib/preview";
   import { EditorState, Compartment } from "@codemirror/state";
   import { EditorView } from "@codemirror/view";
-  import { createEditorState, placeholderState, swapState } from "$lib/editor/state";
+  import { captureState, createEditorState, placeholderState, swapState } from "$lib/editor/state";
   import { getSettings } from "$lib/editor/settings";
   import EditorBar from "$lib/components/EditorBar.svelte";
   import { oneDark } from "@codemirror/theme-one-dark";
@@ -521,7 +521,7 @@
   }
 
   async function activateEditor(tabId: string | null) {
-    if (view && activeEd) edStates.set(activeEd, view.state);
+    if (view && activeEd) edStates.set(activeEd, captureState(view));
     activeEd = tabId;
     showDiff = false;
     fileNotice = "";
