@@ -92,7 +92,8 @@ test.describe("file explorer", () => {
     const id = await openLab(page);
     await put(page, id, "top.txt", "ORIGINAL");
     await mkdir(page, id, "docs");
-    await expect(row(page, "top.txt")).toBeVisible({ timeout: 15000 });
+    await expect(row(page, "docs")).toBeVisible({ timeout: 15000 });
+    await expect(row(page, "top.txt")).toBeVisible();
     await row(page, "top.txt").click();
     await page.locator(".cm-content").click();
     await page.keyboard.type("-EDITED");
