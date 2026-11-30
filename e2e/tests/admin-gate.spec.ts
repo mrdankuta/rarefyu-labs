@@ -74,6 +74,8 @@ test("allowlisted email works only once the account is verified, with no role as
   await page.goto(`${base}/admin`);
   await expect(page.getByTestId("admin-identity")).toHaveText(allowlisted);
 
+  // Sign-out is a client-side onclick: a click before the page hydrates (vite dev resolves goto() earlier) does nothing.
+  await page.waitForLoadState("networkidle");
   await page.getByTestId("admin-signout").click();
   await expect(page).toHaveURL(/\/sign-in$/);
   await page.goto(`${base}/admin`);
