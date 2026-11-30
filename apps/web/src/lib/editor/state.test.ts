@@ -49,6 +49,15 @@ describe("computeStatus", () => {
   });
 });
 
+describe("applySettings / status indent", () => {
+  test("status reports the live indent, not the one the file opened with", () => {
+    const s = mk("a.py", "x\n");
+    expect(computeStatus(s).info.indent).toEqual({ size: 4, tabs: false });
+    const g = mk("a.go", "x\n");
+    expect(computeStatus(g).info.indent.tabs).toBe(true);
+  });
+});
+
 describe("languageExtension", () => {
   test("loads lazily and resolves to something for known languages, [] for text", async () => {
     expect(await languageExtension("text")).toEqual([]);

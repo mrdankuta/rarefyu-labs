@@ -1,6 +1,6 @@
 /** Builds the CodeMirror state for one open file and keeps the pieces that must not live in the lab page:
  *  per-file language/indent/mode, lazy language loading, settings compartments, status reporting, scroll memory. */
-import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, Prec, type Extension, type StateEffect } from "@codemirror/state";
 import { EditorView, ViewPlugin, placeholder, highlightTrailingWhitespace, highlightWhitespace, keymap, type ViewUpdate } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { completeAnyWord } from "@codemirror/autocomplete";
@@ -45,7 +45,10 @@ const languageLoader = ViewPlugin.fromClass(class {
 
 export interface EditorStatus { line: number; col: number; lines: number; selections: number; selected: number; problems: number; info: FileInfo; langLabel: string }
 export function computeStatus(state: EditorState): EditorStatus {
-  const info = fileInfo(state), main = state.selection.main, line = state.doc.lineAt(main.head);
+  const base = fileInfo(state);
+  const unit = state.facet(indentUnit), tabs = unit.includes("\t"); // live values: settings can change them after the file opened
+  const info: FileInfo = { ...base, indent: { size: tabs ? state.tabSize : unit.length, tabs } };
+  const main = state.selection.main, line = state.doc.lineAt(main.head);
   let selected = 0;
   for (const r of state.selection.ranges) selected += r.to - r.from;
   return { line: line.number, col: main.head - line.from + 1, lines: state.doc.lines, selections: state.selection.ranges.length, selected, problems: diagnosticCount(state), info, langLabel: languageLabel(info.lang) };
@@ -130,12 +133,13 @@ export function applySettings(view: EditorView, s: EditorSettings): void {
   view.dispatch({ effects: [indentComp.reconfigure(indentExt(next)), wrapComp.reconfigure(wrapExt(s, info.mode)), wsComp.reconfigure(info.mode !== "normal" ? EMPTY : wsExt(s))] });
 }
 
-const scrolls = new WeakMap<EditorState, { top: number; left: number }>();
+const scrolls = new WeakMap<EditorState, StateEffect<unknown>>();
 /** Switch tabs: remember where the outgoing file was scrolled, show the incoming state, restore its scroll and settings. */
 export function swapState(view: EditorView, next: EditorState, s: EditorSettings): void {
-  scrolls.set(view.state, { top: view.scrollDOM.scrollTop, left: view.scrollDOM.scrollLeft });
+  scrolls.set(view.state, view.scrollSnapshot());
   view.setState(next);
-  if (next.doc.length || fileInfo(next).path) applySettings(view, s);
-  const at = scrolls.get(next);
-  if (at) requestAnimationFrame(() => { view.scrollDOM.scrollTop = at.top; view.scrollDOM.scrollLeft = at.left; });
+  const snap = scrolls.get(next);
+  const effects: StateEffect<unknown>[] = snap ? [snap] : [];
+  if (fileInfo(next).path) view.dispatch({ effects });
+  if (fileInfo(next).path) applySettings(view, s);
 }

@@ -292,9 +292,12 @@
     if (view) swapState(view, st, getSettings());
     suppressDirty = false;
   }
-  async function fetchFile(path: string): Promise<{ content: string; truncated: boolean } | null> {
+  async function fetchFile(path: string, forEditor = false): Promise<{ content: string; truncated: boolean } | null> {
     const r = await fetch(`${API}/api/playgrounds/${id}/files/content?path=${encodeURIComponent(path)}`);
-    return r.ok ? await r.json() : null;
+    if (r.ok) return await r.json();
+    // the API refuses binary files: open a tab that shows the binary placeholder instead of "cannot open"
+    if (forEditor && r.status === 400 && /binary/i.test(((await r.json().catch(() => null)) as { error?: string } | null)?.error ?? "")) return { content: "\u0000", truncated: false };
+    return null;
   }
 
   // --- change tracking: what moved on disk outside the editor (agent, terminal) ---
@@ -527,7 +530,7 @@
     let st = edStates.get(tabId);
     if (!st && tab) {
       const path = tab.params.path as string;
-      const body = await fetchFile(path);
+      const body = await fetchFile(path, true);
       if (!body) { fileNotice = `cannot open ${path}`; closeEditor(tabId, true); return; }
       st = mkState(body.content, path, body.truncated);
       edStates.set(tabId, st);
@@ -542,7 +545,7 @@
     const existing = edTabs.find((t) => t.params.path === path);
     if (existing) await activateEditor(existing.id);
     else {
-      const body = await fetchFile(path);
+      const body = await fetchFile(path, true);
       if (!body) { fileNotice = `cannot open ${path}`; return; }
       if (tabs.length >= 30) { showToast("tab limit reached, close some tabs first"); return; }
       const tab: Tab = { id: `ed-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, type: "editor", title: path.split("/").pop() ?? path, params: { path } };
@@ -635,7 +638,7 @@
   async function reloadEditorFor(path: string) {
     const t = edTabs.find((x) => x.params.path === path);
     if (!t) return;
-    const body = await fetchFile(path);
+    const body = await fetchFile(path, true);
     if (!body) { closeEditor(t.id, true); return; }
     const st = mkState(body.content, path, body.truncated);
     edStates.set(t.id, st);
@@ -646,7 +649,7 @@
   async function reloadEditors() {
     const current = activeEd;
     for (const t of [...edTabs]) {
-      const body = await fetchFile(t.params.path as string);
+      const body = await fetchFile(t.params.path as string, true);
       if (!body) { closeEditor(t.id, true); continue; }
       edStates.set(t.id, mkState(body.content, t.params.path as string, body.truncated));
       savedContent.set(t.id, body.content);
