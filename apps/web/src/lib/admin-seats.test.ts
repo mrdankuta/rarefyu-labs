@@ -114,3 +114,26 @@ describe("api client", () => {
     expect(!r.ok && r.kind).toBe("conflict");
   });
 });
+
+describe("seats CSV import", () => {
+  test("template imports as nothing but examples in shared mode (comments skipped)", async () => {
+    const { importSeatsCsv, SEATS_CSV_TEMPLATE } = await import("./admin-seats");
+    const r = importSeatsCsv(SEATS_CSV_TEMPLATE);
+    expect(r).toEqual({ ok: true, mode: "shared", text: "Example Student 1\nExample Student 2", count: 2 });
+  });
+  test("labels only, quoted comma, BOM, CRLF", async () => {
+    const { importSeatsCsv } = await import("./admin-seats");
+    expect(importSeatsCsv('﻿label,key\r\n"Lopez, Ana",\r\nBo Chen\r\n')).toEqual({ ok: true, mode: "shared", text: "Lopez, Ana\nBo Chen", count: 2 });
+  });
+  test("every row keyed -> lines mode; mixed refused without leaking keys; empty and extra columns refused", async () => {
+    const { importSeatsCsv, parseKeyedLines } = await import("./admin-seats");
+    const ok = importSeatsCsv('label,key\n"Lopez, Ana",sk-aaaaaaaa1\nBo,sk-bbbbbbbb2');
+    expect(ok.ok && ok.mode).toBe("lines");
+    if (ok.ok) expect(parseKeyedLines(ok.text).rows).toEqual([{ label: "Lopez, Ana", key: "sk-aaaaaaaa1" }, { label: "Bo", key: "sk-bbbbbbbb2" }]);
+    const mixed = importSeatsCsv("Ana,sk-secretsecret1\nBo,");
+    expect(mixed.ok).toBe(false);
+    expect(JSON.stringify(mixed)).not.toContain("secret");
+    expect(importSeatsCsv("label,key\n").ok).toBe(false);
+    expect(importSeatsCsv("a,b,c").ok).toBe(false);
+  });
+});

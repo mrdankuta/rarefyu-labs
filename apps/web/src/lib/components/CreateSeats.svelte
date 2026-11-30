@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { codesCsv, checkKey, createSeats, daysToMinutes, parseKeyedLines, parseLabelLines, MAX_SEATS, type IssuedSeat, type SeatDefaults } from "$lib/admin-seats";
+  import { codesCsv, checkKey, createSeats, daysToMinutes, importSeatsCsv, MAX_IMPORT_BYTES, SEATS_CSV_TEMPLATE, parseKeyedLines, parseLabelLines, MAX_SEATS, type IssuedSeat, type SeatDefaults } from "$lib/admin-seats";
   import { notifyAdminChanged } from "$lib/admin-actions";
 
   // Create class seats (dashboard). Two ways in: labels + ONE shared agent key, or pasted `label,key` lines (the format of
@@ -23,6 +23,9 @@
   let copied = $state<"" | "ok" | "fail">("");
   let csvArea: HTMLTextAreaElement | undefined = $state();
   let showErrors = $state(false);
+  let importNote = $state<string | null>(null);
+  let importErr = $state<string | null>(null);
+  let fileInput: HTMLInputElement | undefined = $state();
 
   const PRESETS = [1, 3, 7, 14, 30];
   const defaultDays = $derived(Math.max(1, Math.round(defaults.ttlMin / 1440)));
@@ -34,7 +37,7 @@
   const ready = $derived(count > 0 && problems.length === 0);
 
   export function open() {
-    mode = "shared"; labelsText = ""; sharedKey = ""; keyedText = ""; expiry = "default"; error = null; signedOut = false; issued = null; copied = ""; showErrors = false; busy = false;
+    mode = "shared"; labelsText = ""; sharedKey = ""; keyedText = ""; expiry = "default"; error = null; signedOut = false; issued = null; copied = ""; showErrors = false; busy = false; importNote = null; importErr = null;
     dlg?.showModal();
   }
   function close() { if (!busy) dlg?.close(); }
@@ -61,6 +64,27 @@
     }
     error = r.message + (mode === "shared" ? " The key field was cleared for safety: enter it again." : " The pasted lines were cleared for safety (they contained keys): paste them again.");
     if (r.kind === "signin") signedOut = true;
+  }
+
+  async function onFile(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const f = input.files?.[0];
+    importNote = null; importErr = null;
+    if (!f) return;
+    if (f.size > MAX_IMPORT_BYTES) { importErr = "That file is too large for a seats list."; input.value = ""; return; }
+    const r = importSeatsCsv(await f.text());
+    input.value = "";
+    if (!r.ok) { importErr = r.message; return; }
+    mode = r.mode; showErrors = false;
+    if (r.mode === "shared") { labelsText = r.text; keyedText = ""; importNote = `${r.count} seat${r.count === 1 ? "" : "s"} imported. Now enter the shared key below.`; }
+    else { keyedText = r.text; labelsText = ""; sharedKey = ""; importNote = `${r.count} seat${r.count === 1 ? "" : "s"} imported, each with its own key (hidden). Check the count, then press Create.`; }
+  }
+  function downloadTemplate() {
+    const url = URL.createObjectURL(new Blob([SEATS_CSV_TEMPLATE], { type: "text/csv;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = "seats-template.csv";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async function copy() {
@@ -98,6 +122,14 @@
         <label><input type="radio" name="cs-mode" value="lines" bind:group={mode} disabled={busy} data-testid="seats-mode-lines" /> Paste <code>label,key</code> lines (a key per seat)</label>
       </fieldset>
 
+      <div class="import">
+        <button type="button" onclick={() => fileInput?.click()} disabled={busy} data-testid="seats-import">Import CSV…</button>
+        <button type="button" onclick={downloadTemplate} disabled={busy} data-testid="seats-template">Download template</button>
+        <input type="file" accept=".csv,text/csv" bind:this={fileInput} onchange={onFile} hidden aria-label="Seats CSV file" data-testid="seats-file" />
+      </div>
+      {#if importNote}<p class="help" role="status" data-testid="seats-import-note">{importNote}</p>{/if}
+      {#if importErr}<p class="err" role="alert" data-testid="seats-import-error">{importErr}</p>{/if}
+
       {#if mode === "shared"}
         <label class="field" for="cs-labels">Labels, one per line (a name, a laptop number…)</label>
         <textarea id="cs-labels" rows="6" bind:value={labelsText} disabled={busy} spellcheck="false" autocomplete="off" placeholder={"Ana Lopez\nBo Chen\nLaptop 14"} data-testid="seats-labels"></textarea>
@@ -133,6 +165,7 @@
 </dialog>
 
 <style>
+  .import { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 8px; }
   dialog { margin: auto; width: min(560px, calc(100vw - 32px)); padding: 20px 22px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); white-space: normal; text-align: left; }
   dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
   h3 { font-family: var(--display); font-size: 16px; margin: 0 0 10px; }

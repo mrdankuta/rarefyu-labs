@@ -80,6 +80,60 @@ export function parseLabelLines(text: string): { rows: string[]; errors: LineErr
   return { rows, errors };
 }
 
+/** Minimal RFC 4180 reader: quoted cells (with "" escapes and embedded commas/newlines), CRLF/LF/CR, a leading BOM. Never throws. */
+export function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [], cell = "", q = false, any = false;
+  const src = text.replace(/^﻿/, "");
+  const endCell = () => { row.push(cell); cell = ""; };
+  const endRow = () => { endCell(); if (any || row.some((c) => c !== "")) rows.push(row); row = []; any = false; };
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (q) {
+      if (ch === '"') { if (src[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+      else cell += ch;
+    } else if (ch === '"' && cell === "") { q = true; any = true; }
+    else if (ch === ",") { endCell(); any = true; }
+    else if (ch === "\r" || ch === "\n") { if (ch === "\r" && src[i + 1] === "\n") i++; endRow(); }
+    else { cell += ch; any = true; }
+  }
+  if (any || cell !== "" || row.length) endRow();
+  return rows;
+}
+
+/** What the "create seats" file import fills in: a mode and the text for that mode's box. Keys never appear in `errors`. */
+export type CsvImport = { ok: true; mode: "shared" | "lines"; text: string; count: number } | { ok: false; message: string };
+export const MAX_IMPORT_BYTES = 1_000_000;
+
+/**
+ * Seats CSV: header `label,key` (optional; the key column is optional too), one seat per row, `#` rows are comments.
+ * No row has a key -> labels for the shared-key mode. Every row has one -> `label,key` lines. A mix is refused.
+ */
+export function importSeatsCsv(text: string): CsvImport {
+  let rows = parseCsv(text).filter((r) => !(r[0] ?? "").trim().startsWith("#"));
+  if (rows.length && (rows[0]![0] ?? "").trim().toLowerCase() === "label") rows = rows.slice(1);
+  rows = rows.filter((r) => r.some((c) => c.trim() !== ""));
+  if (!rows.length) return { ok: false, message: "No seats found in that file. Use the template: a label column and an optional key column." };
+  if (rows.length > MAX_SEATS) return { ok: false, message: `At most ${MAX_SEATS} seats at a time; that file has ${rows.length}.` };
+  const bad = rows.findIndex((r) => r.length > 2 || r.some((c) => /[\r\n]/.test(c)));
+  if (bad >= 0) return { ok: false, message: `Row ${bad + 1}: expected just label and key (put a label that contains a comma in "quotes", no line breaks).` };
+  const withKey = rows.filter((r) => (r[1] ?? "").trim() !== "").length;
+  if (withKey !== 0 && withKey !== rows.length) return { ok: false, message: `${withKey} of ${rows.length} rows have a key. Give every seat its own key, or leave the key column empty and use one shared key.` };
+  if (withKey === 0) return { ok: true, mode: "shared", text: rows.map((r) => (r[0] ?? "").trim()).join("\n"), count: rows.length };
+  return { ok: true, mode: "lines", text: rows.map((r) => `${(r[0] ?? "").trim()},${(r[1] ?? "").trim()}`).join("\n"), count: rows.length };
+}
+
+/** A starter file to fill in. `#` rows are comments and are ignored on import. */
+export const SEATS_CSV_TEMPLATE = [
+  "label,key",
+  "# One seat per row. label: a name or laptop number (put it in \"quotes\" if it contains a comma).",
+  "# key: the agent API key for that seat. Leave the key column EMPTY to give every seat one shared key (you enter it in the form).",
+  "# Delete these comment rows and the examples below, then add your seats.",
+  "Example Student 1,",
+  "Example Student 2,",
+  "",
+].join("\r\n");
+
 /** One CSV cell. A leading = + - @ tab or CR would be run as a formula by Excel / Sheets: it is defused with a leading apostrophe. */
 export function csvCell(s: string): string {
   const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
