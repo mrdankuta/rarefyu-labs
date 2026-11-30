@@ -244,7 +244,7 @@
   .banner { margin: 0; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--warn); background: var(--surface); border-radius: 6px; font-size: 13px; }
   .banner.fatal { border-left-color: var(--danger); }
   .banner a { color: var(--link); margin-left: 8px; }
-  .scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+  .scroll { position: relative; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
   table { width: 100%; min-width: 1090px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
   col.w-id { width: 120px; } col.w-status { width: 110px; } col.w-owner { width: 19%; } col.w-seat { width: 11%; } col.w-lesson { width: 11%; }
   col.w-num { width: 84px; } col.w-time { width: 130px; } col.w-flags { width: 84px; } col.w-act { width: 92px; }
