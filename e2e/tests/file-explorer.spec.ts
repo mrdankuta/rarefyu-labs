@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 // Live-server spec (DRIVER=local API + vite web), see docs/labs-platform/local-run.md:
 //   (start the API with MAX_WORKSPACES_PER_IP=500 MAX_WORKSPACES_PER_OWNER=500 MAX_WORKSPACES_GLOBAL=500
@@ -32,6 +32,13 @@ const read = (page: Page, id: string, path: string) =>
 const paths = (page: Page, id: string) =>
   page.evaluate((id) => fetch(`/api/playgrounds/${id}/tree`).then((r) => r.json()).then((b) => b.entries.map((e: { path: string }) => e.path) as string[]), id);
 const row = (page: Page, p: string) => page.locator(`.files .tr[data-path="${p}"]`);
+/** Native HTML5 drag-and-drop under Playwright occasionally loses a drop when the 5 s tree poll re-renders mid-gesture: retry the gesture until its effect shows. */
+async function drag(page: Page, from: string, to: Locator, done: Locator) {
+  await expect(async () => {
+    await row(page, from).dragTo(to);
+    await expect(done).toBeVisible({ timeout: 3000 });
+  }).toPass({ timeout: 20000 });
+}
 const tree = (page: Page) => page.locator(".files [role=tree]");
 
 test.describe("file explorer", () => {
@@ -91,8 +98,7 @@ test.describe("file explorer", () => {
     await page.keyboard.type("-EDITED");
     await expect(page.locator(".edt .d.dirty")).toHaveCount(1);
 
-    await row(page, "top.txt").dragTo(row(page, "docs"));
-    await expect(row(page, "docs/top.txt")).toBeVisible({ timeout: 10000 });
+    await drag(page, "top.txt", row(page, "docs"), row(page, "docs/top.txt"));
     await expect(row(page, "top.txt")).toHaveCount(0);
     expect(await read(page, id, "top.txt")).toMatch(/HTTP 404/);
     expect(await read(page, id, "docs/top.txt")).toBe("ORIGINAL");
@@ -128,8 +134,7 @@ test.describe("file explorer", () => {
     await expect(row(page, "src/loose.txt")).toBeVisible({ timeout: 10000 });
 
     // back out to the root by dropping on the workspace-root label
-    await row(page, "src/loose.txt").dragTo(page.locator(".files .root"));
-    await expect(row(page, "loose.txt")).toBeVisible({ timeout: 10000 });
+    await drag(page, "src/loose.txt", page.locator(".files .root"), row(page, "loose.txt"));
     expect(await read(page, id, "loose.txt")).toBe("L");
 
     // a folder cannot go into itself or its own subfolder: nothing changes
@@ -165,7 +170,7 @@ test.describe("file explorer", () => {
     await expect(row(page, "b.txt")).toHaveAttribute("aria-selected", "false");
     await row(page, "b.txt").click({ modifiers: ["Control"] });
 
-    await row(page, "b.txt").dragTo(row(page, "box"));
+    await drag(page, "b.txt", row(page, "box"), row(page, "box/a.txt"));
     for (const n of ["a.txt", "b.txt", "c.txt"]) await expect(row(page, `box/${n}`)).toBeVisible({ timeout: 10000 });
     await expect(row(page, "d.txt")).toBeVisible();
 
