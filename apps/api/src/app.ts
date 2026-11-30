@@ -733,6 +733,22 @@ app.delete("/api/playgrounds/:id/files", async (c) => {
   }
 });
 
+// Real empty folder (no .gitkeep). Same gates as a write: known workspace, disk quota; path strictly validated in the driver layer.
+app.post("/api/playgrounds/:id/files/mkdir", async (c) => {
+  if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
+  if (isOverQuota(c.req.param("id"))) return c.json(diskQuotaBody(c.req.param("id")), 413);
+  const body = await c.req.json().catch(() => ({}));
+  if (typeof body?.path !== "string" || !body.path) return c.json({ error: "need {path}" }, 400);
+  try {
+    const r = await driver.makeDir(c.req.param("id"), body.path);
+    if (r.created) void runLifecycle();
+    return c.json({ ok: true, path: body.path, created: r.created }, r.created ? 201 : 200);
+  } catch (err) {
+    const msg = (err as Error).message;
+    return c.json({ error: msg }, msg.includes("exists") ? 409 : 400);
+  }
+});
+
 app.post("/api/playgrounds/:id/files/rename", async (c) => {
   if (!getPlayground(c.req.param("id"))) return c.json({ error: "playground not found" }, 404);
   const body = await c.req.json().catch(() => ({}));

@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
-import { assertHomeRel, resolveInside } from "./paths";
+import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox, SandboxUnavailableError, unsafeLocalAllowed } from "./sandbox";
 import type { CreateOpts, DriverCapabilities, ExecDriver, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
@@ -470,6 +470,23 @@ export class LocalDriver implements ExecDriver {
     const exists = (await Bun.$`test -e ${full}`.quiet().nothrow()).exitCode === 0;
     if (!exists) throw new Error("file not found");
     await Bun.$`rm -rf ${full}`.quiet();
+  }
+
+  async makeDir(sessionId: string, path: string): Promise<{ created: boolean }> {
+    assertNewDirPath(path);
+    await this.mustExist(sessionId);
+    const full = this.resolve(sessionId, path);
+    const root = this.dir(sessionId);
+    // A file anywhere along the path blocks the folder (mkdir -p would fail with a cryptic message).
+    let cur = root;
+    for (const seg of path.split("/")) {
+      cur = `${cur}/${seg}`;
+      const isFile = (await Bun.$`test -e ${cur} && test ! -d ${cur}`.quiet().nothrow()).exitCode === 0;
+      if (isFile) throw new Error("a file with that name exists");
+    }
+    const had = (await Bun.$`test -d ${full}`.quiet().nothrow()).exitCode === 0;
+    if (!had) await Bun.$`mkdir -p ${full}`.quiet();
+    return { created: !had };
   }
 
   async renamePath(sessionId: string, from: string, to: string): Promise<void> {

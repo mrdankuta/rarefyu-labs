@@ -312,6 +312,20 @@ export function driverContract(name: string, make: () => ExecDriver, opts?: { sk
       await expect(d.listFiles(id, "../..")).rejects.toThrow();
     });
 
+    t("files: mkdir makes real empty folders, idempotent, refuses files in the way and escapes", async () => {
+      const id = sid("mkd");
+      await d.create(id);
+      expect(await d.makeDir(id, "e/f/g")).toEqual({ created: true });
+      expect(await d.makeDir(id, "e/f/g")).toEqual({ created: false });
+      const w = await d.walkFiles(id);
+      expect(w.entries.filter((e) => e.path.startsWith("e")).map((e) => `${e.type}:${e.path}`)).toEqual(["dir:e", "dir:e/f", "dir:e/f/g"]);
+      await d.writeFile(id, "file.txt", "x");
+      await expect(d.makeDir(id, "file.txt")).rejects.toThrow(/file/);
+      await expect(d.makeDir(id, "file.txt/sub")).rejects.toThrow(/file/);
+      await expect(d.makeDir(id, "../evil")).rejects.toThrow();
+      await expect(d.makeDir(id, ".hid")).rejects.toThrow();
+    });
+
     t("files: rename and delete, guarded", async () => {
       const id = sid("mv");
       await d.create(id); // drivers resume only; creating is explicit

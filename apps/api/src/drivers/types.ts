@@ -126,6 +126,8 @@ export interface ExecDriver {
   writeFile(sessionId: string, path: string, content: string): Promise<{ bytes: number }>;
   /** Delete a file or directory inside the workspace (never the workspace root). */
   deletePath(sessionId: string, path: string): Promise<void>;
+  /** Create a real (empty) folder and parents. Idempotent for a folder; throws "exists as a file" when a file is in the way. Returns whether it was newly created. */
+  makeDir(sessionId: string, path: string): Promise<{ created: boolean }>;
   /** Move/rename inside the workspace. Fails if the target exists or either path escapes. */
   renamePath(sessionId: string, from: string, to: string): Promise<void>;
   /** Unified diff of current vs starter snapshot; empty string = identical. */

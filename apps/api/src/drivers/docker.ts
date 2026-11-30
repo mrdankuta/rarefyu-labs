@@ -1,6 +1,6 @@
 import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
-import { assertHomeRel, resolveInside } from "./paths";
+import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox } from "./sandbox";
 import { computeStats } from "./docker-stats";
@@ -539,6 +539,20 @@ export class DockerDriver implements ExecDriver {
     if ((await this.exec(sessionId, ["test", "-e", full])).exitCode !== 0) throw new Error("file not found");
     const r = await this.exec(sessionId, ["rm", "-rf", "--", full]);
     if (r.exitCode !== 0) throw new Error(r.stderr.trim() || "delete failed");
+  }
+
+  async makeDir(sessionId: string, path: string): Promise<{ created: boolean }> {
+    assertNewDirPath(path);
+    const full = this.resolve(path);
+    await this.ensureRunning(sessionId);
+    // Sentinel exit codes: 3 = a file is in the way, 4 = already a folder, 0 = created.
+    const r = await this.exec(sessionId, ["sh", "-c",
+      'p="$3"; IFS=/; for s in $2; do p="$p/$s"; if [ -e "$p" ] && [ ! -d "$p" ]; then exit 3; fi; done; unset IFS; ' +
+      'if [ -d "$1" ]; then exit 4; fi; mkdir -p -- "$1"', "_", full, path, WORKSPACE]);
+    if (r.exitCode === 3) throw new Error("a file with that name exists");
+    if (r.exitCode === 4) return { created: false };
+    if (r.exitCode !== 0) throw new Error(r.stderr.trim() || "mkdir failed");
+    return { created: true };
   }
 
   async renamePath(sessionId: string, from: string, to: string): Promise<void> {
