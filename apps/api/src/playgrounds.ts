@@ -37,6 +37,8 @@ export interface PlaygroundRecord extends Session {
   gen?: number;
   /** Session ids rotated away from (bounded): their holders are told the seat moved. Never sent to clients. */
   movedSids?: string[];
+  /** The seat's key was rotated while this workspace could not take it (asleep, unreachable): re-inject on the next wake. Never sent to clients. */
+  keyStale?: boolean;
 }
 
 const playgrounds = new Map<string, PlaygroundRecord>();

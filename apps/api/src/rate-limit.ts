@@ -68,6 +68,8 @@ export function rateConfig(name: string, burst: number, perMin: number): RateCfg
  *  DASH_IP        600 burst, 600/min  authenticated /api/dash/* calls per real IP (several admins, several tabs each, on one office NAT).
  *  DASH_ACCOUNT   300 burst, 300/min  per admin ACCOUNT. A dashboard polling ~4 endpoints every 5 s is ~48/min per open tab (6 tabs = 288/min), a page load ~10:
  *                                     a person clicking around never gets near it; a runaway script (or a stolen session) does.
+ *  DASH_SEAT_WRITE 20 burst, 20/min  seat writes that carry or rotate model keys (create, re-key, revoke, expiry) per admin ACCOUNT: a
+ *                                     class is set up in a handful of calls; a runaway script or stolen session is held to 20/min. Reads are not charged.
  *  DASH_FAIL       20 burst,  10/min  refused (401/403) /api/dash/* calls per IP: a stranger probing the admin API is held to 10/min.
  *  ADMIN_OK       300 burst, 300/min  correct-token /api/admin/* calls per IP; ADMIN_ACTOR 600 burst, 600/min for the actor "token" overall.
  *  AUTH_REQ       300 burst, 300/min  every /api/auth/* call per IP (sessions, sign-in, sign-up), a ceiling for one NAT; the sharper
@@ -86,6 +88,7 @@ export const RATES = {
   dashIp: () => rateConfig("DASH_IP", 600, 600),
   dashAccount: () => rateConfig("DASH_ACCOUNT", 300, 300),
   dashFail: () => rateConfig("DASH_FAIL", 20, 10),
+  dashSeatWrite: () => rateConfig("DASH_SEAT_WRITE", 20, 20),
   adminOk: () => rateConfig("ADMIN_OK", 300, 300),
   adminActor: () => rateConfig("ADMIN_ACTOR", 600, 600),
   authReq: () => rateConfig("AUTH_REQ", 300, 300),

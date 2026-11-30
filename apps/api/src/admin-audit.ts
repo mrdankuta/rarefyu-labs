@@ -24,7 +24,7 @@ import { auditEvent } from "./teach";
  * What is NEVER recorded: seat codes, model keys, owner keys, cookies, file contents, terminal or agent conversations.
  * `detail` is an allowlist (DETAIL_KEYS) of short scalars: any other key a caller passes is dropped, not stored.
  */
-export const DETAIL_KEYS = ["reason", "result", "status", "minutes", "count", "paused", "newExpiresAt", "clamped"] as const;
+export const DETAIL_KEYS = ["reason", "result", "status", "minutes", "count", "paused", "newExpiresAt", "clamped", "batch"] as const;
 export const MAX_DETAIL_STRING = 200;
 const MAX_ID = 80;
 const MAX_EMAIL = 120;
@@ -33,6 +33,8 @@ export const DEFAULT_KEEP_FILES = 5;
 
 /** `id` is "token" for operator-token calls on /api/admin/*, else "user:<account id>" with the email the dashboard shows. */
 export interface AuditActor { id: string; email?: string | null }
+/** The audit identity of a signed-in admin: their account id and the email the dashboard shows. */
+export const auditActorOf = (g: { user: { id: string; email?: string | null } }): AuditActor => ({ id: `user:${g.user.id}`, email: g.user.email });
 export interface AuditTarget { workspaceId?: string | null; seatId?: string | null }
 export type AuditDetail = Partial<Record<(typeof DETAIL_KEYS)[number], string | number | boolean>>;
 

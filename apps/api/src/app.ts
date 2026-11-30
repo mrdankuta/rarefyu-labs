@@ -58,7 +58,9 @@ import { BAD_ORIGIN, isStateChanging, requestOriginAllowed } from "./origin";
 import { reconcile, ReconcileAborted, ReconcileBusy } from "./reconcile";
 import { adminExtendWorkspace } from "./admin-actions";
 import { auditEvent } from "./teach";
-import { DEFAULT_AUDIT_LIMIT, readAdminAudit, recordAdminAction, type AuditActor } from "./admin-audit";
+import { DEFAULT_AUDIT_LIMIT, auditActorOf, readAdminAudit, recordAdminAction, type AuditActor } from "./admin-audit";
+import { mountDashSeats } from "./admin-seats";
+import { applySeatKeyToWorkspace } from "./seat-rotate";
 import { adminDestroyWorkspace, endSeatWorkspace, enforceSeatLifecycle, lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
 import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
@@ -311,7 +313,7 @@ app.use("/api/playgrounds/:id/*", authz);
 // Anonymous playground loop — no auth (workspace-spec §5).
 // ownerKey never leaves the server: public() strips it from responses.
 function publicRec(rec: Record<string, unknown>) {
-  const { ownerKey: _dropped, seatId: _seat, movedSids: _moved, gen: _gen, ...pub } = rec;
+  const { ownerKey: _dropped, seatId: _seat, movedSids: _moved, gen: _gen, keyStale: _stale, ...pub } = rec;
   const disk = diskView(String(pub.id));
   return disk ? { ...pub, disk } : pub;
 }
@@ -521,6 +523,11 @@ app.post("/api/playgrounds/:id/heartbeat", async (c) => {
   if (takeWoke(rec.id)) {
     await driver.wake(rec.id).catch(() => {});
     auditEvent("student", "wake", rec.id);
+    if (rec.keyStale && rec.seatId) {
+      // The key was rotated while this workspace slept: put the current one in before the student's next agent call.
+      const seat = await getSeat(rec.seatId).catch(() => undefined);
+      if (seat && !seat.revokedAt) await applySeatKeyToWorkspace(driver, rec, seat, (id) => agentServers.forget(id));
+    }
   }
   noteHeartbeat(c.req.param("id"));
   return c.json(publicRec(rec as unknown as Record<string, unknown>));
@@ -1036,8 +1043,7 @@ app.get(`${DASHBOARD_API_PREFIX}me`, (c) => {
 });
 
 const adminOf = (c: { get: (k: never) => unknown }) => c.get("admin" as never) as unknown as Awaited<ReturnType<typeof requireAdminSession>> & { ok: true };
-/** The audit identity of a signed-in admin: their account id and the email the dashboard shows. */
-export const auditActorOf = (g: { user: { id: string; email?: string | null } }): AuditActor => ({ id: `user:${g.user.id}`, email: g.user.email });
+export { auditActorOf };
 
 /**
  * Destroy a workspace (#76). Session-admin only (the /api/dash guard above; the token is refused), state-changing so the
@@ -1074,6 +1080,8 @@ app.post(`${DASHBOARD_API_PREFIX}workspaces/:id/extend`, async (c) => {
   if (!r.ok) return c.json({ error: r.error, code: r.code }, r.status);
   return c.json({ ok: true, minutes: r.minutes, expiresAt: r.expiresAt, clamped: r.clamped, seatExpiresAt: r.seatExpiresAt, audited: true });
 });
+
+mountDashSeats(app, { prefix: DASHBOARD_API_PREFIX, seatTtlMin: () => seatTtlMin() });
 
 /** The creation kill-switch state: the ONE flag /api/admin/creation and the kill switch's ?pause=1 also use. */
 app.get(`${DASHBOARD_API_PREFIX}creation`, (c) => c.json({ paused: isCreationPaused() }));
