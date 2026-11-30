@@ -18,15 +18,10 @@
   import { isCustom, paneVars, readPanes, resetPane, setWidth, storePanes, toggleCollapsed, emptyPanes, type PaneKey, type PaneState } from "$lib/panes";
   import { PreviewController, previewFrameSrc, previewMessageOk, previewSandbox, previewTargetOrigin, type PreviewIsolation, type PreviewUi } from "$lib/preview";
   import { EditorState, Compartment } from "@codemirror/state";
-  import { EditorView, keymap } from "@codemirror/view";
-  import { basicSetup } from "codemirror";
-  import { indentWithTab } from "@codemirror/commands";
-  import { javascript } from "@codemirror/lang-javascript";
-  import { python } from "@codemirror/lang-python";
-  import { html } from "@codemirror/lang-html";
-  import { css } from "@codemirror/lang-css";
-  import { json } from "@codemirror/lang-json";
-  import { markdown } from "@codemirror/lang-markdown";
+  import { EditorView } from "@codemirror/view";
+  import { createEditorState, placeholderState, swapState } from "$lib/editor/state";
+  import { getSettings } from "$lib/editor/settings";
+  import EditorBar from "$lib/components/EditorBar.svelte";
   import { oneDark } from "@codemirror/theme-one-dark";
   // xterm is client-only (CommonJS, needs DOM): dynamic-import inside onMount.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -264,34 +259,21 @@
   });
   const themeExt = () => (currentTheme() === "dark" ? [oneDark, baseTheme] : [baseTheme]);
 
-  function langFor(path: string) {
-    const ext = path.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "py") return python();
-    if (["html", "htm", "svelte", "vue"].includes(ext)) return html();
-    if (["css", "scss"].includes(ext)) return css();
-    if (["json", "jsonc", "webmanifest"].includes(ext)) return json();
-    if (["md", "markdown", "mdx"].includes(ext)) return markdown();
-    if (["ts", "tsx", "js", "jsx", "mjs", "cjs"].includes(ext)) return javascript({ typescript: /^tsx?$/.test(ext), jsx: /^(jsx|tsx)$/.test(ext) });
-    return [];
-  }
-  function mkState(doc: string, path: string) {
-    return EditorState.create({
-      doc,
-      extensions: [
-        keymap.of([{ key: "Mod-s", run: () => { void saveFile(); return true; } }, indentWithTab]),
-        basicSetup,
-        langFor(path),
-        themeComp.of(themeExt()),
-        EditorView.updateListener.of((u) => {
-          if (!u.docChanged || suppressDirty || !activeEd) return;
-          dirtyIds = new Set([...dirtyIds, activeEd]);
-          if (autosave) {
-            if (autoTimer) clearTimeout(autoTimer);
-            const tid = activeEd;
-            autoTimer = setTimeout(() => { if (dirtyIds.has(tid) && !conflicts.has(tid)) void saveFile(tid); }, 1200);
-          }
-        }),
-      ],
+  /** truncated: the API sent only the first part of a big file, so the state is read-only (a save would cut the file). */
+  function mkState(doc: string, path: string, truncated = false) {
+    return createEditorState({
+      doc, path, truncated, settings: getSettings(),
+      onSave: () => { void saveFile(); },
+      themeExt: themeComp.of(themeExt()),
+      extra: EditorView.updateListener.of((u) => {
+        if (!u.docChanged || suppressDirty || !activeEd) return;
+        dirtyIds = new Set([...dirtyIds, activeEd]);
+        if (autosave) {
+          if (autoTimer) clearTimeout(autoTimer);
+          const tid = activeEd;
+          autoTimer = setTimeout(() => { if (dirtyIds.has(tid) && !conflicts.has(tid)) void saveFile(tid); }, 1200);
+        }
+      }),
     });
   }
   function onThemeEvent(e: Event) {
@@ -307,7 +289,7 @@
   const PLACEHOLDER = "";
   function showState(st: EditorState) {
     suppressDirty = true;
-    view?.setState(st);
+    if (view) swapState(view, st, getSettings());
     suppressDirty = false;
   }
   async function fetchFile(path: string): Promise<{ content: string; truncated: boolean } | null> {
@@ -540,14 +522,14 @@
     activeEd = tabId;
     showDiff = false;
     fileNotice = "";
-    if (!tabId) { showState(EditorState.create({ doc: PLACEHOLDER, extensions: [basicSetup, themeComp.of(themeExt())] })); persistLayout(); return; }
+    if (!tabId) { showState(placeholderState(themeComp.of(themeExt()))); persistLayout(); return; }
     const tab = tabs.find((t) => t.id === tabId);
     let st = edStates.get(tabId);
     if (!st && tab) {
       const path = tab.params.path as string;
       const body = await fetchFile(path);
       if (!body) { fileNotice = `cannot open ${path}`; closeEditor(tabId, true); return; }
-      st = mkState(body.content, path);
+      st = mkState(body.content, path, body.truncated);
       edStates.set(tabId, st);
       savedContent.set(tabId, body.content);
       if (body.truncated) fileNotice = "large file, showing first 256KB";
@@ -565,7 +547,7 @@
       if (tabs.length >= 30) { showToast("tab limit reached, close some tabs first"); return; }
       const tab: Tab = { id: `ed-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, type: "editor", title: path.split("/").pop() ?? path, params: { path } };
       tabs = [...tabs, tab];
-      edStates.set(tab.id, mkState(body.content, path));
+      edStates.set(tab.id, mkState(body.content, path, body.truncated));
       savedContent.set(tab.id, body.content);
       await activateEditor(tab.id);
       if (body.truncated) fileNotice = "large file, showing first 256KB";
@@ -616,7 +598,7 @@
     if (!tab) return;
     const st = tabId === activeEd ? view.state : edStates.get(tabId);
     if (!st) return;
-    const content = st.doc.toString();
+    const content = st.sliceDoc(); // not doc.toString(): that would turn CRLF files into LF
     const r = await fetch(`${API}/api/playgrounds/${id}/files/content`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
@@ -642,7 +624,7 @@
     if (content === savedContent.get(t.id)) return;
     savedContent.set(t.id, content);
     if (t.id === activeEd && view) {
-      if (content === view.state.doc.toString()) return;
+      if (content === view.state.sliceDoc()) return;
       suppressDirty = true;
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: content } });
       suppressDirty = false;
@@ -655,7 +637,7 @@
     if (!t) return;
     const body = await fetchFile(path);
     if (!body) { closeEditor(t.id, true); return; }
-    const st = mkState(body.content, path);
+    const st = mkState(body.content, path, body.truncated);
     edStates.set(t.id, st);
     savedContent.set(t.id, body.content);
     setDirty(t.id, false);
@@ -666,7 +648,7 @@
     for (const t of [...edTabs]) {
       const body = await fetchFile(t.params.path as string);
       if (!body) { closeEditor(t.id, true); continue; }
-      edStates.set(t.id, mkState(body.content, t.params.path as string));
+      edStates.set(t.id, mkState(body.content, t.params.path as string, body.truncated));
       savedContent.set(t.id, body.content);
       setDirty(t.id, false);
     }
@@ -1224,7 +1206,7 @@
       if (first) await activateEditor(first.id);
     });
     view = new EditorView({
-      state: EditorState.create({ doc: PLACEHOLDER, extensions: [basicSetup, themeComp.of(themeExt())] }),
+      state: placeholderState(themeComp.of(themeExt())),
       parent: editorEl!,
     });
     pollTimer = setInterval(() => { void refreshTree(); }, document.hidden ? 15000 : 5000);
@@ -1414,6 +1396,7 @@
         </div>
         {#if showDiff}<pre class="diff">{diffText}</pre>{/if}
         <div class="code" bind:this={editorEl}></div>
+        <EditorBar getView={() => view} dirty={dirty} conflict={!!activeEd && conflicts.has(activeEd)} bind:autosave {fontSize} onFont={bumpFont} />
       </div>
 
       <div class="pane" class:on={centerView === "preview"}>
@@ -1710,7 +1693,7 @@
   .code{flex:1;min-height:0;overflow:hidden}
   .code :global(.cm-editor){height:100%}
   .code :global(.cm-editor .cm-scroller),.code :global(.cm-editor .cm-content){font-size:var(--edfs,14px)}
-  .code :global(.cm-editor.cm-focused){outline:none}
+  .code :global(.cm-editor.cm-focused){outline:2px solid var(--accent);outline-offset:-2px}
   .code :global(.cm-editor),.code :global(.cm-gutters){background:var(--surface)!important}
   .code :global(.cm-activeLine),.code :global(.cm-activeLineGutter){background:var(--accent-soft)!important}
   .code :global(.cm-cursor){border-left-color:var(--accent)!important}
