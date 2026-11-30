@@ -118,7 +118,7 @@
         </select>
       </div>
 
-      <p class="count" role="status" data-testid="seats-count">{count} seat{count === 1 ? "" : "s"} ready{count > MAX_SEATS ? ` (at most ${MAX_SEATS})` : ""}.</p>
+      <p class="count" role="status" data-testid="seats-count">{count} seat{count === 1 ? "" : "s"} ready{count > MAX_SEATS ? ` (at most ${MAX_SEATS})` : ""}.{#if mode === "lines" && keyed.rows.length} Labels: {keyed.rows.slice(0, 6).map((r) => r.label).join(", ")}{keyed.rows.length > 6 ? ", …" : ""}{/if}</p>
       {#if showErrors && problems.length}
         <ul class="err" role="alert" data-testid="seats-problems">{#each problems.slice(0, 8) as p}<li>{p}</li>{/each}{#if problems.length > 8}<li>…and {problems.length - 8} more.</li>{/if}</ul>
       {/if}

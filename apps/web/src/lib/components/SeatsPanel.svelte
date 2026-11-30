@@ -203,9 +203,9 @@
   td.empty { text-align: center; color: var(--muted); padding: 18px 10px; }
   td.acts { white-space: nowrap; text-align: right; }
   td.acts button { padding: 3px 9px; font-size: 12px; margin-left: 4px; }
-  code { font-family: var(--mono); font-size: 12px; }
+  code { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
   .muted { color: var(--muted); }
-  .st { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); }
+  .st { white-space: nowrap; font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); }
   .st-active { border-color: var(--ok, #2e9e5b); }
   .st-revoked { color: var(--danger); border-color: var(--danger); }
   .st-expired { color: var(--muted); }
