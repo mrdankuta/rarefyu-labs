@@ -23,6 +23,7 @@
   import { getSettings } from "$lib/editor/settings";
   import EditorBar from "$lib/components/EditorBar.svelte";
   import { oneDark } from "@codemirror/theme-one-dark";
+  import { TerminalSession, type TermState } from "$lib/terminal";
   // xterm is client-only (CommonJS, needs DOM): dynamic-import inside onMount.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let XTerm: any = null;
@@ -762,7 +763,7 @@
   function bumpFont(delta: number) {
     fontSize = Math.min(30, Math.max(11, fontSize + delta));
     try { localStorage.setItem("rfy_font", String(fontSize)); } catch { /* storage blocked */ }
-    for (const o of Object.values(termObjs)) { o.term.options.fontSize = fontSize; try { o.fit.fit(); } catch {} }
+    for (const s of Object.values(termSessions)) s.setFontSize(fontSize);
   }
   // Is the coding agent usable in this workspace? (never exposes the key)
   let agent = $state<{ ready: boolean; model?: string | null; reason?: string } | null>(null);
@@ -772,22 +773,26 @@
       if (r.ok) agent = await r.json();
     } catch { /* chip simply stays hidden */ }
   }
-  let termState = $state<Record<string, "connecting" | "connected" | "disconnected">>({});
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let termObjs: Record<string, { term: any; ws: WebSocket; fit: any }> = {};
+  let termState = $state<Record<string, TermState>>({});
+  let termSessions: Record<string, TerminalSession> = {};
+  $effect(() => {
+    if (seatEnd) {
+      for (const s of Object.values(termSessions)) s.stopReconnect();
+    }
+  });
   function wsUrl(term: string) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     return `${proto}//${location.host}/ws/terminal?session=${id}&term=${encodeURIComponent(term)}`;
   }
   function refitTerms() {
-    for (const t of Object.values(termObjs)) {
-      try { t.fit.fit(); } catch { /* hidden tab: refit on show */ }
-    }
+    for (const s of Object.values(termSessions)) s.fit();
   }
   function reconnectTerm(name: string) {
-    const old = termObjs[name];
-    if (old) { try { old.ws.close(); } catch {} delete termObjs[name]; }
-    setTimeout(() => attachTerm(name, true), 0);
+    if (termSessions[name]) {
+      termSessions[name].reconnect();
+      return;
+    }
+    void attachTerm(name, true);
   }
   // The load-time attach and the drawer's attach can overlap while xterm is still being imported: without this
   // guard both pass the "not attached yet" check and two terminals (two websockets) end up stacked in one pane.
@@ -799,8 +804,11 @@
   }
   async function attachTermNow(name: string, force = false) {
     const el = termEls[name];
-    if (!el || (termObjs[name] && !force)) return;
-    if (termObjs[name] && force) delete termObjs[name];
+    if (!el) return;
+    if (termSessions[name]) {
+      if (force) termSessions[name].reconnect();
+      return;
+    }
     if (!XTerm) {
       const [{ Terminal }, { FitAddon }] = await Promise.all([
         import("@xterm/xterm"),
@@ -809,41 +817,32 @@
       XTerm = Terminal; FitAddonCls = FitAddon;
       await import("@xterm/xterm/css/xterm.css");
     }
-    const term = new XTerm({ fontFamily: '"Source Code Pro",ui-monospace,Menlo,monospace', fontSize, theme: { background: "#051a22", foreground: "#d5dce8", cursor: "#f7d602" } });
-    const fit = new FitAddonCls();
-    term.loadAddon(fit);
-    term.open(el);
-    fit.fit();
-    const ws = new WebSocket(wsUrl(name));
-    termState[name] = "connecting";
-    // The server's pty starts at 80x24: tell it the real size on connect and whenever the pane is refitted.
-    const sendSize = () => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows })); };
-    ws.onopen = () => { termState[name] = "connected"; sendSize(); };
-    term.onResize(sendSize);
-    // Lab-declared startup (cd workdir / run cmd) fires once, after the server confirms the shell is attached.
-    const runStartup = () => {
-      const tab = tabs.find((t) => t.id === name);
-      if (tab && !tab.params.started && (tab.params.cmd || tab.params.workdir)) {
-        const sh = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
-        const line = [tab.params.workdir ? `cd ${sh(String(tab.params.workdir))}` : "", tab.params.cmd ? String(tab.params.cmd) : ""].filter(Boolean).join(" && ");
-        ws.send(JSON.stringify({ data: `${line}\r` }));
-        tab.params.started = true;
-        persistLayout();
-      }
-    };
-    ws.onmessage = (e) => {
-      try {
-        const m = JSON.parse(e.data);
-        if (m.type === "ready") runStartup();
-        else if (m.type === "data") term.write(m.data);
-        else if (m.type === "error") term.writeln(`\r\n[relay: ${m.error}]`);
-      } catch { term.write(e.data); }
-    };
-    ws.onclose = () => { probeSeat(); termState[name] = "disconnected"; term.writeln("\r\n[disconnected — hit ⟳ reconnect]"); };
-    // Drop xterm's automatic device-attributes replies (ESC [ ? / > ... c): tmux queries them on
-    // attach, and when the reply races the prompt it would be echoed as junk like "0;276;0c".
-    term.onData((d: string) => { if (/^\x1b\[[?>][\d;]*c$/.test(d)) return; if (ws.readyState === 1) ws.send(JSON.stringify({ data: d })); });
-    termObjs[name] = { term, ws, fit };
+    // Re-check after async import in case the tab was closed or attached concurrently.
+    if (!termEls[name] || termSessions[name]) return;
+    const session = new TerminalSession({
+      url: () => wsUrl(name),
+      container: el,
+      createTerm: () => {
+        const term = new XTerm({ fontFamily: '"Source Code Pro",ui-monospace,Menlo,monospace', fontSize, theme: { background: "#051a22", foreground: "#d5dce8", cursor: "#f7d602" } });
+        const fit = new FitAddonCls();
+        term.loadAddon(fit);
+        return { term, fit };
+      },
+      onState: (s) => { termState[name] = s; },
+      onClose: () => { probeSeat(); },
+      onReady: (send) => {
+        const tab = tabs.find((t) => t.id === name);
+        if (tab && !tab.params.started && (tab.params.cmd || tab.params.workdir)) {
+          const sh = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+          const line = [tab.params.workdir ? `cd ${sh(String(tab.params.workdir))}` : "", tab.params.cmd ? String(tab.params.cmd) : ""].filter(Boolean).join(" && ");
+          send(JSON.stringify({ data: `${line}\r` }));
+          tab.params.started = true;
+          persistLayout();
+        }
+      },
+    });
+    termSessions[name] = session;
+    session.start();
   }
   function showRunTab(name: string) {
     runTab = name;
@@ -913,8 +912,8 @@
   function closeTab(tabId: string) {
     const idx = tabs.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
-    const o = termObjs[tabId];
-    if (o) { try { o.ws.close(); } catch {} o.term.dispose(); delete termObjs[tabId]; }
+    termSessions[tabId]?.dispose();
+    delete termSessions[tabId];
     delete termEls[tabId]; delete termState[tabId];
     tabs = tabs.filter((t) => t.id !== tabId);
     tabMenu = null; confirmCloseTab = false;
@@ -1214,7 +1213,8 @@
       window.removeEventListener("keydown", onGlobalKey);
     }
     view?.destroy();
-    for (const t of Object.values(termObjs)) { try { t.ws.close(); } catch {} t.term.dispose(); }
+    for (const s of Object.values(termSessions)) s.dispose();
+    termSessions = {};
   });
 </script>
 
@@ -1723,7 +1723,7 @@
   .termbar .tip{margin-left:auto}.termbar code{color:#a9b4c6}
   .termbar button{background:none;border:1px solid #1b4152;color:#a9b4c6;border-radius:6px;cursor:pointer;font-size:12px;padding:1px 8px}
   .termbar button.alert{border-color:var(--danger);color:var(--danger)}
-  .tstate.connected{color:#34d399}.tstate.disconnected{color:#f87171}.tstate.connecting{color:#fbbf24}
+  .tstate.connected{color:#34d399}.tstate.disconnected{color:#f87171}.tstate.connecting,.tstate.reconnecting{color:#fbbf24}
   .termwrap{flex:1;min-height:0;padding:4px 10px 10px}.termwrap :global(.xterm){height:100%}
   .right .urlbar{background:#0a232d;border-color:#12303d}.right .prev{color:#93a0b4;border-color:#1b4152}
   .agent{padding:14px;font-size:13px;overflow:auto;color:#d5dce8}

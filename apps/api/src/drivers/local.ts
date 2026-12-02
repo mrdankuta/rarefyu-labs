@@ -20,8 +20,9 @@ class Shell {
   ring = "";
   subs = new Set<(d: string) => void>();
   decoder = new TextDecoder();
+  exited = false;
 
-  constructor(public workspaceDir: string, home?: string) {
+  constructor(public workspaceDir: string, home?: string, onExit?: () => void) {
     // Real PTY (Bun terminal): job control, Ctrl-C/Z, full-screen tools.
     // stdout/stderr are merged on the pty. The gVisor driver does the same
     // via sandboxd exec with a tty.
@@ -33,6 +34,10 @@ class Shell {
         rows: 24,
         data: (_t: unknown, d: Uint8Array) => this.emit(this.decoder.decode(d, { stream: true })),
       },
+    });
+    void this.proc.exited.then(() => {
+      this.exited = true;
+      onExit?.();
     });
   }
 
@@ -183,10 +188,14 @@ export class LocalDriver implements ExecDriver {
   async openTerminal(sessionId: string, termId: string): Promise<TerminalHandle> {
     const key = `${sessionId}/${termId}`;
     let shell = this.shells.get(key);
-    if (!shell) {
+    if (!shell || shell.exited || shell.proc.exitCode !== null) {
+      if (shell) this.shells.delete(key);
       await this.mustExist(sessionId);
-      shell = new Shell(this.dir(sessionId), await this.homeIfInjected(sessionId));
-      this.shells.set(key, shell);
+      const next = new Shell(this.dir(sessionId), await this.homeIfInjected(sessionId), () => {
+        if (this.shells.get(key) === next) this.shells.delete(key);
+      });
+      this.shells.set(key, next);
+      shell = next;
     }
     const s = shell;
     return {
