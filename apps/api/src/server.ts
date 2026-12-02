@@ -8,7 +8,7 @@ import { routeByHost } from "./preview-origin";
 import { previewRequestAllowed, previewRequestHeadersOf } from "./preview-guard";
 import { trackConn } from "./conns";
 
-type Track = { wid: string; sid: string; untrack?: () => void };
+type Track = { wid: string; sid: string; untrack?: () => void; closed?: boolean };
 type Relay = Track & { target: string; authorization?: string; upstream?: WebSocket; queue: (string | ArrayBuffer | Uint8Array)[] };
 type WsData = ({ kind: "terminal"; session: string; term: string } & Track) | ({ kind: "preview" } & Relay) | ({ kind: "agent" } & Relay);
 
@@ -89,6 +89,8 @@ export function startServer(port: number, hostname: string = bindHost()) {
       return app.fetch(req, { peer: server.requestIP(req)?.address ?? "unknown" });
     },
     websocket: {
+      idleTimeout: 300,
+      sendPings: true,
       async open(ws: any) {
         const data = ws.data as WsData;
         // Revocation, expiry and "opened on another device" close this socket from outside (conns.ts).
@@ -116,6 +118,7 @@ export function startServer(port: number, hostname: string = bindHost()) {
         }
         try {
           const handle = await driver.openTerminal(session, term);
+          if (data.closed) return;
           (ws as { __off?: () => void }).__off = handle.onData((d) =>
             ws.send(JSON.stringify({ type: "data", data: d })),
           );
@@ -134,9 +137,13 @@ export function startServer(port: number, hostname: string = bindHost()) {
           return;
         }
         const handle = (ws as { __h?: { write: (d: string) => void; resize?: (c: number, r: number) => void } }).__h;
-        if (!handle) return;
         try {
           const parsed = JSON.parse(String(message));
+          if (parsed?.type === "ping") {
+            ws.send(JSON.stringify({ type: "pong" }));
+            return;
+          }
+          if (!handle) return;
           if (parsed?.type === "resize") {
             // Browser terminal size: clamp so a bad client cannot hand the pty a nonsense geometry.
             const cols = Math.round(Number(parsed.cols)), rows = Math.round(Number(parsed.rows));
@@ -146,11 +153,13 @@ export function startServer(port: number, hostname: string = bindHost()) {
           if (typeof parsed.data === "string") handle.write(parsed.data);
           else if (typeof parsed === "string") handle.write(parsed);
         } catch {
+          if (!handle) return;
           handle.write(typeof message === "string" ? message : "");
         }
       },
       close(ws: any) {
         const data = ws.data as WsData;
+        data.closed = true;
         data.untrack?.();
         if (data.kind === "preview" || data.kind === "agent") {
           try { data.upstream?.close(); } catch { /* gone */ }

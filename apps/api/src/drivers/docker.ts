@@ -39,7 +39,8 @@ class Attach {
   ring = "";
   subs = new Set<(d: string) => void>();
   decoder = new TextDecoder();
-  constructor(argv: string[]) {
+  exited = false;
+  constructor(argv: string[], onExit?: () => void) {
     this.proc = Bun.spawn(argv, {
       env: { ...process.env, TERM: "xterm-256color" },
       terminal: {
@@ -47,6 +48,10 @@ class Attach {
         rows: 24,
         data: (_t: unknown, d: Uint8Array) => this.emit(this.decoder.decode(d, { stream: true })),
       },
+    });
+    void this.proc.exited.then(() => {
+      this.exited = true;
+      onExit?.();
     });
   }
   private emit(text: string) {
@@ -237,13 +242,17 @@ export class DockerDriver implements ExecDriver {
   async openTerminal(sessionId: string, termId: string): Promise<TerminalHandle> {
     const key = `${sessionId}/${termId}`;
     let a = this.attaches.get(key);
-    if (!a) {
+    if (!a || a.exited || a.proc.exitCode !== null) {
+      if (a) this.attaches.delete(key);
       await this.ensureRunning(sessionId);
-      a = new Attach([
+      const attach = new Attach([
         this.bin, "exec", "-it", "-w", WORKSPACE, this.cname(sessionId),
         "tmux", "new-session", "-A", "-s", this.tmuxName(termId), ";", "set-option", "status", "off", ";", "set-option", "-s", "escape-time", "0",
-      ]);
-      this.attaches.set(key, a);
+      ], () => {
+        if (this.attaches.get(key) === attach) this.attaches.delete(key);
+      });
+      this.attaches.set(key, attach);
+      a = attach;
     }
     const s = a;
     return {
