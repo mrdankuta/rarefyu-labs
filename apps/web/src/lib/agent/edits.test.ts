@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { buildCards, changedSince, editPathsOf, isOutside, lastAssistantIds, normPath, totals, turnsOf, type ChangeInfo, type Resolution } from "./edits";
-import { applyEvent, newChatState, stateFromMessages, type UiMessage } from "./events";
+import { buildCards, changedSince, editPathsOf, isOutside, lastAssistantIds, normalizeCwd, normPath, totals, turnsOf, type ChangeInfo, type Resolution } from "./edits";
+import { applyEvent, newChatState, stateFromMessages, toolLabel, type UiMessage } from "./events";
 
 const tool = (id: string, paths: string[], status: "done" | "error" | "running" = "done"): any => ({ type: "tool", id, name: "edit", status, label: "x", paths });
 const user = (id: string): UiMessage => ({ kind: "user", id, text: id });
@@ -71,6 +71,26 @@ describe("normPath with a root", () => {
   test("no root: old behaviour (leading slash stripped)", () => {
     expect(normPath("/tmp/x/index.html")).toBe("tmp/x/index.html");
     expect(normPath("/tmp/x/index.html", null)).toBe("tmp/x/index.html");
+  });
+  test("cwd-aware normalization for relative paths and tool labels", () => {
+    expect(normalizeCwd("./apps/web/")).toBe("apps/web");
+    expect(normalizeCwd("../etc")).toBe("");
+    expect(normalizeCwd("/etc")).toBe("");
+
+    expect(normPath("src/App.svelte", root, "apps/web")).toBe("apps/web/src/App.svelte");
+    expect(normPath("../api/src/app.ts", root, "apps/web")).toBe("apps/api/src/app.ts");
+    expect(editPathsOf("edit", { path: "src/App.svelte" }, root, "apps/web")).toEqual(["apps/web/src/App.svelte"]);
+    expect(editPathsOf("edit", { path: "../../inside.txt" }, root, "apps/web")).toEqual(["inside.txt"]);
+    expect(editPathsOf("edit", { path: "../../../etc/passwd" }, root, "apps/web")).toEqual([]);
+
+    expect(toolLabel("edit", { path: `${root}/apps/web/src/App.svelte` }, root, "apps/web")).toBe("Editing src/App.svelte");
+    expect(toolLabel("read", { path: `${root}/apps/api/src/app.ts` }, root, "apps/web")).toBe("Reading apps/api/src/app.ts");
+    expect(toolLabel("read", { path: `${root}/apps/web` }, root, "apps/web")).toBe("Reading .");
+
+    const st = newChatState([root], "apps/web");
+    applyEvent(st, { type: "session.tool.input.started", data: { assistantMessageID: "a1", id: "t1", name: "edit" } });
+    applyEvent(st, { type: "session.tool.called", data: { assistantMessageID: "a1", id: "t1", input: { path: `${root}/apps/web/index.ts` } } });
+    expect((st.messages[0] as any).parts[0].label).toBe("Editing index.ts");
   });
 });
 

@@ -114,6 +114,10 @@ export class LocalDriver implements ExecDriver {
     return `${this.storageRoot(sessionId)}/workspace`;
   }
 
+  workspaceDir(sessionId: string): string {
+    return this.dir(sessionId);
+  }
+
   /** Per-session HOME, used only once credentials were injected (dev stand-in: no isolation). */
   private home(sessionId: string) {
     return `${this.storageRoot(sessionId)}/home`;

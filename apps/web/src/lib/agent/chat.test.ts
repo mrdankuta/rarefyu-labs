@@ -374,4 +374,39 @@ describe("ChatController conversation history (#86)", () => {
     expect(ctl.sessions.map((s) => s.id)).not.toContain("ses_bg");
     ctl.dispose();
   });
+
+  test("setCwd updates directory, refreshes vcs badge, and re-normalizes tool paths", async () => {
+    let dir = "";
+    const dirsSeen: string[] = [];
+    const mock = makeMockClient({
+      location: async () => ["/workspace"],
+      vcs: async () => (dir === "subapp" ? { branch: "feature-sub", worktree: "/workspace/subapp" } : { branch: "main" }),
+      setDirectory: (d: string) => { dir = d; dirsSeen.push(d); },
+      getDirectory: () => dir,
+      createSession: async () => ({ id: "ses_cwd", time: { created: 1000, updated: 1000 } }),
+      sendPrompt: async () => "u_1",
+      listMessages: async () => [
+        { type: "user", id: "u_1", text: "edit" },
+        { type: "assistant", id: "a_1", content: [{ type: "tool", id: "t_1", name: "edit", state: { status: "completed", input: { path: "/workspace/subapp/index.ts" } } }] },
+      ],
+    } as any);
+
+    const ctl = new ChatController("w-cwd", mock.client, { reconcileMs: 5000 });
+    await ctl.start();
+    expect(ctl.cwd).toBe("");
+    expect(ctl.vcs).toEqual({ branch: "main" });
+
+    await ctl.send("edit");
+    await ctl.setCwd("./subapp/");
+    expect(ctl.cwd).toBe("subapp");
+    expect(ctl.chat.cwd).toBe("subapp");
+    expect(dirsSeen).toContain("subapp");
+    expect(ctl.vcs).toEqual({ branch: "feature-sub", worktree: "/workspace/subapp" });
+
+    // Wait a microtask for void this.resync() to finish
+    await new Promise((r) => setTimeout(r, 10));
+    const asst = ctl.chat.messages.find((m) => m.kind === "assistant") as any;
+    expect(asst?.parts?.[0]?.label).toBe("Editing index.ts");
+    ctl.dispose();
+  });
 });

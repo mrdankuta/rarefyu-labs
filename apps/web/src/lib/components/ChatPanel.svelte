@@ -11,7 +11,7 @@
   import QuestionCard from "./QuestionCard.svelte";
   import { formatRelativeTime, sessionDisplayTitle } from "$lib/agent/sessions";
 
-  let { ctl }: { ctl: ChatController } = $props();
+  let { ctl, dirs = [] }: { ctl: ChatController; dirs?: string[] } = $props();
   let draft = $state("");
   let list: HTMLDivElement | undefined = $state();
   let stick = true; // follow the stream unless the student scrolled up
@@ -53,6 +53,14 @@
         : `Git branch: ${ctl.vcs.branch}`
       : "",
   );
+  const dirOptions = $derived.by(() => {
+    const set = new Set<string>([""]);
+    for (const d of dirs) if (d) set.add(d);
+    if (ctl.cwd) set.add(ctl.cwd);
+    const rest = [...set].filter(Boolean).sort((a, b) => a.localeCompare(b));
+    return ["", ...rest];
+  });
+  const cwdTitle = $derived(ctl.cwd ? `Context directory: ${ctl.cwd}` : "Context directory: workspace root (/)");
 
   function onScroll() {
     if (!list) return;
@@ -143,6 +151,23 @@
     {#if activeTitle}
       <span class="cur-title" title={activeTitle}>{activeTitle}</span>
     {/if}
+    <span class="cwd" title={cwdTitle}>
+      <svg class="cwd-ic" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+        <path fill="currentColor" d="M1.75 2.5A1.75 1.75 0 0 0 0 4.25v7.5C0 12.716.784 13.5 1.75 13.5h12.5A1.75 1.75 0 0 0 16 11.75v-5.5A1.75 1.75 0 0 0 14.25 4.5H7.81a.25.25 0 0 1-.19-.088L6.31 2.885A1.75 1.75 0 0 0 4.98 2.25H1.75Z"/>
+      </svg>
+      <select
+        class="cwd-select"
+        data-testid="cwd-select"
+        aria-label="Context directory"
+        value={ctl.cwd}
+        disabled={!ready || busy}
+        onchange={(e) => void ctl.setCwd(e.currentTarget.value)}
+      >
+        {#each dirOptions as d (d)}
+          <option value={d}>{d ? d : "/"}</option>
+        {/each}
+      </select>
+    </span>
     {#if ctl.vcs}
       <span class="vcs" data-testid="git-badge" title={vcsTitle}>
         <svg class="vcs-ic" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
@@ -343,9 +368,14 @@
 
 <style>
   .chat{display:flex;flex-direction:column;min-height:0;height:100%;font-size:13.5px;line-height:1.5;color:var(--text)}
-  .top{display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);flex:none;min-width:0}
+  .top{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);flex:none;min-width:0}
   .ttl{font:600 12px var(--display);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);flex:none}
   .cur-title{font-size:12px;color:var(--text);opacity:.85;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:180px}
+  .cwd{display:inline-flex;align-items:center;gap:4px;max-width:190px;padding:2px 6px;border-radius:999px;border:1px solid var(--border);background:var(--surface2);color:var(--text);min-width:0}
+  .cwd-ic{flex:none;color:var(--muted)}
+  .cwd-select{border:0;background:transparent;color:inherit;font:500 11px var(--mono);min-width:0;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;padding:0}
+  .cwd-select:focus-visible{outline:2px solid var(--ring);outline-offset:1px;border-radius:4px}
+  .cwd-select:disabled{opacity:.55;cursor:not-allowed}
   .vcs{display:inline-flex;align-items:center;gap:4px;max-width:160px;padding:2px 7px;border-radius:999px;border:1px solid var(--border);background:var(--surface2);font:500 11px var(--mono);color:var(--text);min-width:0}
   .vcs-ic{flex:none;color:var(--muted)}
   .vcs-branch{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

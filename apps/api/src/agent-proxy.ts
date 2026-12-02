@@ -21,6 +21,7 @@ import { Hono } from "hono";
 import type { AgentServers, AgentTarget } from "./agent-server";
 import { createSseRedactor, redactJsonText } from "./agent-redact";
 import { trackConn } from "./conns";
+import { resolveInside } from "./drivers/paths";
 
 export type Access = "ok" | "denied" | "missing" | "paused" | "unavailable";
 
@@ -34,6 +35,8 @@ export interface AgentRouteDeps {
   testHooks?: boolean;
   /** Interval for SSE `: keepalive\n\n` comments when upstream is silent (default 25000ms). */
   keepaliveMs?: number;
+  /** Workspace root path for clamping `?directory=` and `x-opencode-directory` (fail-closed when omitted). */
+  workspaceRoot?: (id: string) => string | Promise<string>;
 }
 
 const HOP = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"];
@@ -63,14 +66,65 @@ export function upstreamPath(id: string, pathname: string): string | null {
   return rest;
 }
 
+/**
+ * Clamp a requested OpenCode context directory strictly inside `workspaceRoot`.
+ * Accepts either a relative path (e.g. "src/app") or an absolute path inside `workspaceRoot`.
+ * Rejects traversal, backslashes, encoded separators/dots, control chars, or external paths.
+ */
+export function clampAgentDirectory(workspaceRoot: string, raw: string): string | null {
+  if (typeof workspaceRoot !== "string" || typeof raw !== "string") return null;
+  const root = workspaceRoot.trim().replace(/\/+$/, "");
+  if (!root.startsWith("/") || root === "/") return null;
+  if (/[\u0000-\u001f\u007f\\]/.test(raw) || /%(2f|5c|00|2e)/i.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === ".") return root;
+  if (trimmed.startsWith("/")) {
+    const c = trimmed.replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+    if (c.split("/").some((s) => s === ".." || s === ".")) return null;
+    if (c !== root && !c.startsWith(`${root}/`)) return null;
+    return c;
+  }
+  if (trimmed.split("/").some((s) => s === "..")) return null;
+  try {
+    return resolveInside(root, trimmed);
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeAgentDirectory(
+  url: URL,
+  headers: Headers,
+  workspaceRoot?: string,
+): { ok: true; search: string; directory?: string } | { ok: false; error: string } {
+  const qVals = url.searchParams.getAll("directory");
+  const hVal = headers.get("x-opencode-directory");
+  if (qVals.length > 1) return { ok: false, error: "multiple directory parameters are not allowed" };
+  if (qVals.length === 0 && hVal === null) return { ok: true, search: url.search };
+  if (!workspaceRoot) return { ok: false, error: "context directory is not available for this workspace" };
+  const qClamped = qVals.length === 1 ? clampAgentDirectory(workspaceRoot, qVals[0]!) : null;
+  if (qVals.length === 1 && qClamped === null) return { ok: false, error: "invalid context directory" };
+  const hClamped = hVal !== null ? clampAgentDirectory(workspaceRoot, hVal) : null;
+  if (hVal !== null && hClamped === null) return { ok: false, error: "invalid context directory" };
+  if (qClamped !== null && hClamped !== null && qClamped !== hClamped) {
+    return { ok: false, error: "conflicting context directory" };
+  }
+  const clamped = (qClamped ?? hClamped)!;
+  const params = new URLSearchParams(url.searchParams);
+  params.set("directory", clamped);
+  return { ok: true, search: `?${params.toString()}`, directory: clamped };
+}
+
 /** Headers for the upstream request: client credentials dropped, server credentials injected. */
-export function upstreamHeaders(incoming: Headers, t: AgentTarget): Headers {
+export function upstreamHeaders(incoming: Headers, t: AgentTarget, directory?: string): Headers {
   const h = new Headers(incoming);
   for (const k of HOP) h.delete(k);
   h.delete("authorization");
   h.delete("cookie");
+  h.delete("x-opencode-directory");
   h.set("authorization", t.authorization);
   h.set("accept-encoding", "identity"); // relay bytes untouched (SSE frames must not be re-chunked by a decompressor)
+  if (directory) h.set("x-opencode-directory", directory);
   return h;
 }
 
@@ -188,6 +242,9 @@ export function agentRoutes(deps: AgentRouteDeps) {
     const url = new URL(c.req.url);
     const path = upstreamPath(id, url.pathname);
     if (path === null) return c.json({ error: "not found" }, 404);
+    const root = deps.workspaceRoot ? await deps.workspaceRoot(id) : undefined;
+    const dirCheck = sanitizeAgentDirectory(url, c.req.raw.headers, root);
+    if (!dirCheck.ok) return c.json({ error: dirCheck.error }, 400);
     const t = await deps.servers.target(id);
     if (!t) return c.json({ error: "agent server is not running", state: "stopped" }, 503);
     const method = c.req.method;
@@ -198,7 +255,7 @@ export function agentRoutes(deps: AgentRouteDeps) {
     ctl.signal.addEventListener("abort", untrack);
     const init: RequestInit & { duplex?: string } = {
       method,
-      headers: upstreamHeaders(c.req.raw.headers, t),
+      headers: upstreamHeaders(c.req.raw.headers, t, dirCheck.directory),
       redirect: "manual",
       signal: ctl.signal,
     };
@@ -207,7 +264,7 @@ export function agentRoutes(deps: AgentRouteDeps) {
       init.duplex = "half";
     }
     try {
-      const res = await stream(await fetch(`${t.origin}${path}${url.search}`, init), { onClose: untrack, keepaliveMs: deps.keepaliveMs });
+      const res = await stream(await fetch(`${t.origin}${path}${dirCheck.search}`, init), { onClose: untrack, keepaliveMs: deps.keepaliveMs });
       // Only streams stay open past this handler; everything else is done now.
       if (!(res.headers.get("content-type") ?? "").includes("text/event-stream")) untrack();
       return res;

@@ -148,6 +148,8 @@ export interface ExecDriver {
   wake(sessionId: string): Promise<void>;
   /** Where a TCP port inside the workspace can be reached from the API (preview proxy). */
   address(sessionId: string, port: number): Promise<WorkspaceAddress>;
+  /** Workspace root path inside the execution environment (host path for local, WORKSPACE for Docker). */
+  workspaceDir?(sessionId: string): string;
   /**
    * Start the headless OpenCode server (`opencode serve`) for a workspace: same
    * user and working directory as the terminal agent, same HOME (so the same

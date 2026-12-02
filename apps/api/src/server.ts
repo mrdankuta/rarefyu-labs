@@ -1,5 +1,5 @@
 import { agentAccess, agentServers, app, workspaceGate } from "./app";
-import { upstreamPath } from "./agent-proxy";
+import { sanitizeAgentDirectory, upstreamPath } from "./agent-proxy";
 import { driver } from "./drivers";
 import { BAD_ORIGIN, requestOriginAllowed } from "./origin";
 import { resolvePreviewTarget } from "./preview-proxy";
@@ -9,7 +9,7 @@ import { previewRequestAllowed, previewRequestHeadersOf } from "./preview-guard"
 import { trackConn } from "./conns";
 
 type Track = { wid: string; sid: string; untrack?: () => void; closed?: boolean };
-type Relay = Track & { target: string; authorization?: string; upstream?: WebSocket; queue: (string | ArrayBuffer | Uint8Array)[] };
+type Relay = Track & { target: string; authorization?: string; directory?: string; upstream?: WebSocket; queue: (string | ArrayBuffer | Uint8Array)[] };
 type WsData = ({ kind: "terminal"; session: string; term: string } & Track) | ({ kind: "preview" } & Relay) | ({ kind: "agent" } & Relay);
 
 /**
@@ -54,10 +54,12 @@ export function startServer(port: number, hostname: string = bindHost()) {
           return new Response(a === "missing" ? "playground not found" : a === "denied" ? "not your workspace" : "workspace unavailable", { status });
         }
         const path = upstreamPath(id, url.pathname);
-        const t = await agentServers.target(id);
         if (path === null) return new Response("not found", { status: 404 });
+        const dirCheck = sanitizeAgentDirectory(url, req.headers, driver.workspaceDir?.(id));
+        if (!dirCheck.ok) return new Response(dirCheck.error, { status: 400 });
+        const t = await agentServers.target(id);
         if (!t) return new Response("agent server is not running", { status: 503 });
-        const data: WsData = { kind: "agent", target: `ws://${t.host}:${t.port}${path}${url.search}`, authorization: t.authorization, queue: [], wid: id, sid: sidOf(req.headers) };
+        const data: WsData = { kind: "agent", target: `ws://${t.host}:${t.port}${path}${dirCheck.search}`, authorization: t.authorization, directory: dirCheck.directory, queue: [], wid: id, sid: sidOf(req.headers) };
         if (server.upgrade(req, { data })) return undefined as unknown as Response;
         return new Response("websocket upgrade failed", { status: 426 });
       }
@@ -96,8 +98,11 @@ export function startServer(port: number, hostname: string = bindHost()) {
         // Revocation, expiry and "opened on another device" close this socket from outside (conns.ts).
         data.untrack = trackConn(data.wid, () => ws.close(4403, "seat ended or moved"), data.sid);
         if (data.kind === "preview" || data.kind === "agent") {
-          const up = data.authorization
-            ? new WebSocket(data.target, { headers: { authorization: data.authorization } } as any)
+          const wsHeaders: Record<string, string> = {};
+          if (data.authorization) wsHeaders.authorization = data.authorization;
+          if (data.directory) wsHeaders["x-opencode-directory"] = data.directory;
+          const up = Object.keys(wsHeaders).length
+            ? new WebSocket(data.target, { headers: wsHeaders } as any)
             : new WebSocket(data.target);
           up.binaryType = "arraybuffer";
           data.upstream = up;

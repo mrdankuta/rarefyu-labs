@@ -1291,7 +1291,7 @@ app.get("/api/playgrounds/:id/agent/audit", (c) => {
 });
 
 // --- Agent server (issue #50): start/status + authenticated reverse proxy (see agent-proxy.ts) ---
-app.route("/", agentRoutes({ servers: agentServers, access: agentAccess, keyed: (id) => !!getPlayground(id)?.seatId, testHooks: testHooksEnabled() }));
+app.route("/", agentRoutes({ servers: agentServers, access: agentAccess, keyed: (id) => !!getPlayground(id)?.seatId, testHooks: testHooksEnabled(), workspaceRoot: (id) => driver.workspaceDir!(id) }));
 
 // --- Isolated grading (issue #10): submit → grade in fresh env, immutable ---
 app.post("/api/playgrounds/:id/grade", async (c) => {
