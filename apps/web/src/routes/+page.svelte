@@ -9,7 +9,7 @@
   let starting = $state<string | null>(null); // "playground" or a lesson slug while launching
   let error = $state("");
   let existingId = $state<string | null>(null);
-  let current = $state<{ id: string; track?: string } | null>(null);
+  let current = $state<{ id: string; track?: string; status?: string } | null>(null);
   let lessons = $state<Lesson[]>([]);
   let lessonsError = $state("");
   let classCode = $state("");
@@ -85,7 +85,7 @@
         <p class="lead">Type the code from your organizer. Your editor, terminal and coding agents open in this tab, already set up.</p>
         {#if current}
           <div class="resume-bar">
-            <span>Your workspace is still running.</span>
+            <span>{current.status === "sleeping" ? "Your workspace is paused — your files are saved." : "Your workspace is still running."}</span>
             <a class="btn" href="/lab/{current.id}">↻ Resume</a>
           </div>
         {/if}
@@ -107,7 +107,7 @@
         <h1>A shell, an editor and an agent. One URL.</h1>
         <p class="lead">Every visit gets its own sandboxed workspace in seconds. Nothing to install.</p>
         {#if current}
-          <div class="resume-bar"><span>You have a live {current.track ? "lesson" : "playground"}.</span><a class="btn" href="/lab/{current.id}">↻ Resume</a></div>
+          <div class="resume-bar"><span>{current.status === "sleeping" ? `You have a paused ${current.track ? "lesson" : "playground"}.` : `You have a live ${current.track ? "lesson" : "playground"}.`}</span><a class="btn" href="/lab/{current.id}">↻ Resume</a></div>
         {/if}
         {#if error}<p class="err" role="alert">{error}{#if existingId} <a href="/lab/{existingId}">Resume it →</a>{/if}</p>{/if}
         <section aria-labelledby="pg-h">

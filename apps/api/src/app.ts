@@ -10,8 +10,10 @@ import {
   getAllPlaygroundIds,
   getPlayground,
   heartbeat,
+  hibernatePlayground,
   identityKey,
   liveSessionForSeat,
+  liveSessionForSid,
   retimeSeatWorkspace,
   rotateSeatOwner,
   CAPACITY_RETRY_SEC,
@@ -315,7 +317,21 @@ app.use("/api/playgrounds/:id/*", authz);
 function publicRec(rec: Record<string, unknown>) {
   const { ownerKey: _dropped, seatId: _seat, movedSids: _moved, gen: _gen, keyStale: _stale, ...pub } = rec;
   const disk = diskView(String(pub.id));
-  return disk ? { ...pub, disk } : pub;
+  return { ...pub, isSeat: Boolean(_seat), ...(disk ? { disk } : {}) };
+}
+
+/** Wake a sleeping workspace (container + seat key refresh if stale) on activity or seat reclaim. */
+async function wakeIfSleeping(rec: PlaygroundRecord): Promise<void> {
+  heartbeat(rec.id);
+  if (takeWoke(rec.id)) {
+    await driver.wake(rec.id).catch(() => {});
+    auditEvent("student", "wake", rec.id);
+    if (rec.keyStale && rec.seatId) {
+      // The key was rotated while this workspace slept: put the current one in before the student's next agent call.
+      const seat = await getSeat(rec.seatId).catch(() => undefined);
+      if (seat && !seat.revokedAt) await applySeatKeyToWorkspace(driver, rec, seat, (id) => agentServers.forget(id));
+    }
+  }
 }
 app.post("/api/playgrounds", async (c) => {
   const requestedAt = Date.now(); // boot latency (admin overview) runs from here to ready
@@ -378,6 +394,9 @@ app.post("/api/playgrounds", async (c) => {
     seat = redeemed.seat;
     const live = liveSessionForSeat(seat.id);
     if (live) {
+      if (live.status === "sleeping" && isCreationPaused()) {
+        return c.json({ error: "workspaces are paused right now", code: "paused" }, 503);
+      }
       // Reclaim. The same browser (it already holds this workspace's cookie: a second tab) just resumes. Any other
       // browser or device takes the seat over: a fresh session id replaces the old one, so the previous device's
       // cookie, sockets and preview links stop working. Same workspace, same files.
@@ -388,6 +407,7 @@ app.post("/api/playgrounds", async (c) => {
         dropConns(live.id, sid);
         auditEvent("student", "seat-rotate", live.id, `seat=${seat.id}`);
       }
+      await wakeIfSleeping(live);
       issueSidCookie(c, sid);
       return c.json({ ...publicRec(live as unknown as Record<string, unknown>), resumed: true }, 200);
     }
@@ -484,11 +504,18 @@ app.post("/api/playgrounds", async (c) => {
   return c.json(publicRec(rec as unknown as Record<string, unknown>), 201);
 });
 
-// Reattach: the caller's own live workspace, if any (landing page offers "resume").
+// Reattach: the caller's own live (active or sleeping) workspace, if any (landing page offers "resume").
 app.get("/api/workspaces/current", async (c) => {
   const who = await callerOf(c);
-  const rec = liveSessionFor(who.ownerKey);
+  const rec = liveSessionFor(who.ownerKey) ?? (who.cookie ? liveSessionForSid(who.cookie) : undefined);
   if (!rec) return c.json({ error: "no live workspace" }, 404);
+  if (rec.seatId) {
+    try {
+      if ((await seatState(rec.seatId)) !== "active") return c.json({ error: "no live workspace" }, 404);
+    } catch {
+      /* seat backend unreachable: let the workspace gate decide on open */
+    }
+  }
   return c.json(publicRec(rec as unknown as Record<string, unknown>));
 });
 
@@ -518,17 +545,9 @@ app.get("/api/playgrounds/:id/agent-status", async (c) => {
 });
 
 app.post("/api/playgrounds/:id/heartbeat", async (c) => {
-  const rec = heartbeat(c.req.param("id"));
+  const rec = getPlayground(c.req.param("id"));
   if (!rec) return c.json({ error: "playground not found" }, 404);
-  if (takeWoke(rec.id)) {
-    await driver.wake(rec.id).catch(() => {});
-    auditEvent("student", "wake", rec.id);
-    if (rec.keyStale && rec.seatId) {
-      // The key was rotated while this workspace slept: put the current one in before the student's next agent call.
-      const seat = await getSeat(rec.seatId).catch(() => undefined);
-      if (seat && !seat.revokedAt) await applySeatKeyToWorkspace(driver, rec, seat, (id) => agentServers.forget(id));
-    }
-  }
+  await wakeIfSleeping(rec);
   noteHeartbeat(c.req.param("id"));
   return c.json(publicRec(rec as unknown as Record<string, unknown>));
 });
@@ -551,11 +570,27 @@ app.get("/api/playgrounds/:id/snapshot", (c) => {
   });
 });
 
+// Safe Leave / Hibernate: pauses the container while preserving the home volume and all learner files.
+app.post("/api/playgrounds/:id/hibernate", async (c) => {
+  const id = c.req.param("id");
+  const rec = getPlayground(id);
+  if (!rec || rec.status === "destroyed") return c.json({ error: "playground not found" }, 404);
+  dropConns(id);
+  agentServers.forget(id);
+  hibernatePlayground(id);
+  await driver.hibernate(id).catch(() => {});
+  auditEvent("student", "hibernate", id, "manual");
+  return c.json({ ok: true, ...publicRec(rec as unknown as Record<string, unknown>) });
+});
+
 app.delete("/api/playgrounds/:id", async (c) => {
-  const ok = destroyPlayground(c.req.param("id"));
+  const id = c.req.param("id");
+  const ok = destroyPlayground(id);
   if (!ok) return c.json({ error: "playground not found" }, 404);
-  await retireWorkspace(c.req.param("id"));
-  auditEvent("student", "stop", c.req.param("id"));
+  dropConns(id);
+  agentServers.forget(id);
+  await retireWorkspace(id);
+  auditEvent("student", "stop", id);
   return c.json({ ok: true });
 });
 

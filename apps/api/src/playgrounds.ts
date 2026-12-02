@@ -73,7 +73,16 @@ export function identityKey(ip: string, cookieKey: string): string {
 
 export function liveSessionFor(ownerKey: string): PlaygroundRecord | undefined {
   for (const p of playgrounds.values()) {
-    if (p.ownerKey === ownerKey && (p.status === "creating" || p.status === "active")) return p;
+    if (p.ownerKey === ownerKey && p.status !== "destroyed" && !p.lostReason) return p;
+  }
+  return undefined;
+}
+
+/** A seat workspace owned by this session cookie (seat workspaces use `seat:<seatId>::<sid>` as ownerKey). */
+export function liveSessionForSid(sid: string): PlaygroundRecord | undefined {
+  if (!sid) return undefined;
+  for (const p of playgrounds.values()) {
+    if (p.seatId && p.status !== "destroyed" && !p.lostReason && cookieOfKey(p.ownerKey) === sid) return p;
   }
   return undefined;
 }
@@ -228,6 +237,16 @@ export function heartbeat(id: string, now?: number): PlaygroundRecord | undefine
   if (rec.status === "sleeping") {
     rec.status = "active"; // wake on activity
     wokeIds.add(id);
+  }
+  return rec;
+}
+
+/** Transition an active/creating workspace to sleeping without touching its files or snapshot. */
+export function hibernatePlayground(id: string): PlaygroundRecord | undefined {
+  const rec = playgrounds.get(id);
+  if (!rec || rec.status === "destroyed") return rec;
+  if (rec.status === "active" || rec.status === "creating") {
+    rec.status = "sleeping";
   }
   return rec;
 }

@@ -80,3 +80,52 @@ test("a revoked seat shows the instructor message at once", async ({ page, reque
   await expect(page.getByTestId("seat-ended")).toHaveAttribute("data-reason", "seat_revoked");
   await expect(page.getByTestId("seat-ended")).toContainText("ended by your instructor");
 });
+
+test("Leave / Hibernate preserves seat files on resume, while explicit delete requires DELETE confirmation and removes them", async ({ page, request }) => {
+  const seat = await newSeat(request, "hibernate-flow");
+  const id = await openWithCode(page, seat.code);
+
+  // Header shows Leave / Hibernate instead of destructive Stop
+  const exitBtn = page.getByTestId("workspace-exit-btn");
+  await expect(exitBtn).toBeVisible();
+  await expect(exitBtn).toContainText("Leave / Hibernate");
+  await expect(page.locator("header").getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+
+  // Save a learner file
+  const put = await page.request.put(`${base}/api/playgrounds/${id}/files/content`, {
+    data: { path: "saved-note.txt", content: "persisted across hibernate" },
+  });
+  expect(put.ok()).toBe(true);
+
+  // Hibernate & leave returns to / with paused resume bar
+  await exitBtn.click();
+  await expect(page.getByTestId("workspace-exit-menu")).toBeVisible();
+  await page.getByTestId("action-hibernate").click();
+  await page.waitForURL(`${base}/`);
+  await expect(page.getByText("Your workspace is paused — your files are saved.")).toBeVisible();
+
+  // Re-entering the same seat code resumes the workspace with files intact
+  expect(await openWithCode(page, seat.code)).toBe(id);
+  const fileAfterResume = await page.request.get(`${base}/api/playgrounds/${id}/files/content?path=saved-note.txt`);
+  expect(fileAfterResume.ok()).toBe(true);
+  expect((await fileAfterResume.json()).content).toBe("persisted across hibernate");
+
+  // Explicit delete requires typing DELETE and removes the workspace + files
+  await page.getByTestId("workspace-exit-btn").click();
+  await page.getByTestId("action-delete-open").click();
+  const dialog = page.getByTestId("delete-workspace-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("permanently deletes");
+  const confirmBtn = page.getByTestId("delete-confirm-btn");
+  await expect(confirmBtn).toBeDisabled();
+  await page.getByTestId("delete-confirm-input").fill("DELETE");
+  await expect(confirmBtn).toBeEnabled();
+  await confirmBtn.click();
+  await page.waitForURL(`${base}/`);
+
+  // Re-entering the seat code now starts a fresh workspace without the deleted file
+  const freshId = await openWithCode(page, seat.code);
+  expect(freshId).not.toBe(id);
+  const oldFile = await page.request.get(`${base}/api/playgrounds/${freshId}/files/content?path=saved-note.txt`);
+  expect(oldFile.status()).toBe(404);
+});
