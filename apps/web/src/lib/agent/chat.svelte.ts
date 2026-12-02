@@ -346,6 +346,7 @@ export class ChatController {
   private vcsLoad: Promise<void> | null = null;
   /** Refresh the workspace's active git branch/worktree via `GET /api/vcs`. Best-effort; never throws. */
   refreshVcs(): Promise<void> {
+    if (typeof this.client.vcs !== "function") return Promise.resolve();
     return (this.vcsLoad ??= (async () => {
       const v = await Promise.race([this.client.vcs(), new Promise<null>((res) => setTimeout(() => res(null), 4000))]).catch(() => null);
       this.vcs = v;
