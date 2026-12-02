@@ -10,9 +10,24 @@
   import PermissionCard from "./PermissionCard.svelte";
   import QuestionCard from "./QuestionCard.svelte";
   import { formatRelativeTime, sessionDisplayTitle } from "$lib/agent/sessions";
+  import {
+    DEFAULT_COMMANDS,
+    applyCommandSelection,
+    applyMentionSelection,
+    detectComposerTrigger,
+    filterCommands,
+    filterMentions,
+    type MentionItem,
+    type PaletteCommand,
+    type WorkspaceEntry,
+  } from "$lib/agent/composer";
 
-  let { ctl, dirs = [] }: { ctl: ChatController; dirs?: string[] } = $props();
+  let { ctl, dirs = [], entries = [] }: { ctl: ChatController; dirs?: string[]; entries?: WorkspaceEntry[] } = $props();
   let draft = $state("");
+  let cursor = $state(0);
+  let dismissed = $state<{ start: number; kind: "mention" | "slash" } | null>(null);
+  let activeIndex = $state(0);
+  let popoverEl: HTMLDivElement | undefined = $state();
   let editingId = $state<string | null>(null);
   let editDraft = $state("");
   let editSubmitting = $state<"rewind" | "fork" | null>(null);
@@ -81,13 +96,140 @@
     const t = draft;
     if (!t.trim() || busy || !ready) return;
     draft = "";
+    cursor = 0;
+    dismissed = null;
     stick = true;
     await ctl.send(t);
   }
   const examples = ["Make the heading teal", "Add a contact form", "Explain this file"];
   let ta: HTMLTextAreaElement | undefined = $state();
-  function pick(t: string) { draft = t; ta?.focus(); } // fills the input only; the student still presses Send
+  function pick(t: string) { draft = t; cursor = t.length; ta?.focus(); } // fills the input only; the student still presses Send
+
+  const effectiveEntries = $derived<WorkspaceEntry[]>(
+    entries.length > 0 ? entries : dirs.map((path) => ({ path, type: "dir" as const })),
+  );
+  const effectiveCommands = $derived<PaletteCommand[]>(
+    ctl.commands.length > 0 ? ctl.commands : DEFAULT_COMMANDS,
+  );
+  const rawTrigger = $derived(ready ? detectComposerTrigger(draft, cursor) : null);
+  const trigger = $derived(
+    rawTrigger && dismissed && dismissed.start === rawTrigger.start && dismissed.kind === rawTrigger.kind
+      ? null
+      : rawTrigger,
+  );
+  const mentionItems = $derived(
+    trigger?.kind === "mention" ? filterMentions(effectiveEntries, trigger.query, ctl.cwd, 12) : [],
+  );
+  const commandItems = $derived(
+    trigger?.kind === "slash" ? filterCommands(effectiveCommands, trigger.query, 12) : [],
+  );
+  const paletteCount = $derived(
+    trigger?.kind === "mention" ? mentionItems.length : trigger?.kind === "slash" ? commandItems.length : 0,
+  );
+
+  $effect(() => {
+    if (!rawTrigger) dismissed = null;
+    else if (dismissed && (dismissed.start !== rawTrigger.start || dismissed.kind !== rawTrigger.kind)) {
+      dismissed = null;
+    }
+  });
+
+  $effect(() => {
+    trigger?.kind;
+    trigger?.query;
+    activeIndex = 0;
+  });
+
+  $effect(() => {
+    if (paletteCount === 0) activeIndex = 0;
+    else if (activeIndex >= paletteCount) activeIndex = paletteCount - 1;
+  });
+
+  $effect(() => {
+    if (!trigger || !popoverEl) return;
+    const idx = activeIndex;
+    void tick().then(() => {
+      const opt = popoverEl?.querySelectorAll<HTMLElement>('[data-testid="composer-option"]')[idx];
+      opt?.scrollIntoView({ block: "nearest" });
+    });
+  });
+
+  function syncCursor() {
+    if (!ta) return;
+    cursor = ta.selectionStart ?? draft.length;
+  }
+
+  async function selectMention(item: MentionItem) {
+    if (!trigger || trigger.kind !== "mention") return;
+    const res = applyMentionSelection(draft, trigger, item.relativePath);
+    draft = res.text;
+    cursor = res.cursor;
+    dismissed = null;
+    await tick();
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(res.cursor, res.cursor);
+    }
+  }
+
+  async function selectCommand(cmd: PaletteCommand) {
+    if (!trigger || trigger.kind !== "slash") return;
+    if (cmd.source === "builtin" && (cmd.name === "new" || cmd.name === "clear") && draft.trim() === `/${trigger.query}`) {
+      draft = "";
+      cursor = 0;
+      dismissed = null;
+      await ctl.newConversation();
+      await tick();
+      ta?.focus();
+      return;
+    }
+    const res = applyCommandSelection(draft, trigger, cmd.name);
+    draft = res.text;
+    cursor = res.cursor;
+    dismissed = null;
+    await tick();
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(res.cursor, res.cursor);
+    }
+  }
+
+  function selectActive() {
+    if (!trigger) return;
+    if (trigger.kind === "mention") {
+      const item = mentionItems[activeIndex];
+      if (item) void selectMention(item);
+    } else {
+      const cmd = commandItems[activeIndex];
+      if (cmd) void selectCommand(cmd);
+    }
+  }
+
   function onKey(e: KeyboardEvent) {
+    if (trigger && !e.isComposing) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        dismissed = { start: trigger.start, kind: trigger.kind };
+        return;
+      }
+      if (paletteCount > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          activeIndex = (activeIndex + 1) % paletteCount;
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          activeIndex = (activeIndex - 1 + paletteCount) % paletteCount;
+          return;
+        }
+        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+          e.preventDefault();
+          selectActive();
+          return;
+        }
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void submit(); }
   }
 
@@ -417,17 +559,106 @@
     </div>
   {/if}
 
-  <form class="composer" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
-    <textarea rows="2" bind:this={ta} bind:value={draft} onkeydown={onKey} disabled={!ready} aria-label="Message the agent"
-      placeholder={ready ? "Ask the agent to build something…" : ctl.agent === "up" && ctl.phase !== "failed" ? "Starting the agent…" : "The agent is not running"}></textarea>
-    {#if busy}
-      <button type="button" class="stop" onclick={() => ctl.stop()} aria-label="Stop">■ Stop</button>
-    {:else}
-      <button type="submit" class="send" disabled={!ready || !draft.trim()} aria-label="Send">Send</button>
+  <div class="composer-wrap">
+    {#if trigger}
+      <div
+        id="composer-autocomplete"
+        class="ac-pop"
+        bind:this={popoverEl}
+        role="listbox"
+        aria-label={trigger.kind === "mention" ? "Workspace files and folders" : "Skills and commands"}
+        data-testid="composer-popover"
+        data-kind={trigger.kind}
+      >
+        <div class="ac-hd">
+          <span>{trigger.kind === "mention" ? "Files & folders" : "Skills & commands"}</span>
+          {#if trigger.kind === "mention" && ctl.cwd}
+            <span class="ac-cwd">in {ctl.cwd}/</span>
+          {/if}
+        </div>
+        <div class="ac-list">
+          {#if trigger.kind === "mention"}
+            {#if mentionItems.length === 0}
+              <div class="ac-empty">No matching files or folders</div>
+            {:else}
+              {#each mentionItems as item, i (item.path)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={i === activeIndex}
+                  data-testid="composer-option"
+                  class="ac-opt"
+                  class:active={i === activeIndex}
+                  onmousedown={(e) => e.preventDefault()}
+                  onclick={() => void selectMention(item)}
+                >
+                  <span class="ac-ic" aria-hidden="true">{item.type === "dir" ? "📁" : "📄"}</span>
+                  <span class="ac-main">
+                    <span class="ac-name">@{item.relativePath}</span>
+                    {#if !item.insideCwd}
+                      <span class="ac-sub">{item.path}</span>
+                    {/if}
+                  </span>
+                  <span class="ac-tag">{item.type}</span>
+                </button>
+              {/each}
+            {/if}
+          {:else}
+            {#if commandItems.length === 0}
+              <div class="ac-empty">No matching skills or commands</div>
+            {:else}
+              {#each commandItems as cmd, i (cmd.name)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={i === activeIndex}
+                  data-testid="composer-option"
+                  class="ac-opt"
+                  class:active={i === activeIndex}
+                  onmousedown={(e) => e.preventDefault()}
+                  onclick={() => void selectCommand(cmd)}
+                >
+                  <span class="ac-ic slash" aria-hidden="true">/</span>
+                  <span class="ac-main">
+                    <span class="ac-name">/{cmd.name}</span>
+                    {#if cmd.description}
+                      <span class="ac-desc">{cmd.description}</span>
+                    {/if}
+                  </span>
+                  <span class="ac-tag">{cmd.source}</span>
+                </button>
+              {/each}
+            {/if}
+          {/if}
+        </div>
+      </div>
     {/if}
-  </form>
+    <form class="composer" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <textarea
+        rows="2"
+        bind:this={ta}
+        bind:value={draft}
+        oninput={syncCursor}
+        onclick={syncCursor}
+        onkeyup={syncCursor}
+        onselect={syncCursor}
+        onkeydown={onKey}
+        disabled={!ready}
+        aria-label="Message the agent"
+        aria-autocomplete="list"
+        aria-expanded={!!trigger}
+        aria-controls={trigger ? "composer-autocomplete" : undefined}
+        placeholder={ready ? "Ask the agent to build something… (@ files, / skills)" : ctl.agent === "up" && ctl.phase !== "failed" ? "Starting the agent…" : "The agent is not running"}
+      ></textarea>
+      {#if busy}
+        <button type="button" class="stop" onclick={() => ctl.stop()} aria-label="Stop">■ Stop</button>
+      {:else}
+        <button type="submit" class="send" disabled={!ready || !draft.trim()} aria-label="Send">Send</button>
+      {/if}
+    </form>
+  </div>
   <div class="foot">
-    <div class="keys">Enter to send · Shift+Enter for a new line</div>
+    <div class="keys">Enter to send · Shift+Enter for a new line · @ files · / skills</div>
     {#if meter}
       <span class="ctx" class:warn={meter.tone === "warn"} class:danger={meter.tone === "danger"} data-testid="context-meter" title={meter.tooltip} aria-label={meter.ariaLabel}>
         {#if meter.pct !== null}<span class="ctx-bar" aria-hidden="true"><i style:width="{meter.barPct}%"></i></span>{/if}
@@ -563,6 +794,21 @@
   .spin{width:12px;height:12px;border-radius:50%;border:2px solid var(--border);border-top-color:var(--accent);animation:r .8s linear infinite;display:inline-block}
   .spin.sm{width:10px;height:10px;border-width:2px}
   @keyframes r{to{transform:rotate(360deg)}}
+  .composer-wrap{position:relative;flex:none}
+  .ac-pop{position:absolute;left:12px;right:12px;bottom:calc(100% + 4px);z-index:20;display:flex;flex-direction:column;max-height:240px;border:1px solid var(--border);border-radius:10px;background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.28);overflow:hidden}
+  .ac-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface2);font:600 11px var(--sans);color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  .ac-cwd{font:500 11px var(--mono);text-transform:none;letter-spacing:0;color:var(--text)}
+  .ac-list{overflow-y:auto;display:flex;flex-direction:column;padding:4px;gap:2px}
+  .ac-empty{padding:10px;font-size:12px;color:var(--muted);text-align:center}
+  .ac-opt{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:7px;background:transparent;color:var(--text);text-align:left;cursor:pointer;font:12.5px/1.35 var(--sans)}
+  .ac-opt:hover,.ac-opt.active{background:var(--surface2);outline:1px solid var(--border)}
+  .ac-opt.active{outline-color:var(--ring)}
+  .ac-ic{width:16px;text-align:center;flex:none;font-size:12px}
+  .ac-ic.slash{font:700 13px var(--mono);color:var(--accent)}
+  .ac-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+  .ac-name{font:500 12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ac-sub,.ac-desc{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ac-tag{flex:none;padding:1px 6px;border-radius:999px;border:1px solid var(--border);font:500 10px var(--mono);color:var(--muted);text-transform:uppercase}
   .composer{display:flex;gap:8px;padding:12px 12px 4px;border-top:1px solid var(--border);flex:none;align-items:flex-end}
   textarea{flex:1;min-width:0;resize:none;max-height:140px;padding:8px 12px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);color:var(--text);font:13.5px/1.45 var(--sans)}
   textarea::placeholder{color:var(--muted);opacity:1}

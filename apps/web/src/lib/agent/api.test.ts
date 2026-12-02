@@ -235,4 +235,30 @@ describe("vcs and contextLimit", () => {
     expect(seen.at(-1)?.url).toBe("/b/api/vcs");
     expect(seen.at(-1)?.dirHeader).toBeNull();
   });
+
+  test("client.listCommands() fetches /commands and falls back to [] on error", async () => {
+    let fail = false;
+    const seen: string[] = [];
+    const f = (async (url: string) => {
+      seen.push(url);
+      if (fail) return new Response("err", { status: 500 });
+      return Response.json({
+        commands: [
+          { name: "tdd", description: "Red green refactor", source: "skill" },
+          { name: "new", description: "Start a new conversation", source: "builtin" },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    const c = createAgentClient({ base: "/b", fetch: f });
+    c.setDirectory?.("apps/web");
+    expect(await c.listCommands?.()).toEqual([
+      { name: "tdd", description: "Red green refactor", source: "skill" },
+      { name: "new", description: "Start a new conversation", source: "builtin" },
+    ]);
+    expect(seen[0]).toBe("/b/commands?directory=apps%2Fweb");
+
+    fail = true;
+    expect(await c.listCommands?.()).toEqual([]);
+  });
 });

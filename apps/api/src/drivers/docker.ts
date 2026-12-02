@@ -2,6 +2,7 @@ import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
 import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
+import { parseSkillFrontmatter, type PaletteCommand } from "../agent-skills";
 import { DockerSandbox } from "./sandbox";
 import { computeStats } from "./docker-stats";
 import { RING_MAX, RingBuffer } from "./ring-buffer";
@@ -680,5 +681,45 @@ export class DockerDriver implements ExecDriver {
     await this.exec(sessionId, ["sh", "-c",
       `find ${WORKSPACE} -mindepth 1 -maxdepth 1 -exec rm -rf {} + && cp -a ${STARTER}/. ${WORKSPACE}/ && rm -f ${WORKSPACE}/.starter-ok`,
     ]);
+  }
+
+  async listSkills(sessionId: string): Promise<PaletteCommand[]> {
+    try {
+      const st = await this.state(sessionId);
+      if (st !== "running") return [];
+      const script = [
+        'n=0',
+        `for root in "${WORKSPACE}/.agents/skills" "${HOME}/.agents/skills" "/opt/lab-skills"; do`,
+        '  [ -d "$root" ] || continue',
+        '  for d in "$root"/*/; do',
+        '    [ -f "${d}SKILL.md" ] || continue',
+        '    n=$((n+1)); [ "$n" -le 100 ] || break 2',
+        '    name=$(basename "${d%/}")',
+        '    printf "\\036SKILL:%s\\037" "$name"',
+        '    head -c 4096 "${d}SKILL.md"',
+        '  done',
+        'done',
+      ].join("\n");
+      const r = await this.exec(sessionId, ["sh", "-c", script], { timeoutMs: 4000 });
+      if (r.exitCode !== 0 || !r.stdout) return [];
+      const seen = new Set<string>();
+      const out: PaletteCommand[] = [];
+      for (const chunk of r.stdout.split("\x1eSKILL:")) {
+        if (!chunk) continue;
+        const sep = chunk.indexOf("\x1f");
+        if (sep === -1) continue;
+        const dirName = chunk.slice(0, sep);
+        const body = chunk.slice(sep + 1);
+        const parsed = parseSkillFrontmatter(body, dirName);
+        if (!parsed) continue;
+        const key = parsed.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ name: parsed.name, description: parsed.description, source: "skill" });
+      }
+      return out;
+    } catch {
+      return [];
+    }
   }
 }

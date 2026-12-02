@@ -7,6 +7,8 @@
 import { normalizeCwd } from "./edits";
 import { AgentApiError } from "./errors";
 import type { AgentEvent } from "./events";
+import type { PaletteCommand } from "./composer";
+export type { PaletteCommand };
 
 export type AgentState = "stopped" | "starting" | "healthy" | "unhealthy";
 export interface AgentStatus { state: AgentState; version?: string; /** Server-side: this workspace has a class seat (model key). Never the key itself. */ keyed?: boolean; /** Safe positive integer context window limit of the active model, when known. */ contextLimit?: number }
@@ -31,6 +33,7 @@ export const PATHS = {
   events: "/api/event",
   location: "/api/location",
   vcs: "/api/vcs",
+  commands: "/commands",
 } as const;
 
 export type ConnState = "connecting" | "live" | "reconnecting";
@@ -62,6 +65,8 @@ export interface AgentClient {
   location(): Promise<string[] | null>;
   /** Active git branch/worktree for the workspace, or null if not a git repo or unavailable. */
   vcs(): Promise<VcsInfo | null>;
+  /** Installed skills and OpenCode/built-in commands available for `/` palette autocomplete. */
+  listCommands?(): Promise<PaletteCommand[]>;
   /** Set the active workspace-relative context directory (`""` = workspace root). */
   setDirectory?(dir: string): void;
   /** Get the active workspace-relative context directory (`""` = workspace root). */
@@ -168,6 +173,14 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
     },
     async vcs() {
       try { return vcsOf(await call<unknown>(PATHS.vcs)); } catch { return null; }
+    },
+    async listCommands() {
+      try {
+        const r = await call<{ commands?: PaletteCommand[] }>(PATHS.commands);
+        return Array.isArray(r.commands) ? r.commands : [];
+      } catch {
+        return [];
+      }
     },
     setDirectory(dir: string) { cwd = normalizeCwd(dir); },
     getDirectory() { return cwd; },

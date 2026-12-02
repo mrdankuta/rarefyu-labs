@@ -40,6 +40,14 @@ Bun.serve({
       return Response.json({ data: { branch: "main" } });
     }
     if (url.pathname === "/api/location") return Response.json(process.cwd());
+    if (url.pathname === "/api/command") {
+      return Response.json({
+        data: [
+          { name: "compact", description: "Compact conversation history" },
+          { name: "review", description: "Review workspace diff" },
+        ],
+      });
+    }
     if (url.pathname === "/api/session") return Response.json([]);
     if (url.pathname === "/api/_stub/echo")
       return Response.json({

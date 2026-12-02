@@ -3,7 +3,7 @@
 //
 // Resilience (#55): a dropped stream reconnects with backoff and re-syncs from history; a dead agent server is
 // restarted once automatically and then on request; every state maps to one plain-language status line (status.ts).
-import { createAgentClient, type AgentClient, type AgentStatus, type ConnState, type SessionInfo, type VcsInfo } from "./api";
+import { createAgentClient, type AgentClient, type AgentStatus, type ConnState, type PaletteCommand, type SessionInfo, type VcsInfo } from "./api";
 import { addPendingUser, adoptUserId, applyEvent, failPendingUser, mergeSnapshot, modelOf, newChatState, pushError, stateFromMessages, type AgentEvent } from "./events";
 import { AgentApiError, mapRequestError, type UiError } from "./errors";
 import { permissionFromPayload } from "./permissions";
@@ -50,6 +50,8 @@ export class ChatController {
   vcs = $state<VcsInfo | null>(null);
   /** Active workspace-relative context directory (`""` = workspace root). */
   cwd = $state<string>("");
+  /** Available `/` commands and installed skills for composer autocomplete. */
+  commands = $state<PaletteCommand[]>([]);
 
   /** The latest turn failed because the provider rejected the key: the header chip must not say "ready". */
   get keyRejected(): boolean {
@@ -146,6 +148,7 @@ export class ChatController {
     if (typeof window !== "undefined") window.addEventListener("online", this.onlineHandler);
     await this.restore();
     await this.loadSessions();
+    void this.loadCommands();
     this.phase = "ready";
   }
 
@@ -348,6 +351,17 @@ export class ChatController {
     this.snap = this.host?.versions() ?? null;
   }
   /** Turn over: re-read the workspace now (not at the next 5s poll) and remember which files moved. */
+  /** Fetch installed skills & commands for `/` autocomplete (never throws). */
+  async loadCommands(): Promise<void> {
+    if (this.disposed || !this.client.listCommands) return;
+    try {
+      const list = await this.client.listCommands();
+      if (!this.disposed && Array.isArray(list)) this.commands = list;
+    } catch {
+      // keep previous or fallback commands
+    }
+  }
+
   /** Switch the active context directory (`""` = workspace root), updating client calls, path normalization, and git badge. */
   async setCwd(rawDir: string): Promise<void> {
     const next = normalizeCwd(rawDir);
@@ -358,6 +372,7 @@ export class ChatController {
     this.client.setDirectory?.(next);
     await this.refreshVcs();
     void this.loadSessions();
+    void this.loadCommands();
     if (this.sessionId) void this.resync();
   }
   private vcsLoad: Promise<void> | null = null;

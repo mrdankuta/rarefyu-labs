@@ -163,6 +163,8 @@ export interface ExecDriver {
   agentServerAddress(sessionId: string): Promise<WorkspaceAddress | null>;
   /** Kill the agent server if running. Idempotent. */
   stopAgentServer(sessionId: string): Promise<void>;
+  /** Installed skills visible to the workspace's agent (name + description). Never throws. */
+  listSkills?(sessionId: string): Promise<{ name: string; description: string }[]>;
   /** Bytes the workspace's home (the only writable disk) occupies on the host; for the disk-quota reaper (disk-quota.ts). */
   diskUsageBytes(sessionId: string): Promise<number>;
   /**

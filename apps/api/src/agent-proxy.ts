@@ -20,6 +20,7 @@ import { sidFromHeaders } from "./session-cookie";
 import { Hono } from "hono";
 import type { AgentServers, AgentTarget } from "./agent-server";
 import { createSseRedactor, redactJsonText } from "./agent-redact";
+import { mergeCommands, parseUpstreamCommands, type PaletteCommand } from "./agent-skills";
 import { trackConn } from "./conns";
 import { resolveInside } from "./drivers/paths";
 
@@ -37,6 +38,8 @@ export interface AgentRouteDeps {
   keepaliveMs?: number;
   /** Workspace root path for clamping `?directory=` and `x-opencode-directory` (fail-closed when omitted). */
   workspaceRoot?: (id: string) => string | Promise<string>;
+  /** Installed skills visible to the workspace's agent (name + description). */
+  listSkills?: (id: string) => Promise<{ name: string; description: string }[]>;
 }
 
 const HOP = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"];
@@ -234,6 +237,50 @@ export function agentRoutes(deps: AgentRouteDeps) {
       return c.json({ ok: true });
     });
   }
+
+  r.get("/api/playgrounds/:id/agent/commands", async (c) => {
+    const denied = await gate(c);
+    if (denied) return denied;
+    const id = c.req.param("id");
+    const url = new URL(c.req.url);
+    const root = deps.workspaceRoot ? await deps.workspaceRoot(id) : undefined;
+    const dirCheck = sanitizeAgentDirectory(url, c.req.raw.headers, root);
+    if (!dirCheck.ok) return c.json({ error: dirCheck.error }, 400);
+
+    let upstream: PaletteCommand[] = [];
+    try {
+      const t = await deps.servers.target(id);
+      if (t) {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 2000);
+        try {
+          const qs = dirCheck.directory ? `?directory=${encodeURIComponent(dirCheck.directory)}` : "";
+          const headers = new Headers({ authorization: t.authorization, accept: "application/json" });
+          if (dirCheck.directory) headers.set("x-opencode-directory", dirCheck.directory);
+          const res = await fetch(`${t.origin}/api/command${qs}`, { headers, signal: ac.signal });
+          if (res.ok) {
+            upstream = parseUpstreamCommands(await res.json().catch(() => null));
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    } catch {
+      // Upstream command list is best-effort; fall back to skills + builtins.
+    }
+
+    let skills: PaletteCommand[] = [];
+    if (deps.listSkills) {
+      try {
+        const raw = await deps.listSkills(id);
+        skills = raw.map((s) => ({ name: s.name, description: s.description, source: "skill" as const }));
+      } catch {
+        skills = [];
+      }
+    }
+
+    return c.json({ commands: mergeCommands(upstream, skills) });
+  });
 
   r.all("/api/playgrounds/:id/agent/*", async (c) => {
     const denied = await gate(c);

@@ -4,6 +4,7 @@ import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
 import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
+import { scanSkillsDir, type PaletteCommand } from "../agent-skills";
 import { DockerSandbox, SandboxUnavailableError, unsafeLocalAllowed } from "./sandbox";
 import { RING_MAX, RingBuffer } from "./ring-buffer";
 import type { CreateOpts, DestroyOpts, DriverCapabilities, ExecDriver, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
@@ -581,6 +582,25 @@ export class LocalDriver implements ExecDriver {
     const starter = this.starterDir(sessionId);
     // Restore every starter entry; remove workspace files not in starter.
     await Bun.$`sh -c ${`cd '${dir}' && find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + && cp -a '${starter}/.' '${dir}/' && rm -f '${dir}/.starter-ok'`}`.quiet();
+  }
+
+  async listSkills(sessionId: string): Promise<PaletteCommand[]> {
+    const dirs = [
+      `${this.dir(sessionId)}/.agents/skills`,
+      process.env.LAB_SKILLS_DIR ?? "",
+      `${(await this.homeIfInjected(sessionId)) ?? process.env.HOME ?? ""}/.agents/skills`,
+    ].filter(Boolean);
+    const seen = new Set<string>();
+    const out: PaletteCommand[] = [];
+    for (const d of dirs) {
+      for (const s of await scanSkillsDir(d)) {
+        const key = s.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(s);
+      }
+    }
+    return out;
   }
 }
 

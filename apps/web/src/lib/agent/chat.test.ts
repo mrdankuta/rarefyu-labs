@@ -636,4 +636,28 @@ describe("ChatController rewindAndResend and forkAndResend", () => {
     expect(calls).toEqual([]);
     ctl.dispose();
   });
+
+  test("loadCommands populates ctl.commands on start and refreshes on setCwd", async () => {
+    let cmdCalls = 0;
+    const { client } = makeClient({
+      listCommands: async () => {
+        cmdCalls++;
+        return [
+          { name: "tdd", description: "Test-driven development", source: "skill" },
+          { name: "new", description: "Start a new conversation", source: "builtin" },
+        ];
+      },
+    });
+    const ctl = new ChatController("ws_cmds", client);
+    await ctl.start();
+    await Bun.sleep(10);
+    expect(cmdCalls).toBeGreaterThanOrEqual(1);
+    expect(ctl.commands.map((c) => c.name)).toEqual(["tdd", "new"]);
+
+    const before = cmdCalls;
+    await ctl.setCwd("apps/web");
+    await Bun.sleep(10);
+    expect(cmdCalls).toBe(before + 1);
+    ctl.dispose();
+  });
 });
