@@ -62,6 +62,7 @@ import { DEFAULT_AUDIT_LIMIT, auditActorOf, readAdminAudit, recordAdminAction, t
 import { mountDashSeats } from "./admin-seats";
 import { applySeatKeyToWorkspace } from "./seat-rotate";
 import { adminDestroyWorkspace, endSeatWorkspace, enforceSeatLifecycle, lookupSnapshot, retireWorkspace, runLifecycle } from "./lifecycle";
+import { flushSessions } from "./session-store";
 import { PREVIEW_TTL_SEC, signPreview } from "./preview";
 import { AGENT_RULES_FILE, agentRules } from "./agent-rules";
 import { ensurePreview } from "./preview-start";
@@ -441,11 +442,15 @@ app.post("/api/playgrounds", async (c) => {
     return c.json({ error: (err as Error).message }, 500);
   }
   beginProvisioning(rec.id); // the reconciler leaves a workspace under construction alone, however slow the cold start (#77)
+  flushSessions();
   try {
     // Provision exec workspace (warm-claim path lands here in the gVisor driver).
     noteProvisionStart(rec.id);
     // Every new workspace starts with the agent instruction file (never overwriting an existing one).
-    await driver.create(rec.id, { seedFiles: [{ path: AGENT_RULES_FILE, content: agentRules(await driver.previewPort(rec.id)) }] });
+    await driver.create(rec.id, {
+      seatId: seat?.id,
+      seedFiles: [{ path: AGENT_RULES_FILE, content: agentRules(await driver.previewPort(rec.id)) }],
+    });
     if (seat) {
       await driver.injectCredentials(rec.id, credentialFiles(seat));
       await installSeatKey(driver, rec.id, seat); // OpenCode 2.x credential store (best effort)
@@ -456,10 +461,11 @@ app.post("/api/playgrounds", async (c) => {
     const removed = rec.status === "destroyed";
     if (!rec.endedReason && !removed) noteProvisionErr(); // a failure between "create started" and "ready" (driver or seat credentials); a seat revoked or admin destroy mid-build is not a fault
     destroyPlayground(rec.id);
+    flushSessions();
     // The seat was revoked/expired while this workspace was being built (which tore it down under us): say so.
     if (rec.endedReason) return seatEndedOnClaim(c, rec.endedReason);
     if (removed) {
-      await driver.destroy(rec.id).catch(() => {});
+      await driver.destroy(rec.id, { deleteVolume: true, seatId: rec.seatId }).catch(() => {});
       return c.json({ error: "this workspace was removed by an administrator while it was starting; start a new one", code: "workspace_removed" }, 409);
     }
     return c.json({ error: `exec provisioning failed: ${(err as Error).message}` }, 500 as 500);
@@ -469,15 +475,18 @@ app.post("/api/playgrounds", async (c) => {
   if (rec.status === "destroyed" && rec.endedReason) {
     dropBootTiming(rec.id);
     // Revoked/expired right as provisioning finished: the key may have landed after the teardown. Remove it again.
-    await driver.destroy(rec.id).catch(() => {});
+    await driver.destroy(rec.id, { deleteVolume: true, seatId: rec.seatId }).catch(() => {});
+    flushSessions();
     return seatEndedOnClaim(c, rec.endedReason);
   }
   if (rec.status === "destroyed") {
     dropBootTiming(rec.id);
     // An administrator destroyed it while it was being built: the container that just finished must not outlive the record.
-    await driver.destroy(rec.id).catch(() => {});
+    await driver.destroy(rec.id, { deleteVolume: true, seatId: rec.seatId }).catch(() => {});
+    flushSessions();
     return c.json({ error: "this workspace was removed by an administrator while it was starting; start a new one", code: "workspace_removed" }, 409);
   }
+  flushSessions();
   noteProvisionOk(Date.now() - requestedAt);
   auditEvent(who.userId ? `user:${who.userId}` : "student", "create", rec.id, rec.mode);
   void runLifecycle(); // opportunistic lifecycle pass on each create
@@ -554,6 +563,7 @@ app.get("/api/playgrounds/:id/snapshot", (c) => {
 app.delete("/api/playgrounds/:id", async (c) => {
   const ok = destroyPlayground(c.req.param("id"));
   if (!ok) return c.json({ error: "playground not found" }, 404);
+  flushSessions();
   await retireWorkspace(c.req.param("id"));
   auditEvent("student", "stop", c.req.param("id"));
   return c.json({ ok: true });
@@ -1369,6 +1379,7 @@ async function endRevoked(seatIds: string[]) {
   for (const id of seatIds) {
     const live = liveSessionForSeat(id);
     if (live) await endSeatWorkspace(live.id, "revoked");
+    else await driver.destroySeatVolume(id).catch(() => {});
     recordAdminAction({ id: ACTOR_TOKEN }, "seat-revoke", { workspaceId: live?.id, seatId: id }, { result: live ? "destroyed" : "no live workspace" });
   }
 }
@@ -1424,10 +1435,19 @@ app.delete("/api/playgrounds", async (c) => {
   const deny = adminDeny(c);
   if (deny) return denied(c, deny);
   if (c.req.query("pause") === "1") setCreationPaused(true);
+  const seatIds = new Set<string>();
+  for (const id of getAllPlaygroundIds()) {
+    const s = getPlayground(id)?.seatId;
+    if (s) seatIds.add(s);
+  }
   const result = nukePlaygrounds();
+  flushSessions();
   // Destroy everything the backend holds (not just known records), in parallel.
   const held = new Set([...getAllPlaygroundIds(), ...(await driver.list().catch(() => []))]);
-  await Promise.all([...held].map((id) => driver.destroy(id).catch(() => {})));
+  await Promise.all([
+    ...[...held].map((id) => driver.destroy(id, { deleteVolume: true, seatId: getPlayground(id)?.seatId }).catch(() => {})),
+    ...[...seatIds].map((seatId) => driver.destroySeatVolume(seatId).catch(() => {})),
+  ]);
   noteKill(result.destroyed);
   recordAdminAction({ id: ACTOR_TOKEN }, "kill-switch", {}, { count: result.destroyed, paused: isCreationPaused() });
   return c.json({ ok: true, ...result, paused: isCreationPaused() });

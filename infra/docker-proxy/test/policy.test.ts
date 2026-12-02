@@ -35,6 +35,10 @@ describe("container create: what the driver sends passes", () => {
   test("with per-workspace network endpoint", async () => {
     await allowed("POST", "/containers/create?name=rfy-abc123", goodCreate("abc123", { NetworkingConfig: { EndpointsConfig: { "rfy-abc123": {} } } }));
   });
+  test("with deterministic seat home volume", async () => {
+    const b = goodCreate(); (b.HostConfig as any).Binds = ["rfy-seat-seat_1-home:/home/student", `${CFG.resolvConf}:/etc/resolv.conf:ro`];
+    await allowed("POST", "/containers/create?name=rfy-abc123", b);
+  });
 });
 
 describe("container create: denied shapes never reach upstream", () => {
@@ -46,6 +50,7 @@ describe("container create: denied shapes never reach upstream", () => {
     ["resolv.conf rw", {}, { Binds: ["rfy-abc123-home:/home/student", `${CFG.resolvConf}:/etc/resolv.conf`] }],
     ["other host file ro", {}, { Binds: ["rfy-abc123-home:/home/student", "/etc/shadow:/etc/resolv.conf:ro"] }],
     ["another workspace's volume", {}, { Binds: ["rfy-other-home:/home/student"] }],
+    ["two home volumes", {}, { Binds: ["rfy-abc123-home:/home/student", "rfy-seat-s1-home:/home/student"] }],
     ["non-rfy named volume", {}, { Binds: ["pgdata:/home/student"] }],
     ["Mounts bind", {}, { Mounts: [{ Type: "bind", Source: "/", Target: "/h" }] }],
     ["VolumesFrom", {}, { VolumesFrom: ["postgres"] }],
@@ -196,6 +201,11 @@ describe("other endpoints the driver uses", () => {
     await allowed("POST", "/volumes/create", { Name: "rfy-abc123-home", Labels: { "rfy.workspace": "abc123" } });
     await allowed("GET", "/volumes/rfy-abc123-home");
     await allowed("DELETE", "/volumes/rfy-abc123-home?force=1");
+  });
+  test("seat volume lifecycle", async () => {
+    await allowed("POST", "/volumes/create", { Name: "rfy-seat-s1-home", Labels: { "rfy.workspace": "seat-s1" } });
+    await allowed("GET", "/volumes/rfy-seat-s1-home");
+    await allowed("DELETE", "/volumes/rfy-seat-s1-home?force=1");
   });
   test("volume create denied shapes (bind-mount via driver opts etc.)", async () => {
     const base = { Name: "rfy-abc123-home", Labels: { "rfy.workspace": "abc123" } };

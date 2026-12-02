@@ -10,4 +10,8 @@ export const ADMIN_AUTH = { authorization: `Bearer ${TEST_ADMIN_TOKEN}` };
 // Rate-limit buckets are process-global: every test starts with full ones.
 import { beforeEach } from "bun:test";
 import { resetRateLimits } from "../src/rate-limit";
-beforeEach(() => resetRateLimits());
+import { resetSessionStoreState } from "../src/session-store";
+beforeEach(() => {
+  resetRateLimits();
+  resetSessionStoreState();
+});

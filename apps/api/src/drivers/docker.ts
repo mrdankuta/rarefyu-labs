@@ -4,7 +4,7 @@ import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox } from "./sandbox";
 import { computeStats } from "./docker-stats";
-import type { ContainerStats, CreateOpts, DriverCapabilities, ExecDriver, Isolation, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
+import type { ContainerStats, CreateOpts, DestroyOpts, DriverCapabilities, ExecDriver, Isolation, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
 const HOME = "/home/student";
 const WORKSPACE = `${HOME}/workspace`;
@@ -72,6 +72,12 @@ class Attach {
 export const BRIDGE_PREFIX = "rfyws";
 export function bridgeName(sessionId: string): string {
   return BRIDGE_PREFIX + new Bun.CryptoHasher("sha256").update(sessionId).digest("hex").slice(0, 10);
+}
+
+const SAFE_SEAT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
+export function seatVolumeName(seatId: string): string {
+  if (!SAFE_SEAT_ID.test(seatId)) throw new Error(`invalid seatId: ${seatId}`);
+  return `rfy-seat-${seatId}-home`;
 }
 
 /**
@@ -186,9 +192,11 @@ export class DockerDriver implements ExecDriver {
     if (st === "stopped") { await this.ensureRunning(sessionId); return { workspaceDir: WORKSPACE }; }
     await this.assertRuntime();
     const labels = ["--label", `${LABEL}=${sessionId}`];
+    const volName = opts.seatId ? seatVolumeName(opts.seatId) : this.vname(sessionId);
+    const volLabel = opts.seatId ? `seat-${opts.seatId}` : sessionId;
     const net = await this.docker(["network", "create", ...labels, "-o", `com.docker.network.bridge.name=${bridgeName(sessionId)}`, this.nname(sessionId)]);
     if (net.exitCode !== 0 && !net.stderr.includes("already exists")) throw new Error(`network: ${net.stderr.trim()}`);
-    const vol = await this.docker(["volume", "create", ...labels, this.vname(sessionId)]);
+    const vol = await this.docker(["volume", "create", "--label", `${LABEL}=${volLabel}`, volName]);
     if (vol.exitCode !== 0) throw new Error(`volume: ${vol.stderr.trim()}`);
     const run = await this.docker([
       "run", "-d", "--name", this.cname(sessionId), "--hostname", "playground", ...labels,
@@ -198,7 +206,7 @@ export class DockerDriver implements ExecDriver {
       "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--pids-limit", String(this.pids), "--memory", this.memory, "--cpus", this.cpus,
       "--read-only", "--tmpfs", "/tmp:exec,size=512m",
-      "-v", `${this.vname(sessionId)}:${HOME}`,
+      "-v", `${volName}:${HOME}`,
       // gVisor cannot reach Docker's embedded resolver (127.0.0.11) on a user-defined network, so names never
       // resolve and the model/npm are unreachable. A fixed public-resolver file fixes that (IPs are used internally).
       ...(this.resolvConf ? ["-v", `${this.resolvConf}:/etc/resolv.conf:ro`] : []),
@@ -392,12 +400,23 @@ export class DockerDriver implements ExecDriver {
     const ids = new Set<string>();
     for (const [kind, fmt] of [
       [["ps", "-a"], '{{.Label "rfy.workspace"}}'],
-      [["volume", "ls"], '{{.Label "rfy.workspace"}}'],
       [["network", "ls"], '{{.Label "rfy.workspace"}}'],
     ] as const) {
       const r = await this.docker([...kind, "--filter", `label=${LABEL}`, "--format", fmt]);
       if (r.exitCode !== 0) throw new Error(`cannot list workspaces: ${r.stderr.trim() || "docker failed"}`);
       for (const l of r.stdout.split("\n")) if (SAFE_WORKSPACE_ID.test(l.trim())) ids.add(l.trim());
+    }
+    const vr = await this.docker(["volume", "ls", "--filter", `label=${LABEL}`, "--format", '{{.Name}}\t{{.Label "rfy.workspace"}}']);
+    if (vr.exitCode !== 0) throw new Error(`cannot list workspaces: ${vr.stderr.trim() || "docker failed"}`);
+    for (const line of vr.stdout.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const tab = trimmed.indexOf("\t");
+      const name = tab >= 0 ? trimmed.slice(0, tab) : "";
+      const label = (tab >= 0 ? trimmed.slice(tab + 1) : trimmed).trim();
+      // Seat volumes outlive individual containers and must never be reported as orphans to reconcile().
+      if (name.startsWith("rfy-seat-")) continue;
+      if (SAFE_WORKSPACE_ID.test(label)) ids.add(label);
     }
     return [...ids];
   }
@@ -457,11 +476,18 @@ export class DockerDriver implements ExecDriver {
     return kb * 1024;
   }
 
-  async destroy(sessionId: string): Promise<void> {
+  async destroy(sessionId: string, opts?: DestroyOpts): Promise<void> {
     this.dropAttaches(sessionId);
     await this.docker(["rm", "-f", this.cname(sessionId)]);
     await this.docker(["network", "rm", this.nname(sessionId)]);
     await this.docker(["volume", "rm", "-f", this.vname(sessionId)]);
+    if (opts?.deleteVolume && opts.seatId) {
+      await this.destroySeatVolume(opts.seatId);
+    }
+  }
+
+  async destroySeatVolume(seatId: string): Promise<void> {
+    await this.docker(["volume", "rm", "-f", seatVolumeName(seatId)]);
   }
 
   // --- files ---

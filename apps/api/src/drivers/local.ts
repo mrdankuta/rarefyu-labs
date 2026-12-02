@@ -1,10 +1,11 @@
+import { existsSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { walkArgs, parseWalk } from "./walk";
 import { frameFiles, parseTransferResult, type ImportInput, type TransferResult } from "../transfer";
 import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox, SandboxUnavailableError, unsafeLocalAllowed } from "./sandbox";
-import type { CreateOpts, DriverCapabilities, ExecDriver, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
+import type { CreateOpts, DestroyOpts, DriverCapabilities, ExecDriver, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
 const playgroundRoot = () => process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgrounds";
 /** The same helper the lab image ships; found in the repo checkout when not on PATH. */
@@ -78,6 +79,7 @@ export class LocalDriver implements ExecDriver {
   private servicePorts = new Map<string, number>();
   private previewPorts = new Map<string, number>();
   private agents = new Map<string, { proc: ReturnType<typeof Bun.spawn>; port: number }>();
+  private seatIds = new Map<string, string>();
   /** argv prefix for the OpenCode binary (OPENCODE_BIN overrides; tests point it at a stub). */
   private opencode: string[];
 
@@ -85,13 +87,31 @@ export class LocalDriver implements ExecDriver {
     this.opencode = opts.opencodeBin ?? [process.env.OPENCODE_BIN ?? "opencode"];
   }
 
+  private seatIdOf(sessionId: string): string | undefined {
+    const cached = this.seatIds.get(sessionId);
+    if (cached) return cached;
+    const f = `${playgroundRoot()}/${sessionId}/seat-id`;
+    if (!existsSync(f)) return undefined;
+    const seatId = readFileSync(f, "utf8").trim();
+    if (seatId && SAFE_WORKSPACE_ID.test(seatId)) {
+      this.seatIds.set(sessionId, seatId);
+      return seatId;
+    }
+    return undefined;
+  }
+
+  private storageRoot(sessionId: string): string {
+    const seatId = this.seatIdOf(sessionId);
+    return seatId ? `${playgroundRoot()}/_seats/${seatId}` : `${playgroundRoot()}/${sessionId}`;
+  }
+
   private dir(sessionId: string) {
-    return `${playgroundRoot()}/${sessionId}/workspace`;
+    return `${this.storageRoot(sessionId)}/workspace`;
   }
 
   /** Per-session HOME, used only once credentials were injected (dev stand-in: no isolation). */
   private home(sessionId: string) {
-    return `${playgroundRoot()}/${sessionId}/home`;
+    return `${this.storageRoot(sessionId)}/home`;
   }
   private async homeIfInjected(sessionId: string) {
     const h = this.home(sessionId);
@@ -153,6 +173,12 @@ export class LocalDriver implements ExecDriver {
   }
 
   async create(sessionId: string, opts: CreateOpts = {}) {
+    if (opts.seatId) {
+      if (!SAFE_WORKSPACE_ID.test(opts.seatId)) throw new Error(`invalid seatId: ${opts.seatId}`);
+      await Bun.$`mkdir -p ${playgroundRoot()}/${sessionId}`.quiet();
+      await Bun.write(`${playgroundRoot()}/${sessionId}/seat-id`, opts.seatId);
+      this.seatIds.set(sessionId, opts.seatId);
+    }
     const dir = this.dir(sessionId);
     await Bun.$`mkdir -p ${dir}`.quiet();
     if (!(await Bun.file(`${dir}/README.md`).exists())) {
@@ -177,7 +203,9 @@ export class LocalDriver implements ExecDriver {
 
   /** Resume-only guard: every method except create() requires the workspace to exist already. */
   private async mustExist(sessionId: string) {
-    if (!(await Bun.file(`${this.dir(sessionId)}/README.md`).exists())) throw new Error(`no such workspace: ${sessionId}`);
+    if (!existsSync(`${playgroundRoot()}/${sessionId}`) || !(await Bun.file(`${this.dir(sessionId)}/README.md`).exists())) {
+      throw new Error(`no such workspace: ${sessionId}`);
+    }
   }
 
   async openTerminal(sessionId: string, termId: string): Promise<TerminalHandle> {
@@ -375,13 +403,14 @@ export class LocalDriver implements ExecDriver {
 
   async diskUsageBytes(sessionId: string): Promise<number> {
     await this.mustExist(sessionId);
-    const r = await Bun.$`du -sk ${playgroundRoot()}/${sessionId}`.quiet().nothrow();
+    const r = await Bun.$`du -sk ${this.storageRoot(sessionId)}`.quiet().nothrow();
     const kb = Number(/^(\d+)/.exec(r.stdout.toString().trim())?.[1]);
     if (!Number.isFinite(kb)) throw new Error("cannot measure workspace disk usage");
     return kb * 1024;
   }
 
-  async destroy(sessionId: string): Promise<void> {
+  async destroy(sessionId: string, opts?: DestroyOpts): Promise<void> {
+    const seatId = opts?.seatId ?? this.seatIdOf(sessionId);
     await this.stopAgentServer(sessionId);
     for (const [key, shell] of this.shells) {
       if (key.startsWith(`${sessionId}/`)) {
@@ -390,11 +419,20 @@ export class LocalDriver implements ExecDriver {
       }
     }
     await Bun.$`rm -rf ${playgroundRoot()}/${sessionId}`.quiet();
+    this.seatIds.delete(sessionId);
+    if (opts?.deleteVolume && seatId) {
+      await this.destroySeatVolume(seatId);
+    }
+  }
+
+  async destroySeatVolume(seatId: string): Promise<void> {
+    if (!SAFE_WORKSPACE_ID.test(seatId)) throw new Error(`invalid seatId: ${seatId}`);
+    await Bun.$`rm -rf ${playgroundRoot()}/_seats/${seatId}`.quiet();
   }
 
   // --- Files (issue #5) ---
   private starterDir(sessionId: string) {
-    return `${playgroundRoot()}/${sessionId}/starter`;
+    return `${this.storageRoot(sessionId)}/starter`;
   }
 
   /** Guard: resolve sub-path strictly inside the workspace. */

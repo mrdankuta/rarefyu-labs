@@ -47,6 +47,7 @@ export type Decision =
 export const LABEL = "rfy.workspace";
 export const SANDBOX_LABEL = "rfy.sandbox";
 const NAME = /^rfy-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/;
+const SEAT_HOME_VOL = /^rfy-seat-[A-Za-z0-9][A-Za-z0-9_.-]{0,80}-home$/;
 const HEX = /^[0-9a-f]{12,64}$/;
 const BRIDGE = /^rfyws[0-9a-f]{10}$/;
 const HOME = "/home/student";
@@ -142,7 +143,16 @@ function checkContainerCreate(cfg: PolicyConfig, q: URLSearchParams, body: unkno
       if (!Array.isArray(v) || v.length === 0 || v.length > 2) return "unexpected binds";
       let seenHome = false;
       for (const b of v) {
-        if (b === `${homeVol}:${HOME}`) { seenHome = true; continue; }
+        if (b === `${homeVol}:${HOME}`) {
+          if (seenHome) return "only one home volume may be mounted";
+          seenHome = true;
+          continue;
+        }
+        if (typeof b === "string" && b.endsWith(`:${HOME}`) && SEAT_HOME_VOL.test(b.slice(0, -(HOME.length + 1)))) {
+          if (seenHome) return "only one home volume may be mounted";
+          seenHome = true;
+          continue;
+        }
         if (cfg.resolvConf && b === `${cfg.resolvConf}:/etc/resolv.conf:ro`) continue;
         return "only the workspace home volume and the read-only resolv.conf may be mounted";
       }

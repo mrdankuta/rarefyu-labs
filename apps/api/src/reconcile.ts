@@ -3,6 +3,7 @@ import { auditEvent } from "./teach";
 import { getAllPlaygroundIds, getPlayground, isProvisioning } from "./playgrounds";
 import { getGuided } from "./guided";
 import { recordEnded } from "./ended-workspaces";
+import { flushSessions, sessionStoreStatus } from "./session-store";
 
 export interface ReconcilePlan {
   /** Backend workspaces nothing in the session store owns: would be destroyed. */
@@ -21,6 +22,8 @@ export interface ReconcileResult extends ReconcilePlan {
   durationMs: number;
   /** The runtime bound was hit: the rest was left for the next run. */
   timedOut: boolean;
+  /** Set when reconcile refused to run destructive actions (e.g. corrupt or missing session store). */
+  skippedReason?: string;
 }
 
 /** A real run was refused because another is still going. */
@@ -89,7 +92,7 @@ const within = <T>(p: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> =>
  * `onPlan` runs after the plan is known and before anything is touched: return false to stop (the dashboard writes its
  * audit entry there; no entry, no run).
  */
-export async function reconcile(opts: { dryRun?: boolean; onPlan?: (p: ReconcilePlan) => boolean } = {}): Promise<ReconcileResult> {
+export async function reconcile(opts: { dryRun?: boolean; boot?: boolean; onPlan?: (p: ReconcilePlan) => boolean } = {}): Promise<ReconcileResult> {
   const dryRun = opts.dryRun === true;
   if (!dryRun) {
     if (running) throw new ReconcileBusy("a reconcile run is already in progress");
@@ -104,6 +107,21 @@ export async function reconcile(opts: { dryRun?: boolean; onPlan?: (p: Reconcile
     const p = plan(held, t0); // judged as of the start: a workspace created while a slow list() ran is never "lost"
     const base = { dryRun, orphans: p.orphans, lost: p.lost, orphansDestroyed: [] as string[], removed: 0, errors: 0, timedOut: false };
     if (dryRun) return { ...base, durationMs: Date.now() - t0 };
+
+    const store = sessionStoreStatus();
+    if (store.status === "corrupt") {
+      const reason = `sessions.json is corrupt (${store.error ?? "parse error"}); refusing to destroy ${p.orphans.length} workspace(s)`;
+      console.error(reason);
+      auditEvent("system", "reconcile-skipped", "all", reason);
+      return { ...base, lost: [], skippedReason: reason, durationMs: Date.now() - t0 };
+    }
+    if (opts.boot === true && store.status === "missing" && p.orphans.length > 0) {
+      const reason = `sessions.json is missing on boot with ${p.orphans.length} existing workspace(s); refusing to mass-wipe`;
+      console.warn(reason);
+      auditEvent("system", "reconcile-skipped", "all", reason);
+      return { ...base, lost: [], skippedReason: reason, durationMs: Date.now() - t0 };
+    }
+
     if (opts.onPlan && !opts.onPlan(p)) throw new ReconcileAborted("not authorised");
 
     const orphansDestroyed: string[] = [];
@@ -133,6 +151,7 @@ export async function reconcile(opts: { dryRun?: boolean; onPlan?: (p: Reconcile
         auditEvent("system", "reconcile-lost", id, rec.lostReason);
       }
     }
+    if (lost.length > 0) flushSessions();
     return { ...base, lost, orphansDestroyed, removed: orphansDestroyed.length, errors, timedOut, durationMs: Date.now() - t0 };
   } finally {
     if (!dryRun) running = false;
