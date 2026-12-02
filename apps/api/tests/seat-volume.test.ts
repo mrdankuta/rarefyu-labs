@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { app } from "../src/app";
 import { DockerDriver, seatVolumeName } from "../src/drivers/docker";
 import { driver } from "../src/drivers";
-import { adminDestroyWorkspace, enforceSeatLifecycle } from "../src/lifecycle";
-import { clearPlaygrounds, getPlayground } from "../src/playgrounds";
+import { adminDestroyWorkspace, enforceSeatLifecycle, retireWorkspace } from "../src/lifecycle";
+import { clearPlaygrounds, destroyPlayground, getPlayground } from "../src/playgrounds";
 import { addSeats, resetSeatsCache, setSeatExpiry } from "../src/seats";
 import { ADMIN_AUTH } from "./setup";
 
@@ -135,16 +135,16 @@ describe("seat volume persistence & deletion lifecycle (app + LocalDriver)", () 
     return (await res.json()) as { id: string };
   }
 
-  test("re-creating a seat workspace after DELETE /api/playgrounds/:id preserves workspace files and OpenCode session history", async () => {
+  test("re-creating a seat workspace after non-destructive retire preserves workspace files and OpenCode session history", async () => {
     const [seat] = await addSeats([{ label: "Learner", key: "sk-seat-1" }]);
     const first = await claimSeat(seat!.code);
 
     await driver.writeFile(first.id, "notes.txt", "day 1 work");
     await driver.injectCredentials(first.id, [{ path: ".local/share/opencode/storage/session/ses-1.json", content: '{"id":"ses-1"}' }]);
 
-    // Student stops/deletes the workspace container
-    const del = await app.request(`/api/playgrounds/${first.id}`, { method: "DELETE" });
-    expect(del.status).toBe(200);
+    // Non-destructive teardown (e.g. TTL sweep / container replacement without deleteVolume)
+    expect(destroyPlayground(first.id)).toBe(true);
+    await retireWorkspace(first.id);
     expect(getPlayground(first.id)?.status).toBe("destroyed");
 
     // Seat volume directory still exists on disk
@@ -186,11 +186,12 @@ describe("seat volume persistence & deletion lifecycle (app + LocalDriver)", () 
     expect(r1.status).toBe(200);
     expect(existsSync(liveRoot)).toBe(false);
 
-    // Case 2: stopped workspace (no live container, but seat volume still exists)
+    // Case 2: stopped/retired workspace (no live container, but seat volume still exists)
     const [sStopped] = await addSeats([{ label: "StoppedRev", key: "sk-seat-4" }]);
     const ws2 = await claimSeat(sStopped!.code);
     await driver.writeFile(ws2.id, "work.txt", "stopped");
-    await app.request(`/api/playgrounds/${ws2.id}`, { method: "DELETE" });
+    expect(destroyPlayground(ws2.id)).toBe(true);
+    await retireWorkspace(ws2.id);
     const stoppedRoot = join(process.env.PLAYGROUND_ROOT!, "_seats", sStopped!.id);
     expect(existsSync(stoppedRoot)).toBe(true);
 

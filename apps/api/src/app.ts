@@ -594,12 +594,13 @@ app.post("/api/playgrounds/:id/hibernate", async (c) => {
 
 app.delete("/api/playgrounds/:id", async (c) => {
   const id = c.req.param("id");
+  const rec = getPlayground(id);
   const ok = destroyPlayground(id);
   if (!ok) return c.json({ error: "playground not found" }, 404);
   flushSessions();
   dropConns(id);
   agentServers.forget(id);
-  await retireWorkspace(id);
+  await retireWorkspace(id, rec?.seatId ? { deleteVolume: true, seatId: rec.seatId } : undefined);
   auditEvent("student", "stop", id);
   return c.json({ ok: true });
 });
