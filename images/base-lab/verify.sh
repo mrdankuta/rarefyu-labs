@@ -48,6 +48,55 @@ check "claude code installed"          'claude --version'
 check "lab-check + fail-message"       'lab-check --help >/dev/null && ! fail-message nope | grep -v "^FAIL: nope$"'
 check "tmux session persists"          'tmux new-session -d -s t "sleep 30" && tmux has-session -t t && tmux new-window -t t -n w2 "sleep 30" && [ "$(tmux list-windows -t t | wc -l)" = 2 ]'
 check "pty + job control (ctrl-c)"     'script -qec "bash -ic \"sleep 30 & kill -INT \$! ; wait; echo done\"" /dev/null | grep -q done'
+check "git-aware prompt outside git repo (survives ~/.bashrc)" '
+  cp /etc/skel/.bashrc /etc/skel/.profile ~/
+  mkdir -p /tmp/prompt-test/alpha/beta/gamma/delta
+  cd /tmp/prompt-test/alpha/beta/gamma/delta
+  out=$(TERM=xterm-256color PS1="override\$ " LAB_WELCOMED=1 script -qec "bash -il" /dev/null <<< "exit" | tr -d "\r" | sed -E "s/\x1b\[[0-9;?]*[a-zA-Z]//g")
+  echo "$out" | grep -qF "/t/p/a/b/g/delta $ " && ! echo "$out" | grep -q "override" && ! echo "$out" | grep -q "student@"
+'
+check "git-aware prompt inside git repo (branch, status, upstream, detached)" '
+  cp /etc/skel/.bashrc /etc/skel/.profile ~/
+  render_prompt() {
+    TERM=xterm-256color PS1="override\$ " LAB_WELCOMED=1 script -qec "bash -il" /dev/null <<< "exit" \
+      | tr -d "\r" | sed -E "s/\x1b\[[0-9;?]*[a-zA-Z]//g"
+  }
+  git init -q --bare /tmp/prompt-remote.git
+  git clone -q /tmp/prompt-remote.git /tmp/prompt-work
+  cd /tmp/prompt-work
+  git checkout -q -b main
+  echo init > a.txt
+  git add a.txt && git commit -q -m init && git push -q -u origin main
+  mkdir -p sub/dir/leaf && cd sub/dir/leaf
+  render_prompt | grep -qF "/t/p/s/d/leaf (main) $ " || exit 1
+  touch untracked.txt
+  render_prompt | grep -qF "(main ?) $ " || exit 1
+  git add untracked.txt
+  render_prompt | grep -qF "(main +) $ " || exit 1
+  echo mod > ../../../a.txt
+  render_prompt | grep -qF "(main +*) $ " || exit 1
+  git add -A && git commit -q -m local
+  render_prompt | grep -qF "(main ↑1) $ " || exit 1
+  git clone -q /tmp/prompt-remote.git /tmp/prompt-other
+  (cd /tmp/prompt-other && git commit -q --allow-empty -m remote && git push -q origin main)
+  git fetch -q
+  render_prompt | grep -qF "(main ↑1↓1) $ " || exit 1
+  sha=$(git rev-parse --short=7 HEAD)
+  git checkout -q --detach HEAD
+  render_prompt | grep -qF "(@${sha}) $ "
+'
+check "git-aware prompt renders fast" '
+  git init -q /tmp/prompt-bench && cd /tmp/prompt-bench && git commit -q --allow-empty -m init
+  bash -ic "
+    t0=\$(date +%s%3N)
+    for i in 1 2 3 4 5 6 7 8 9 10; do __lab_prompt_cmd; done
+    cd /tmp
+    for i in 1 2 3 4 5 6 7 8 9 10; do __lab_prompt_cmd; done
+    t1=\$(date +%s%3N)
+    elapsed=\$((t1 - t0))
+    [ \"\$elapsed\" -lt 1000 ]
+  "
+'
 check "dev server reachable on port"   'node -e "require(\"http\").createServer((q,r)=>r.end(\"hi\")).listen(3000)" & sleep 1; curl -fs localhost:3000 | grep -q hi'
 check "writes to home volume"          'echo x > ~/f && cat ~/f | grep -q x'
 check "cannot write to root fs"        '! touch /etc/nope 2>/dev/null'
