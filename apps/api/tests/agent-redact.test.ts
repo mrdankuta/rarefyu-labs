@@ -42,6 +42,17 @@ describe("redaction (pure)", () => {
     expect(out.endsWith("\n\n")).toBe(true);
     expect(dec.decode(r.push(enc.encode('tial":1}\n\n'))!)).toBe('data: {"partial":1}\n\n');
   });
+  test("SSE: single-line comments flush immediately without waiting for blank line", () => {
+    const r = createSseRedactor();
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const c1 = r.push(enc.encode(": heartbeat\n"));
+    expect(c1).not.toBeNull();
+    expect(dec.decode(c1!)).toBe(": heartbeat\n");
+    // Followed immediately by a data frame
+    const c2 = r.push(enc.encode(": ping\ndata: {\"ok\":true}\n\n"));
+    expect(c2).not.toBeNull();
+    expect(dec.decode(c2!)).toBe(": ping\ndata: {\"ok\":true}\n\n");
+  });
 });
 
 // --- through the real proxy route, against a fake upstream -------------------------------------------------------

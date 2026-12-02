@@ -16,6 +16,19 @@ export type UiMessage =
   | { kind: "error"; id: string; error: UiError }
   | { kind: "notice"; id: string; text: string };
 
+export interface UiQuestionItem {
+  header?: string;
+  question: string;
+  options?: { label: string; description?: string }[];
+  multiple?: boolean;
+}
+export interface UiQuestion {
+  id: string;
+  sessionId?: string;
+  items: UiQuestionItem[];
+  status: "pending" | "sending";
+}
+
 export interface ChatState {
   messages: UiMessage[];
   /** A turn is in progress (between session.execution.started and succeeded/failed/interrupted). */
@@ -24,10 +37,12 @@ export interface ChatState {
   retry: { error: UiError; attempt: number } | null;
   /** Approvals the agent is waiting on (`permission.asked`). Empty in a normal lab: the workspace is pre-approved. */
   permissions: UiPermission[];
+  /** Interactive questions the agent is waiting on (`question.asked`). */
+  questions: UiQuestion[];
   /** The agent server's working directory (the workspace root), once known. Tool-call paths are shown relative to it. */
   roots?: string[];
 }
-export const newChatState = (roots?: string[]): ChatState => ({ messages: [], running: false, retry: null, permissions: [], ...(roots ? { roots } : {}) });
+export const newChatState = (roots?: string[]): ChatState => ({ messages: [], running: false, retry: null, permissions: [], questions: [], ...(roots ? { roots } : {}) });
 
 export interface AgentEvent { id?: string; type: string; data?: Record<string, any> }
 
@@ -108,6 +123,52 @@ export function pushError(st: ChatState, error: UiError) {
   st.messages.push({ kind: "error", id: localId("err"), error });
 }
 
+export function questionFromPayload(d: Record<string, any> | undefined): UiQuestion | null {
+  if (!d) return null;
+  const id = str(d.id) || str(d.requestID);
+  if (!id) return null;
+  const sessionId = str(d.sessionID) || str(d.sessionId) || undefined;
+  const parseOpts = (raw: unknown) => Array.isArray(raw)
+    ? raw.map((o: any) => (typeof o === "string" ? { label: o } : o && typeof o === "object" && typeof o.label === "string" ? { label: o.label, ...(typeof o.description === "string" && o.description ? { description: o.description } : {}) } : null))
+      .filter((x): x is { label: string; description?: string } => !!x)
+    : undefined;
+  const items: UiQuestionItem[] = Array.isArray(d.questions) && d.questions.length
+    ? d.questions.map((q: any) => {
+      const options = parseOpts(q?.options);
+      return {
+        ...(str(q?.header) ? { header: str(q.header) } : {}),
+        question: str(q?.question) || str(q?.prompt) || str(q?.text) || "The agent is waiting for your input.",
+        ...(options?.length ? { options } : {}),
+        ...(q?.multiple ? { multiple: true } : {}),
+      };
+    })
+    : (() => {
+      const options = parseOpts(d.options);
+      return [{
+        ...(str(d.header) ? { header: str(d.header) } : {}),
+        question: str(d.question) || str(d.prompt) || str(d.text) || "The agent is waiting for your input.",
+        ...(options?.length ? { options } : {}),
+        ...(d.multiple ? { multiple: true } : {}),
+      }];
+    })();
+  return { id, ...(sessionId ? { sessionId } : {}), items, status: "pending" };
+}
+
+function finalizeRunningTools(st: ChatState, messageId?: string) {
+  for (const m of st.messages) {
+    if (m.kind !== "assistant") continue;
+    if (messageId && m.id !== messageId) continue;
+    for (const p of m.parts) if (p.type === "tool" && p.status === "running") p.status = "error";
+  }
+}
+
+function pushDedupedError(st: ChatState, e: UiError | null) {
+  if (!e) return;
+  const last = st.messages.at(-1);
+  if (last?.kind === "error" && last.error.kind === e.kind) return;
+  pushError(st, e);
+}
+
 // --- live events ----------------------------------------------------------------------------------------------
 /** Apply one live event for the CURRENT session (caller filters by data.sessionID). Unknown events are ignored. */
 export function applyEvent(st: ChatState, ev: AgentEvent): void {
@@ -128,23 +189,30 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
     case "session.execution.started":
       st.running = true; st.retry = null; return;
     case "session.execution.succeeded":
-      st.running = false; st.retry = null; st.permissions = []; return;
+      st.running = false; st.retry = null; st.permissions = []; st.questions = []; finalizeRunningTools(st); return;
     case "session.execution.interrupted":
-      st.running = false; st.retry = null; st.permissions = [];
+      st.running = false; st.retry = null; st.permissions = []; st.questions = []; finalizeRunningTools(st);
       st.messages.push({ kind: "stopped", id: localId("stop") });
       return;
     case "session.execution.failed": {
-      st.running = false; st.retry = null; st.permissions = [];
+      st.running = false; st.retry = null; st.permissions = []; st.questions = []; finalizeRunningTools(st);
       if (isAbort(d.error)) { st.messages.push({ kind: "stopped", id: localId("stop") }); return; }
-      const e = mapAgentError(d.error);
-      if (e) pushError(st, e);
+      pushDedupedError(st, mapAgentError(d.error));
       return;
     }
     case "session.step.started":
       st.running = true; assistant(st, str(d.assistantMessageID)); return;
+    case "session.step.failed": {
+      if (isAbort(d.error)) return;
+      finalizeRunningTools(st, str(d.assistantMessageID) || undefined);
+      st.running = false; st.retry = null;
+      pushDedupedError(st, mapAgentError(d.error));
+      return;
+    }
     case "session.step.first-token":
       st.retry = null; return;
     case "session.retry.scheduled": {
+      st.running = true;
       const e = mapAgentError(d.error);
       if (e) st.retry = { error: e, attempt: Number(d.attempt) || 0 };
       return;
@@ -188,6 +256,18 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
     case "permission.replied":
       st.permissions = st.permissions.filter((x) => x.id !== str(d.requestID));
       return;
+    case "question.asked": {
+      const q = questionFromPayload(d);
+      if (q && !st.questions.some((x) => x.id === q.id)) st.questions.push(q);
+      return;
+    }
+    case "question.replied":
+    case "question.rejected":
+    case "question.answered": {
+      const qid = str(d.requestID) || str(d.id);
+      if (qid) st.questions = st.questions.filter((x) => x.id !== qid);
+      return;
+    }
     default:
       return;
   }
@@ -234,6 +314,9 @@ export function stateFromMessages(msgs: any[], running = false, roots?: string[]
  */
 export function mergeSnapshot(snapshot: ChatState, old: ChatState): ChatState {
   const st = snapshot;
+  if (st.running && old.questions.length > 0 && st.questions.length === 0) {
+    st.questions = old.questions;
+  }
   for (const m of old.messages) {
     if (m.kind === "notice" || (m.kind === "error" && m.id.startsWith("err-"))) st.messages.push(m);
     else if (m.kind === "user" && m.pending && !st.messages.some((x) => x.kind === "user" && x.text === m.text && !old.messages.some((o) => o.id === x.id))) {

@@ -58,25 +58,40 @@ export class ChatController {
   private sending = false;
 
   /** The one status line: Working / Reconnecting… / Agent stopped, restarting… / Agent unavailable [Restart]. */
-  status = $derived(chatStatus({ phase: this.phase, conn: this.reconnecting ? "reconnecting" : "live", agent: this.agent, running: this.chat.running, pendingPermissions: this.chat.permissions.length }));
+  status = $derived(chatStatus({ phase: this.phase, conn: this.reconnecting ? "reconnecting" : "live", agent: this.agent, running: this.chat.running, pendingPermissions: this.chat.permissions.length, pendingQuestions: this.chat.questions.length }));
 
   /** Called once when a live turn ends (succeeded, failed or interrupted), never per streamed token. The page refreshes the preview here. */
   onTurnEnd: (() => void) | null = null;
 
   private client: AgentClient;
+  private reconcileMs: number;
+  private stopReconcileMs: number;
+  private resyncBackoffMs: number;
+  private maxResyncRetries: number;
   private unsub: (ReturnType<AgentClient["subscribe"]>) | null = null;
   private starting: Promise<void> | null = null;
   private syncing = false;
   private dirty = false;
   private needsFinalSync = false;
+  private disposed = false;
   private reconnTimer: ReturnType<typeof setTimeout> | undefined;
+  private reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+  private reconciling = false;
+  private stopTimer: ReturnType<typeof setTimeout> | undefined;
+  private resyncRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private resyncAttempts = 0;
+  private childSessionIds = new Set<string>();
   private checking = false;
   private recovering: Promise<void> | null = null;
   private lastAutoRestart = 0;
   private onlineHandler = () => this.unsub?.nudge();
 
-  constructor(private workspaceId: string, client?: AgentClient) {
+  constructor(private workspaceId: string, client?: AgentClient, opts?: { reconcileMs?: number; stopReconcileMs?: number; resyncBackoffMs?: number; maxResyncRetries?: number }) {
     this.client = client ?? createAgentClient({ base: `/api/playgrounds/${workspaceId}/agent` });
+    this.reconcileMs = opts?.reconcileMs ?? 12_000;
+    this.stopReconcileMs = opts?.stopReconcileMs ?? 1_500;
+    this.resyncBackoffMs = opts?.resyncBackoffMs ?? 1_000;
+    this.maxResyncRetries = opts?.maxResyncRetries ?? 5;
   }
 
   /** Idempotent. Safe to call on every layout switch. */
@@ -102,6 +117,7 @@ export class ChatController {
     this.unsub ??= this.client.subscribe({
       onEvent: (ev) => this.onEvent(ev),
       onState: (s) => this.onConnState(s),
+      onConnect: () => { if (this.sessionId) { this.needsFinalSync = this.chat.running; void this.resync(); } },
       onReconnect: () => { this.needsFinalSync = this.chat.running; void this.resync(); },
       onFail: () => { void this.checkAgent(); },
     });
@@ -147,6 +163,81 @@ export class ChatController {
     } finally { this.loading = false; }
   }
 
+  private async refreshChildSessions(parentId: string) {
+    const sessions = await this.client.listSessions(50).catch(() => []);
+    if (this.disposed || this.sessionId !== parentId) return;
+    let added = true;
+    while (added) {
+      added = false;
+      for (const s of sessions) {
+        const pid = s.parentID ?? s.parentId;
+        if (s.id && s.id !== parentId && !this.childSessionIds.has(s.id) && (pid === parentId || (pid && this.childSessionIds.has(pid)))) {
+          this.childSessionIds.add(s.id);
+          added = true;
+        }
+      }
+    }
+  }
+
+  private async listAllPermissions(parentId: string): Promise<any[]> {
+    await this.refreshChildSessions(parentId);
+    const sids = [parentId, ...this.childSessionIds];
+    const lists = await Promise.all(
+      sids.map((sid) => this.client.listPermissions(sid).then((items) => items.map((p) => ({ ...p, sessionID: p?.sessionID ?? p?.sessionId ?? sid }))).catch(() => [] as any[])),
+    );
+    const seen = new Set<string>();
+    const out: any[] = [];
+    for (const items of lists) {
+      for (const p of items) {
+        if (!p?.id || seen.has(p.id)) continue;
+        seen.add(p.id);
+        out.push(p);
+      }
+    }
+    return out;
+  }
+
+  private syncReconcileTimer() {
+    if (this.disposed || !this.chat.running || !this.sessionId) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+      return;
+    }
+    if (this.reconcileTimer) return;
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = undefined;
+      void this.reconcileRunning();
+    }, this.reconcileMs);
+  }
+
+  private async reconcileRunning() {
+    if (this.disposed || !this.chat.running || !this.sessionId || this.sending || this.syncing || this.reconciling) {
+      this.syncReconcileTimer();
+      return;
+    }
+    this.reconciling = true;
+    const id = this.sessionId;
+    try {
+      const [active, perms] = await Promise.all([
+        this.client.activeSessionIds(),
+        this.listAllPermissions(id).catch(() => null),
+      ]);
+      if (this.disposed || this.sessionId !== id || !this.chat.running) return;
+      if (perms !== null) {
+        const sendingIds = new Set(this.chat.permissions.filter((p) => p.status === "sending").map((p) => p.id));
+        this.chat.permissions = perms
+          .map((p) => permissionFromPayload(p))
+          .filter((p): p is NonNullable<typeof p> => !!p)
+          .map((p) => (sendingIds.has(p.id) ? { ...p, status: "sending" as const } : p));
+      }
+      if (!active.has(id)) await this.resync();
+    } catch { /* transient poll failure: next tick retries */ }
+    finally {
+      this.reconciling = false;
+      this.syncReconcileTimer();
+    }
+  }
+
   /**
    * Rebuild the transcript from the server (history + whether a turn is still running + pending approvals).
    * Idempotent: replaces, never appends, so no message is duplicated. Events that arrive while a fetch is in flight
@@ -154,7 +245,7 @@ export class ChatController {
    */
   async resync() {
     const id = this.sessionId;
-    if (!id) return;
+    if (!id || this.disposed) return;
     if (this.syncing) { this.dirty = true; return; }
     this.syncing = true;
     try {
@@ -163,21 +254,41 @@ export class ChatController {
         const [msgs, active, perms] = await Promise.all([
           this.client.listMessages(id),
           this.client.activeSessionIds(),
-          this.client.listPermissions(id).catch(() => [] as any[]),
+          this.listAllPermissions(id).catch(() => [] as any[]),
         ]);
-        if (this.sessionId !== id) return;
+        if (this.disposed || this.sessionId !== id) return;
         const wasRunning = this.chat.running;
         if (!this.root) await this.loadRoot(); // an earlier attempt failed: try again now
         this.model = modelOf(msgs) ?? this.model;
         const next = mergeSnapshot(stateFromMessages(msgs, active.has(id), this.rootsOf()), this.chat);
         next.permissions = perms.map((p) => permissionFromPayload(p)).filter((p): p is NonNullable<typeof p> => !!p);
         this.chat = next;
+        this.resyncAttempts = 0;
+        clearTimeout(this.resyncRetryTimer);
+        this.resyncRetryTimer = undefined;
         // a turn that ended while we were away (its end event was missed): close it out so the edit cards appear
-        if (wasRunning && !next.running) void this.finishTurn();
+        if (wasRunning && !next.running) {
+          clearTimeout(this.stopTimer);
+          this.stopTimer = undefined;
+          void this.finishTurn();
+          this.onTurnEnd?.();
+        }
         if (!this.dirty) break;
       }
-    } catch { /* keep what we have; the stream will carry on */ }
-    finally { this.syncing = false; }
+    } catch {
+      if (!this.disposed && this.sessionId === id && this.resyncAttempts < this.maxResyncRetries) {
+        const delay = Math.min(16_000, this.resyncBackoffMs * 2 ** this.resyncAttempts++);
+        clearTimeout(this.resyncRetryTimer);
+        this.resyncRetryTimer = setTimeout(() => {
+          this.resyncRetryTimer = undefined;
+          if (!this.disposed && this.sessionId === id) void this.resync();
+        }, delay);
+      }
+    }
+    finally {
+      this.syncing = false;
+      this.syncReconcileTimer();
+    }
   }
 
   private userCount() { return this.chat.messages.filter((m) => m.kind === "user").length; }
@@ -202,7 +313,44 @@ export class ChatController {
   }
 
   private onEvent(ev: AgentEvent) {
-    if (!this.sessionId || ev.data?.sessionID !== this.sessionId) return;
+    if (!this.sessionId || this.disposed) return;
+    const evSid = typeof ev.data?.sessionID === "string" ? ev.data.sessionID : typeof ev.data?.sessionId === "string" ? ev.data.sessionId : "";
+    if (ev.type === "session.created" || ev.type === "session.updated") {
+      const s = ev.data?.session ?? ev.data;
+      const cid = typeof s?.id === "string" ? s.id : evSid;
+      const pid = typeof s?.parentID === "string" ? s.parentID : typeof s?.parentId === "string" ? s.parentId : "";
+      if (cid && cid !== this.sessionId && (pid === this.sessionId || (pid && this.childSessionIds.has(pid)))) {
+        this.childSessionIds.add(cid);
+      }
+    }
+    const isInteractiveAsk = ev.type === "permission.asked" || ev.type === "question.asked";
+    const isInteractiveReply = ev.type === "permission.replied" || ev.type === "question.replied" || ev.type === "question.rejected" || ev.type === "question.answered";
+    if (evSid !== this.sessionId) {
+      if (isInteractiveAsk) {
+        const pid = typeof ev.data?.parentID === "string" ? ev.data.parentID : typeof ev.data?.parentId === "string" ? ev.data.parentId : "";
+        const isKnownChild = (evSid && this.childSessionIds.has(evSid)) || pid === this.sessionId || (pid && this.childSessionIds.has(pid));
+        if (!isKnownChild) {
+          if (evSid && this.chat.running) {
+            const curSession = this.sessionId;
+            void this.client.getSession(evSid).then((s) => {
+              if (this.disposed || this.sessionId !== curSession || !s) return;
+              const spid = s.parentID ?? s.parentId;
+              if (spid === curSession || (spid && this.childSessionIds.has(spid))) {
+                this.childSessionIds.add(evSid);
+                applyEvent(this.chat, ev);
+              }
+            }).catch(() => {});
+          }
+          return;
+        }
+      } else if (isInteractiveReply) {
+        const reqId = typeof ev.data?.requestID === "string" ? ev.data.requestID : typeof ev.data?.id === "string" ? ev.data.id : "";
+        const matchesPending = !!reqId && (this.chat.permissions.some((p) => p.id === reqId) || this.chat.questions.some((q) => q.id === reqId));
+        if (!matchesPending && (!evSid || !this.childSessionIds.has(evSid))) return;
+      } else {
+        return;
+      }
+    }
     if (ev.type === "session.execution.started" && !this.snap) this.beginTurn();
     if (this.syncing) this.dirty = true;
     const was = this.chat.running;
@@ -210,7 +358,13 @@ export class ChatController {
     applyEvent(this.chat, ev);
     if (ev.type === "session.tool.success") void this.host?.syncNow(); // open editors follow the agent while it works
     if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") void this.finishTurn();
-    if (was && !this.chat.running) this.onTurnEnd?.();
+    if (was && !this.chat.running) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = undefined;
+      void this.finishTurn();
+      this.onTurnEnd?.();
+    }
+    this.syncReconcileTimer();
     // a turn that straddled a reconnect: settle the final text from history, which is authoritative
     if (this.needsFinalSync && /^session\.execution\.(succeeded|failed|interrupted)$/.test(ev.type)) {
       this.needsFinalSync = false;
@@ -250,6 +404,7 @@ export class ChatController {
       await this.resync();
       if (wasRunning) {
         this.chat.running = false;
+        this.syncReconcileTimer();
         void this.finishTurn(); // files the agent changed before it died still get their cards
         this.chat.messages.push({ kind: "notice", id: `note-${Date.now().toString(36)}-${nid++}`, text: "The agent restarted, so its last reply may be unfinished. Send your message again if you need to." });
       }
@@ -285,12 +440,14 @@ export class ChatController {
       local = addPendingUser(this.chat, text);
       this.beginTurn();
       this.chat.running = true; // optimistic: the "working" indicator shows at once
+      this.syncReconcileTimer();
       const serverId = await this.client.sendPrompt(this.sessionId, text);
       adoptUserId(this.chat, local, serverId);
     } catch (e) {
       if (local) failPendingUser(this.chat, local);
       this.snap = null;
       this.chat.running = false;
+      this.syncReconcileTimer();
       if (e instanceof AgentApiError && (e.status === 502 || e.status === 503)) {
         // the agent went away under us: say so plainly and let the recovery path take over
         this.chat.messages.push({ kind: "notice", id: `note-${Date.now().toString(36)}-${nid++}`, text: "That message was not sent because the agent had stopped. Send it again once it is back." });
@@ -300,11 +457,21 @@ export class ChatController {
   }
 
   async stop() {
-    if (!this.sessionId || !this.chat.running) return;
-    try { await this.client.interrupt(this.sessionId); }
-    catch (e) { pushError(this.chat, mapRequestError(e)); }
-    // the `execution.interrupted` event ends the turn; if the stream is down, resync settles it
-    if (this.conn !== "live") await this.resync();
+    const id = this.sessionId;
+    if (!id || !this.chat.running) return;
+    let err = false;
+    try { await this.client.interrupt(id); }
+    catch (e) { err = true; pushError(this.chat, mapRequestError(e)); }
+    if (this.conn !== "live" || err) {
+      await this.resync();
+      return;
+    }
+    // Even with a live stream, the server may already be idle and emit no interrupt event: reconcile shortly if still running.
+    clearTimeout(this.stopTimer);
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = undefined;
+      if (!this.disposed && this.sessionId === id && this.chat.running) void this.resync();
+    }, this.stopReconcileMs);
   }
 
   /** Answer an approval card. */
@@ -313,8 +480,9 @@ export class ChatController {
     const p = this.chat.permissions.find((x) => x.id === requestId);
     if (!id || !p || p.status === "sending") return;
     p.status = "sending";
+    const targetSessionId = p.sessionId || id;
     try {
-      await this.client.replyPermission(id, requestId, decision);
+      await this.client.replyPermission(targetSessionId, requestId, decision);
       this.chat.permissions = this.chat.permissions.filter((x) => x.id !== requestId);
     } catch (e) {
       if (e instanceof AgentApiError && e.status >= 400 && e.status < 500) {
@@ -328,19 +496,68 @@ export class ChatController {
     }
   }
 
+  /** Answer an interactive question card. */
+  async answerQuestion(requestId: string, answers: string[][]) {
+    const id = this.sessionId;
+    const q = this.chat.questions.find((x) => x.id === requestId);
+    if (!id || !q || q.status === "sending" || !this.client.replyQuestion) return;
+    q.status = "sending";
+    try {
+      await this.client.replyQuestion(requestId, answers);
+      this.chat.questions = this.chat.questions.filter((x) => x.id !== requestId);
+    } catch (e) {
+      if (e instanceof AgentApiError && e.status >= 400 && e.status < 500) {
+        this.chat.questions = this.chat.questions.filter((x) => x.id !== requestId);
+        void this.resync();
+      } else {
+        q.status = "pending";
+        pushError(this.chat, mapRequestError(e));
+      }
+    }
+  }
+
+  /** Dismiss an interactive question card. */
+  async dismissQuestion(requestId: string) {
+    const id = this.sessionId;
+    const q = this.chat.questions.find((x) => x.id === requestId);
+    if (!id || !q || q.status === "sending" || !this.client.rejectQuestion) return;
+    q.status = "sending";
+    try {
+      await this.client.rejectQuestion(requestId);
+      this.chat.questions = this.chat.questions.filter((x) => x.id !== requestId);
+    } catch (e) {
+      if (e instanceof AgentApiError && e.status >= 400 && e.status < 500) {
+        this.chat.questions = this.chat.questions.filter((x) => x.id !== requestId);
+        void this.resync();
+      } else {
+        q.status = "pending";
+        pushError(this.chat, mapRequestError(e));
+      }
+    }
+  }
+
   /** Fresh conversation: stop anything running, forget the stored session, empty transcript. */
   async newConversation() {
     const old = this.sessionId;
     this.sessionId = null;
     this.chat = newChatState(this.rootsOf());
     this.turnChanged = {}; this.snap = null; this.model = null;
+    this.childSessionIds.clear();
+    this.resyncAttempts = 0;
+    clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
+    clearTimeout(this.stopTimer); this.stopTimer = undefined;
+    clearTimeout(this.resyncRetryTimer); this.resyncRetryTimer = undefined;
     writeSessionId(this.workspaceId, null);
     if (old) { try { await this.client.interrupt(old); } catch { /* idle already */ } }
   }
 
   dispose() {
+    this.disposed = true;
     this.unsub?.(); this.unsub = null;
     clearTimeout(this.reconnTimer);
+    clearTimeout(this.reconcileTimer);
+    clearTimeout(this.stopTimer);
+    clearTimeout(this.resyncRetryTimer);
     if (typeof window !== "undefined") window.removeEventListener("online", this.onlineHandler);
   }
 }

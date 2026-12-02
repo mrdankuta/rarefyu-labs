@@ -7,6 +7,7 @@
   import { copyButtons } from "$lib/agent/copy";
   import Collapsible from "./Collapsible.svelte";
   import PermissionCard from "./PermissionCard.svelte";
+  import QuestionCard from "./QuestionCard.svelte";
 
   let { ctl }: { ctl: ChatController } = $props();
   let draft = $state("");
@@ -39,7 +40,7 @@
   }
   $effect(() => {
     // re-run on any transcript change (text deltas included) and keep the latest in view
-    ctl.chat.messages.length; ctl.chat.running; ctl.chat.retry; ctl.chat.permissions.length;
+    ctl.chat.messages.length; ctl.chat.running; ctl.chat.retry; ctl.chat.permissions.length; ctl.chat.questions.length;
     for (const m of ctl.chat.messages) if (m.kind === "assistant") for (const p of m.parts) if (p.type === "text") p.text.length;
     if (stick) tick().then(() => { if (list) list.scrollTop = list.scrollHeight; });
   });
@@ -112,6 +113,9 @@
     {/if}
     {#each ctl.chat.permissions as perm (perm.id)}
       <PermissionCard {perm} onanswer={(d) => ctl.answerPermission(perm.id, d)} />
+    {/each}
+    {#each ctl.chat.questions as q (q.id)}
+      <QuestionCard question={q} onanswer={(a) => ctl.answerQuestion(q.id, a)} ondismiss={() => ctl.dismissQuestion(q.id)} />
     {/each}
   </div>
 

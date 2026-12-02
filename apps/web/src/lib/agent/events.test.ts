@@ -83,6 +83,46 @@ describe("applyEvent (shapes captured from opencode 2.4.1)", () => {
     const st = run(newChatState(), [ev("session.inbox.enqueued", { inboxID: "msg_u2", item: { type: "user", payload: { text: "from terminal" } } }), ev("session.usage.updated"), ev("session.renamed", { title: "t" })]);
     expect(st.messages).toEqual([{ kind: "user", id: "msg_u2", text: "from terminal" }]);
   });
+
+  test("live turn-end events finalize lingering running tool spinners", () => {
+    for (const end of ["session.execution.succeeded", "session.execution.interrupted", "session.execution.failed"]) {
+      const st = run(newChatState(), [
+        ev("session.execution.started"),
+        ev("session.tool.input.started", { assistantMessageID: A, id: "t1", name: "bash" }),
+        ev(end, end.endsWith("failed") ? { error: { type: "aborted" } } : {}),
+      ]);
+      expect(st.running).toBe(false);
+      expect((st.messages[0] as any).parts[0].status).toBe("error");
+    }
+  });
+
+  test("session.step.failed (non-abort) clears running, finalizes tools, pushes deduped error", () => {
+    const st = run(newChatState(), [
+      ev("session.execution.started"),
+      ev("session.tool.input.started", { assistantMessageID: A, id: "t1", name: "bash" }),
+      ev("session.step.failed", { assistantMessageID: A, error: { type: "provider.internal", status: 500 } }),
+      ev("session.execution.failed", { error: { type: "provider.internal", status: 500 } }),
+    ]);
+    expect(st.running).toBe(false);
+    expect((st.messages[0] as any).parts[0].status).toBe("error");
+    expect(st.messages.filter((m) => m.kind === "error")).toHaveLength(1);
+    expect(st.messages.at(-1)).toMatchObject({ kind: "error", error: ERR.model });
+  });
+
+  test("question.asked adds a question card; question.replied / rejected removes it", () => {
+    const st = run(newChatState(), [
+      ev("session.execution.started"),
+      ev("question.asked", { id: "q1", questions: [{ header: "Choice", question: "Which one?", options: [{ label: "A" }] }] }),
+    ]);
+    expect(st.questions).toHaveLength(1);
+    expect(st.questions[0]).toMatchObject({ id: "q1", status: "pending" });
+    applyEvent(st, ev("question.replied", { requestID: "q1" }));
+    expect(st.questions).toHaveLength(0);
+    applyEvent(st, ev("question.asked", { id: "q2", question: "Proceed?" }));
+    expect(st.questions).toHaveLength(1);
+    applyEvent(st, ev("question.rejected", { requestID: "q2" }));
+    expect(st.questions).toHaveLength(0);
+  });
 });
 
 describe("toolLabel", () => {

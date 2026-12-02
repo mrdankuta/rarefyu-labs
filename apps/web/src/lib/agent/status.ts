@@ -14,6 +14,7 @@ export interface StatusInput {
   agent: AgentHealth;
   running: boolean;
   pendingPermissions: number;
+  pendingQuestions?: number;
 }
 
 export function chatStatus(i: StatusInput): ChatStatus {
@@ -21,7 +22,7 @@ export function chatStatus(i: StatusInput): ChatStatus {
   if (i.agent === "unavailable" || i.phase === "failed") return { kind: "unavailable", text: "Agent unavailable", restart: true };
   if (i.phase === "idle" || i.phase === "starting") return { kind: "starting", text: "Starting the agent…" };
   if (i.conn === "reconnecting") return { kind: "reconnecting", text: "Reconnecting…" };
-  if (i.pendingPermissions > 0) return { kind: "waiting", text: "Waiting for your answer" };
+  if (i.pendingPermissions > 0 || (i.pendingQuestions ?? 0) > 0) return { kind: "waiting", text: "Waiting for your answer" };
   if (i.running) return { kind: "working", text: "Working" };
   return { kind: "idle", text: "" };
 }

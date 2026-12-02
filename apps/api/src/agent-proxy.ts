@@ -32,6 +32,8 @@ export interface AgentRouteDeps {
   keyed?(id: string): boolean;
   /** Test-only (E2E_TEST_HOOKS=1): lets a browser test crash the workspace's agent server. Never set in production. */
   testHooks?: boolean;
+  /** Interval for SSE `: keepalive\n\n` comments when upstream is silent (default 25000ms). */
+  keepaliveMs?: number;
 }
 
 const HOP = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"];
@@ -72,7 +74,10 @@ export function upstreamHeaders(incoming: Headers, t: AgentTarget): Headers {
   return h;
 }
 
-async function stream(res: Response): Promise<Response> {
+const SSE_KEEPALIVE_MS = 25_000;
+const KEEPALIVE_FRAME = new TextEncoder().encode(": keepalive\n\n");
+
+async function stream(res: Response, opts?: { onClose?: () => void; keepaliveMs?: number }): Promise<Response> {
   const h = new Headers(res.headers);
   h.delete("set-cookie"); // upstream must never set cookies on our origin
   h.delete("content-encoding");
@@ -88,23 +93,50 @@ async function stream(res: Response): Promise<Response> {
   }
   if (res.body && (h.get("content-type") ?? "").includes("text/event-stream")) {
     const redact = createSseRedactor();
+    const keepaliveMs = opts?.keepaliveMs ?? SSE_KEEPALIVE_MS;
     // When the agent server dies mid-stream the upstream body errors. End OUR response cleanly instead of aborting
     // it: an abrupt close can be swallowed by an intermediate proxy (the dev proxy keeps the socket open), leaving the
     // browser's stream silently dead. A clean end makes the client reconnect, learn the server is gone and recover.
     const reader = res.body.getReader();
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      opts?.onClose?.();
+    };
     body = new ReadableStream({
-      async pull(c) {
-        try {
-          for (;;) { // a partial frame produces nothing yet: keep reading until a whole frame can go out
-            const { done, value } = await reader.read();
-            if (done) { c.close(); return; }
-            const out = redact.push(value);
-            if (out) { c.enqueue(out); return; }
+      start(c) {
+        const arm = () => {
+          clearTimeout(timer);
+          if (closed || keepaliveMs <= 0) return;
+          timer = setTimeout(() => {
+            if (closed) return;
+            try { c.enqueue(KEEPALIVE_FRAME); arm(); } catch { cleanup(); }
+          }, keepaliveMs);
+        };
+        arm();
+        void (async () => {
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done || closed) break;
+              const out = redact.push(value);
+              if (out && !closed) { c.enqueue(out); arm(); }
+            }
+          } catch { /* upstream died mid-stream: close cleanly so client reconnects */ }
+          finally {
+            const wasClosed = closed;
+            cleanup();
+            if (!wasClosed) { try { c.close(); } catch { /* already closed */ } }
           }
-        }
-        catch { try { c.close(); } catch { /* already closed */ } }
+        })();
       },
-      cancel(reason) { return reader.cancel(reason).catch(() => {}); },
+      cancel(reason) {
+        cleanup();
+        return reader.cancel(reason).catch(() => {});
+      },
     });
   }
   return new Response(body, { status: res.status, statusText: res.statusText, headers: h });
@@ -175,7 +207,7 @@ export function agentRoutes(deps: AgentRouteDeps) {
       init.duplex = "half";
     }
     try {
-      const res = await stream(await fetch(`${t.origin}${path}${url.search}`, init));
+      const res = await stream(await fetch(`${t.origin}${path}${url.search}`, init), { onClose: untrack, keepaliveMs: deps.keepaliveMs });
       // Only streams stay open past this handler; everything else is done now.
       if (!(res.headers.get("content-type") ?? "").includes("text/event-stream")) untrack();
       return res;
