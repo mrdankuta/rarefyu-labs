@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { addPendingUser, adoptUserId, applyEvent, newChatState, stateFromMessages, toolLabel, type AgentEvent, type ChatState } from "./events";
+import { addPendingUser, adoptUserId, applyEvent, mergeSnapshot, newChatState, stateFromMessages, toolLabel, type AgentEvent, type ChatState } from "./events";
 import { ERR } from "./errors";
 
 const ev = (type: string, data: Record<string, unknown> = {}): AgentEvent => ({ type, data: { sessionID: "ses_1", ...data } });
@@ -79,9 +79,22 @@ describe("applyEvent (shapes captured from opencode 2.4.1)", () => {
     expect(st.messages).toHaveLength(1);
   });
 
-  test("prompt from elsewhere (other surface) is added; unknown events ignored", () => {
-    const st = run(newChatState(), [ev("session.inbox.enqueued", { inboxID: "msg_u2", item: { type: "user", payload: { text: "from terminal" } } }), ev("session.usage.updated"), ev("session.renamed", { title: "t" })]);
+  test("prompt from elsewhere (other surface) is added; session.renamed updates title; unknown events ignored", () => {
+    const st = run(newChatState(), [
+      ev("session.inbox.enqueued", { inboxID: "msg_u2", item: { type: "user", payload: { text: "from terminal" } } }),
+      ev("session.usage.updated"),
+      ev("session.renamed", { title: "Auto-generated title" }),
+      ev("session.unknown.event"),
+    ]);
     expect(st.messages).toEqual([{ kind: "user", id: "msg_u2", text: "from terminal" }]);
+    expect(st.title).toBe("Auto-generated title");
+  });
+
+  test("mergeSnapshot preserves live title across resync", () => {
+    const old = newChatState();
+    applyEvent(old, ev("session.renamed", { title: "My live title" }));
+    const merged = mergeSnapshot(stateFromMessages([{ id: "u1", type: "user", text: "hi" }]), old);
+    expect(merged.title).toBe("My live title");
   });
 
   test("live turn-end events finalize lingering running tool spinners", () => {

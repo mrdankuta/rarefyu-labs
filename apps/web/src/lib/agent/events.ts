@@ -39,6 +39,8 @@ export interface ChatState {
   permissions: UiPermission[];
   /** Interactive questions the agent is waiting on (`question.asked`). */
   questions: UiQuestion[];
+  /** Live or restored conversation title (`session.renamed`). */
+  title?: string;
   /** The agent server's working directory (the workspace root), once known. Tool-call paths are shown relative to it. */
   roots?: string[];
 }
@@ -268,6 +270,11 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
       if (qid) st.questions = st.questions.filter((x) => x.id !== qid);
       return;
     }
+    case "session.renamed": {
+      const title = str(d.title).trim();
+      if (title) st.title = title;
+      return;
+    }
     default:
       return;
   }
@@ -314,6 +321,7 @@ export function stateFromMessages(msgs: any[], running = false, roots?: string[]
  */
 export function mergeSnapshot(snapshot: ChatState, old: ChatState): ChatState {
   const st = snapshot;
+  if (!st.title && old.title) st.title = old.title;
   if (st.running && old.questions.length > 0 && st.questions.length === 0) {
     st.questions = old.questions;
   }

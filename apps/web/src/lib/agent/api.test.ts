@@ -46,6 +46,23 @@ describe("client paths and error handling", () => {
     const { c } = mk(() => Response.json({}, { status: 404 }));
     expect(await c.getSession("ses_gone")).toBeNull();
   });
+  test("listSessions, renameSession, and deleteSession call the expected endpoints", async () => {
+    const { c, calls } = mk((u, init) => {
+      if (init?.method === "GET" || !init?.method) return Response.json({ data: [{ id: "ses_1", title: "First" }] });
+      return new Response(null, { status: 204 });
+    });
+    expect(await c.listSessions(10)).toEqual([{ id: "ses_1", title: "First" }]);
+    expect(calls[0]!.url).toBe("/api/playgrounds/p1/agent/api/session?limit=10&order=desc");
+
+    await c.renameSession("ses_1", "Updated title");
+    expect(calls[1]!.url).toBe("/api/playgrounds/p1/agent/api/session/ses_1");
+    expect(calls[1]!.init?.method).toBe("PATCH");
+    expect(JSON.parse(calls[1]!.init!.body as string)).toEqual({ title: "Updated title" });
+
+    await c.deleteSession("ses_1");
+    expect(calls[2]!.url).toBe("/api/playgrounds/p1/agent/api/session/ses_1");
+    expect(calls[2]!.init?.method).toBe("DELETE");
+  });
   test("subscribe reconnects after a drop and asks for a resync", async () => {
     let n = 0;
     const states: string[] = [];

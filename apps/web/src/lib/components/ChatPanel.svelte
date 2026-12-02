@@ -8,14 +8,25 @@
   import Collapsible from "./Collapsible.svelte";
   import PermissionCard from "./PermissionCard.svelte";
   import QuestionCard from "./QuestionCard.svelte";
+  import { formatRelativeTime, sessionDisplayTitle } from "$lib/agent/sessions";
 
   let { ctl }: { ctl: ChatController } = $props();
   let draft = $state("");
   let list: HTMLDivElement | undefined = $state();
   let stick = true; // follow the stream unless the student scrolled up
 
+  let drawerOpen = $state(false);
+  let now = $state(Date.now());
+  let renamingId = $state<string | null>(null);
+  let renameDraft = $state("");
+  let renameBusy = $state(false);
+  let deletingId = $state<string | null>(null);
+  let deleteBusy = $state(false);
+  let renameInput = $state<HTMLInputElement | undefined>(undefined);
+
   const ready = $derived(ctl.phase === "ready" && ctl.agent === "up");
   const busy = $derived(ctl.chat.running);
+  const activeTitle = $derived((ctl.chat.title || ctl.sessions.find((s) => s.id === ctl.sessionId)?.title || "").trim());
   // Edit cards: drawn under the last assistant message of each finished turn.
   const cardsAt = $derived.by(() => {
     const out = new Map<string, Card[]>();
@@ -58,14 +69,179 @@
   function onKey(e: KeyboardEvent) {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void submit(); }
   }
+
+  function toggleDrawer() {
+    drawerOpen = !drawerOpen;
+    renamingId = null;
+    deletingId = null;
+    if (drawerOpen) {
+      now = Date.now();
+      void ctl.loadSessions();
+    }
+  }
+  async function pickSession(id: string) {
+    if (renamingId || deletingId) return;
+    drawerOpen = false;
+    await ctl.selectSession(id);
+  }
+  function startRename(id: string, currentTitle?: string) {
+    deletingId = null;
+    renamingId = id;
+    renameDraft = currentTitle?.trim() || "";
+    void tick().then(() => renameInput?.focus());
+  }
+  async function commitRename() {
+    if (!renamingId || renameBusy) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) return;
+    renameBusy = true;
+    const ok = await ctl.renameSession(renamingId, trimmed);
+    renameBusy = false;
+    if (ok) {
+      renamingId = null;
+      renameDraft = "";
+    }
+  }
+  function cancelRename() {
+    renamingId = null;
+    renameDraft = "";
+  }
+  function startDelete(id: string) {
+    renamingId = null;
+    deletingId = id;
+  }
+  async function confirmDelete(id: string) {
+    if (deleteBusy) return;
+    deleteBusy = true;
+    const ok = await ctl.deleteSession(id);
+    deleteBusy = false;
+    if (ok) deletingId = null;
+  }
+  function cancelDelete() {
+    deletingId = null;
+  }
+  function onDrawerKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && !renamingId && !deletingId) {
+      e.stopPropagation();
+      drawerOpen = false;
+    }
+  }
 </script>
 
 <div class="chat">
   <div class="top">
     <span class="ttl">Agent chat</span>
+    {#if activeTitle}
+      <span class="cur-title" title={activeTitle}>{activeTitle}</span>
+    {/if}
     <span class="sp"></span>
-    <button class="ghost" onclick={() => ctl.newConversation()} disabled={!ready || (empty && !busy)} title="Start a fresh conversation">New conversation</button>
+    <button
+      type="button"
+      class="ghost sess-btn"
+      aria-expanded={drawerOpen}
+      aria-controls="chat-sessions-drawer"
+      onclick={toggleDrawer}
+      disabled={!ready}
+      title="View and switch previous conversations"
+    >
+      Conversations{#if ctl.sessions.length > 0}<span class="cnt">{ctl.sessions.length}</span>{/if}
+      <span class="chev" aria-hidden="true">{drawerOpen ? "▴" : "▾"}</span>
+    </button>
+    <button class="ghost" onclick={() => { drawerOpen = false; void ctl.newConversation(); }} disabled={!ready || (empty && !busy)} title="Start a fresh conversation">New conversation</button>
   </div>
+
+  {#if drawerOpen}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div id="chat-sessions-drawer" class="drawer" role="region" aria-label="Conversations" onkeydown={onDrawerKey}>
+      <div class="drawer-hd">
+        <span class="drawer-ttl">Previous conversations</span>
+        <div class="drawer-acts">
+          <button
+            type="button"
+            class="mini-btn"
+            onclick={() => { drawerOpen = false; void ctl.newConversation(); }}
+            disabled={!ready}
+          >+ New</button>
+          <button type="button" class="icon-btn" aria-label="Close conversations" onclick={() => { drawerOpen = false; }}>✕</button>
+        </div>
+      </div>
+
+      {#if ctl.sessionsLoading && ctl.sessions.length === 0}
+        <div class="drawer-empty"><span class="spin sm" aria-hidden="true"></span> Loading conversations…</div>
+      {:else if ctl.sessions.length === 0}
+        <div class="drawer-empty">No previous conversations yet. Send a message to start one.</div>
+      {:else}
+        <ul class="sess-list" role="list">
+          {#each ctl.sessions as s (s.id)}
+            {@const isCurrent = s.id === ctl.sessionId}
+            {@const isRunning = ctl.activeSessions.has(s.id) || (isCurrent && busy)}
+            {@const rel = formatRelativeTime(s.time?.updated ?? s.time?.created, now)}
+            <li class="sess-item" class:current={isCurrent}>
+              {#if renamingId === s.id}
+                <form class="rename-form" onsubmit={(e) => { e.preventDefault(); void commitRename(); }}>
+                  <input
+                    bind:this={renameInput}
+                    bind:value={renameDraft}
+                    class="rename-in"
+                    type="text"
+                    aria-label="Conversation title"
+                    placeholder="Conversation title"
+                    disabled={renameBusy}
+                    onkeydown={(e) => { if (e.key === "Escape") { e.preventDefault(); cancelRename(); } }}
+                  />
+                  <button type="submit" class="mini-btn accent" disabled={renameBusy || !renameDraft.trim()}>Save</button>
+                  <button type="button" class="mini-btn" onclick={cancelRename} disabled={renameBusy}>Cancel</button>
+                </form>
+              {:else if deletingId === s.id}
+                <div class="del-confirm">
+                  <span class="del-msg">Delete "{sessionDisplayTitle(s)}"?</span>
+                  <div class="del-acts">
+                    <button type="button" class="mini-btn danger" onclick={() => confirmDelete(s.id)} disabled={deleteBusy}>Delete</button>
+                    <button type="button" class="mini-btn" onclick={cancelDelete} disabled={deleteBusy}>Cancel</button>
+                  </div>
+                </div>
+              {:else}
+                <button
+                  type="button"
+                  class="sess-pick"
+                  aria-current={isCurrent ? "true" : undefined}
+                  onclick={() => pickSession(s.id)}
+                >
+                  <span class="sess-main">
+                    <span class="sess-title">{sessionDisplayTitle(s)}</span>
+                    <span class="sess-meta">
+                      {#if isRunning}
+                        <span class="badge run"><i class="spin sm" aria-hidden="true"></i> Running</span>
+                      {:else if isCurrent}
+                        <span class="badge active">Active</span>
+                      {/if}
+                      {#if rel}<span class="sess-time">{rel}</span>{/if}
+                    </span>
+                  </span>
+                </button>
+                <div class="sess-ops">
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="Rename conversation"
+                    title="Rename conversation"
+                    onclick={() => startRename(s.id, s.title)}
+                  >✎</button>
+                  <button
+                    type="button"
+                    class="icon-btn danger"
+                    aria-label="Delete conversation"
+                    title="Delete conversation"
+                    onclick={() => startDelete(s.id)}
+                  >🗑</button>
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
 
   {#if ctl.fatal}
     <div class="banner err" role="alert"><b>{ctl.fatal.title}</b><span>{ctl.fatal.hint}</span></div>
@@ -142,13 +318,46 @@
 
 <style>
   .chat{display:flex;flex-direction:column;min-height:0;height:100%;font-size:13.5px;line-height:1.5;color:var(--text)}
-  .top{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);flex:none}
-  .ttl{font:600 12px var(--display);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .top{display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);flex:none;min-width:0}
+  .ttl{font:600 12px var(--display);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);flex:none}
+  .cur-title{font-size:12px;color:var(--text);opacity:.85;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:180px}
   .sp{flex:1}
-  .ghost{height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--border);background:none;color:var(--text);font:500 12px var(--sans);cursor:pointer;transition:border-color .12s,background .12s}
+  .ghost{height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--border);background:none;color:var(--text);font:500 12px var(--sans);cursor:pointer;transition:border-color .12s,background .12s;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex:none}
   .ghost:hover:not(:disabled){border-color:var(--accent);background:var(--accent-soft)}
   .ghost:active:not(:disabled){background:var(--accent-soft);transform:translateY(1px)}
   .ghost:disabled{opacity:.5;cursor:not-allowed}
+  .cnt{padding:0 5px;border-radius:999px;background:var(--surface2);border:1px solid var(--border);font-size:11px;line-height:1.4;color:var(--muted)}
+  .chev{font-size:10px;color:var(--muted)}
+  .drawer{border-bottom:1px solid var(--border);background:var(--surface2);padding:8px 10px;display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;flex:none}
+  .drawer-hd{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .drawer-ttl{font:600 11.5px var(--display);letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+  .drawer-acts{display:flex;align-items:center;gap:4px}
+  .drawer-empty{display:flex;align-items:center;gap:8px;padding:10px 6px;color:var(--muted);font-size:12.5px}
+  .sess-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+  .sess-item{display:flex;align-items:center;gap:4px;border:1px solid var(--border);border-radius:8px;background:var(--surface);padding:2px 4px 2px 2px;transition:border-color .12s,background .12s}
+  .sess-item.current{border-color:var(--accent);background:var(--accent-soft)}
+  .sess-pick{flex:1;min-width:0;text-align:left;background:none;border:0;color:var(--text);padding:5px 8px;cursor:pointer;font:inherit;border-radius:6px}
+  .sess-pick:hover{background:rgba(255,255,255,.04)}
+  .sess-main{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .sess-title{font-size:12.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sess-meta{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
+  .badge{display:inline-flex;align-items:center;gap:4px;padding:0 6px;border-radius:999px;font-size:10.5px;font-weight:600;line-height:1.5}
+  .badge.active{background:var(--accent);color:var(--accent-ink)}
+  .badge.run{background:var(--surface2);border:1px solid var(--accent);color:var(--text)}
+  .sess-ops{display:flex;align-items:center;gap:2px;flex:none}
+  .icon-btn{width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;border:1px solid transparent;border-radius:6px;background:none;color:var(--muted);cursor:pointer;font-size:12px}
+  .icon-btn:hover:not(:disabled){color:var(--text);border-color:var(--border);background:var(--surface2)}
+  .icon-btn.danger:hover:not(:disabled){color:var(--danger);border-color:var(--danger);background:var(--danger-soft)}
+  .mini-btn{height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);font:500 11.5px var(--sans);cursor:pointer;white-space:nowrap}
+  .mini-btn:hover:not(:disabled){border-color:var(--accent);background:var(--accent-soft)}
+  .mini-btn.accent{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}
+  .mini-btn.danger{background:var(--danger);color:var(--bg);border-color:transparent;font-weight:600}
+  .mini-btn:disabled{opacity:.5;cursor:not-allowed}
+  .rename-form{display:flex;align-items:center;gap:4px;width:100%;padding:4px}
+  .rename-in{flex:1;min-width:0;height:26px;padding:0 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface2);color:var(--text);font:12.5px var(--sans)}
+  .del-confirm{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:4px 6px}
+  .del-msg{font-size:12px;color:var(--danger);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .del-acts{display:flex;align-items:center;gap:4px;flex:none}
   .banner{display:flex;flex-wrap:wrap;gap:2px 8px;align-items:center;margin:10px 12px 0;padding:9px 12px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);font-size:12.5px}
   .banner span{color:var(--muted)}
   .banner.err{background:var(--danger-soft);border-color:var(--danger)}

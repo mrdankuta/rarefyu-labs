@@ -9,7 +9,7 @@ import type { AgentEvent } from "./events";
 
 export type AgentState = "stopped" | "starting" | "healthy" | "unhealthy";
 export interface AgentStatus { state: AgentState; version?: string; /** Server-side: this workspace has a class seat (model key). Never the key itself. */ keyed?: boolean }
-export interface SessionInfo { id: string; parentID?: string; parentId?: string; title?: string; time?: { created?: number; updated?: number } }
+export interface SessionInfo { id: string; parentID?: string; parentId?: string; title?: string; time?: { created?: number; updated?: number; idle?: number; busy?: number } }
 
 /** Endpoint paths relative to the per-workspace proxy base. */
 export const PATHS = {
@@ -36,6 +36,8 @@ export interface AgentClient {
   createSession(): Promise<SessionInfo>;
   listSessions(limit?: number): Promise<SessionInfo[]>;
   getSession(id: string): Promise<SessionInfo | null>;
+  renameSession(id: string, title: string): Promise<void>;
+  deleteSession(id: string): Promise<void>;
   /** Returns the id OpenCode gave the user message. */
   sendPrompt(sessionId: string, text: string): Promise<string>;
   interrupt(sessionId: string): Promise<void>;
@@ -134,6 +136,8 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
       try { return (await call<{ data: SessionInfo }>(PATHS.session(id))).data; }
       catch (e) { if (e instanceof AgentApiError && (e.status === 404 || e.status === 400)) return null; throw e; }
     },
+    async renameSession(id, title) { await call(PATHS.session(id), json("PATCH", { title })); },
+    async deleteSession(id) { await call(PATHS.session(id), { method: "DELETE" }); },
     async sendPrompt(sessionId, text) {
       const r = await call<{ data: { id: string } }>(PATHS.prompt(sessionId), json("POST", { text }));
       return r.data.id;

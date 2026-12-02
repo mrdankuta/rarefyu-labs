@@ -3,10 +3,11 @@
 //
 // Resilience (#55): a dropped stream reconnects with backoff and re-syncs from history; a dead agent server is
 // restarted once automatically and then on request; every state maps to one plain-language status line (status.ts).
-import { createAgentClient, type AgentClient, type ConnState } from "./api";
+import { createAgentClient, type AgentClient, type ConnState, type SessionInfo } from "./api";
 import { addPendingUser, adoptUserId, applyEvent, failPendingUser, mergeSnapshot, modelOf, newChatState, pushError, stateFromMessages, type AgentEvent } from "./events";
 import { AgentApiError, mapRequestError, type UiError } from "./errors";
 import { permissionFromPayload } from "./permissions";
+import { filterTopLevelSessions } from "./sessions";
 import { chatStatus, type AgentHealth } from "./status";
 import { readSessionId, writeSessionId } from "./storage";
 import { changedSince, type EditHost } from "./edits";
@@ -38,6 +39,11 @@ export class ChatController {
   loading = $state(false);
   /** Model the active session actually used (from its latest assistant message), e.g. "deepseek-v4.1-flash-free". Null until known. */
   model = $state<string | null>(null);
+  /** Top-level conversation sessions persisted by the agent server (newest first). */
+  sessions = $state<SessionInfo[]>([]);
+  /** Session IDs currently running a turn on the server. */
+  activeSessions = $state<Set<string>>(new Set());
+  sessionsLoading = $state(false);
 
   /** The latest turn failed because the provider rejected the key: the header chip must not say "ready". */
   get keyRejected(): boolean {
@@ -123,6 +129,7 @@ export class ChatController {
     });
     if (typeof window !== "undefined") window.addEventListener("online", this.onlineHandler);
     await this.restore();
+    await this.loadSessions();
     this.phase = "ready";
   }
 
@@ -157,10 +164,36 @@ export class ChatController {
       const s = await this.client.getSession(id);
       if (!s) { writeSessionId(this.workspaceId, null); return; }
       this.sessionId = id;
+      if (s.title) this.chat.title = s.title;
       await this.resync();
     } catch (e) {
       this.fatal = mapRequestError(e);
     } finally { this.loading = false; }
+  }
+
+  /** Fetch top-level conversation sessions and active running IDs from the server. */
+  async loadSessions(limit = 50): Promise<SessionInfo[]> {
+    if (this.disposed) return this.sessions;
+    this.sessionsLoading = true;
+    try {
+      const [raw, active] = await Promise.all([
+        this.client.listSessions(limit),
+        this.client.activeSessionIds().catch(() => new Set<string>()),
+      ]);
+      if (this.disposed) return this.sessions;
+      const list = filterTopLevelSessions(raw);
+      this.sessions = list;
+      this.activeSessions = new Set(active);
+      if (this.sessionId && !this.chat.title) {
+        const cur = list.find((s) => s.id === this.sessionId);
+        if (cur?.title) this.chat.title = cur.title;
+      }
+      return list;
+    } catch {
+      return this.sessions;
+    } finally {
+      this.sessionsLoading = false;
+    }
   }
 
   private async refreshChildSessions(parentId: string) {
@@ -260,6 +293,7 @@ export class ChatController {
         const wasRunning = this.chat.running;
         if (!this.root) await this.loadRoot(); // an earlier attempt failed: try again now
         this.model = modelOf(msgs) ?? this.model;
+        this.activeSessions = new Set(active);
         const next = mergeSnapshot(stateFromMessages(msgs, active.has(id), this.rootsOf()), this.chat);
         next.permissions = perms.map((p) => permissionFromPayload(p)).filter((p): p is NonNullable<typeof p> => !!p);
         this.chat = next;
@@ -275,8 +309,9 @@ export class ChatController {
         }
         if (!this.dirty) break;
       }
-    } catch {
-      if (!this.disposed && this.sessionId === id && this.resyncAttempts < this.maxResyncRetries) {
+    } catch (e) {
+      const nonRetryable = e instanceof AgentApiError && (e.status === 404 || e.status === 400);
+      if (!nonRetryable && !this.disposed && this.sessionId === id && this.resyncAttempts < this.maxResyncRetries) {
         const delay = Math.min(16_000, this.resyncBackoffMs * 2 ** this.resyncAttempts++);
         clearTimeout(this.resyncRetryTimer);
         this.resyncRetryTimer = setTimeout(() => {
@@ -313,8 +348,53 @@ export class ChatController {
   }
 
   private onEvent(ev: AgentEvent) {
-    if (!this.sessionId || this.disposed) return;
+    if (this.disposed) return;
     const evSid = typeof ev.data?.sessionID === "string" ? ev.data.sessionID : typeof ev.data?.sessionId === "string" ? ev.data.sessionId : "";
+
+    // Global session lifecycle updates (apply across all sessions, even when no session is active)
+    if (ev.type === "session.created") {
+      const s = ev.data?.session ?? ev.data;
+      const cid = typeof s?.id === "string" ? s.id : evSid;
+      const pid = typeof s?.parentID === "string" ? s.parentID : typeof s?.parentId === "string" ? s.parentId : "";
+      if (!pid && cid && !this.sessions.some((x) => x.id === cid)) {
+        const info: SessionInfo = {
+          id: cid,
+          ...(typeof s?.title === "string" ? { title: s.title } : {}),
+          time: s?.time ?? { created: Date.now(), updated: Date.now() },
+        };
+        this.sessions = [info, ...this.sessions];
+      }
+    } else if (ev.type === "session.renamed") {
+      const title = typeof ev.data?.title === "string" ? ev.data.title.trim() : "";
+      if (evSid && title) {
+        this.sessions = this.sessions.map((s) =>
+          s.id === evSid ? { ...s, title, time: { ...s.time, updated: Date.now() } } : s,
+        );
+      }
+    } else if (ev.type === "session.deleted") {
+      if (evSid) {
+        this.sessions = this.sessions.filter((s) => s.id !== evSid);
+        if (this.activeSessions.has(evSid)) {
+          const next = new Set(this.activeSessions);
+          next.delete(evSid);
+          this.activeSessions = next;
+        }
+      }
+    } else if (ev.type === "session.execution.started") {
+      if (evSid && !this.activeSessions.has(evSid)) {
+        const next = new Set(this.activeSessions);
+        next.add(evSid);
+        this.activeSessions = next;
+      }
+    } else if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") {
+      if (evSid && this.activeSessions.has(evSid)) {
+        const next = new Set(this.activeSessions);
+        next.delete(evSid);
+        this.activeSessions = next;
+      }
+    }
+
+    if (!this.sessionId) return;
     if (ev.type === "session.created" || ev.type === "session.updated") {
       const s = ev.data?.session ?? ev.data;
       const cid = typeof s?.id === "string" ? s.id : evSid;
@@ -436,10 +516,16 @@ export class ChatController {
         const s = await this.client.createSession();
         this.sessionId = s.id;
         writeSessionId(this.workspaceId, s.id);
+        this.sessions = [s, ...this.sessions.filter((x) => x.id !== s.id)];
       }
       local = addPendingUser(this.chat, text);
       this.beginTurn();
       this.chat.running = true; // optimistic: the "working" indicator shows at once
+      if (!this.activeSessions.has(this.sessionId)) {
+        const next = new Set(this.activeSessions);
+        next.add(this.sessionId);
+        this.activeSessions = next;
+      }
       this.syncReconcileTimer();
       const serverId = await this.client.sendPrompt(this.sessionId, text);
       adoptUserId(this.chat, local, serverId);
@@ -447,6 +533,11 @@ export class ChatController {
       if (local) failPendingUser(this.chat, local);
       this.snap = null;
       this.chat.running = false;
+      if (this.sessionId && this.activeSessions.has(this.sessionId)) {
+        const next = new Set(this.activeSessions);
+        next.delete(this.sessionId);
+        this.activeSessions = next;
+      }
       this.syncReconcileTimer();
       if (e instanceof AgentApiError && (e.status === 502 || e.status === 503)) {
         // the agent went away under us: say so plainly and let the recovery path take over
@@ -536,7 +627,87 @@ export class ChatController {
     }
   }
 
-  /** Fresh conversation: stop anything running, forget the stored session, empty transcript. */
+  /** Switch to an existing conversation, persist it as active, and reload its full transcript. */
+  async selectSession(id: string): Promise<void> {
+    if (!id || this.disposed) return;
+    if (id === this.sessionId) {
+      await this.resync();
+      return;
+    }
+    clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
+    clearTimeout(this.stopTimer); this.stopTimer = undefined;
+    clearTimeout(this.resyncRetryTimer); this.resyncRetryTimer = undefined;
+    this.resyncAttempts = 0;
+    this.childSessionIds.clear();
+    this.turnChanged = {};
+    this.snap = null;
+    this.model = null;
+    this.sessionId = id;
+    writeSessionId(this.workspaceId, id);
+    const known = this.sessions.find((s) => s.id === id);
+    const next = newChatState(this.rootsOf());
+    if (known?.title) next.title = known.title;
+    this.chat = next;
+    this.loading = true;
+    try {
+      await this.resync();
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  /** Rename a conversation inline. */
+  async renameSession(id: string, rawTitle: string): Promise<boolean> {
+    const title = rawTitle.trim();
+    if (!id || !title || this.disposed) return false;
+    try {
+      await this.client.renameSession(id, title);
+      const now = Date.now();
+      this.sessions = this.sessions.map((s) =>
+        s.id === id ? { ...s, title, time: { ...s.time, updated: now } } : s,
+      );
+      if (this.sessionId === id) this.chat.title = title;
+      return true;
+    } catch (e) {
+      pushError(this.chat, mapRequestError(e));
+      return false;
+    }
+  }
+
+  /** Delete a conversation; if it was active, reset the transcript to a clean state. */
+  async deleteSession(id: string): Promise<boolean> {
+    if (!id || this.disposed) return false;
+    try {
+      try {
+        await this.client.deleteSession(id);
+      } catch (e) {
+        if (!(e instanceof AgentApiError && e.status === 404)) throw e;
+      }
+      this.sessions = this.sessions.filter((s) => s.id !== id);
+      if (this.activeSessions.has(id)) {
+        const next = new Set(this.activeSessions);
+        next.delete(id);
+        this.activeSessions = next;
+      }
+      if (this.sessionId === id) {
+        this.sessionId = null;
+        this.chat = newChatState(this.rootsOf());
+        this.turnChanged = {}; this.snap = null; this.model = null;
+        this.childSessionIds.clear();
+        this.resyncAttempts = 0;
+        clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
+        clearTimeout(this.stopTimer); this.stopTimer = undefined;
+        clearTimeout(this.resyncRetryTimer); this.resyncRetryTimer = undefined;
+        writeSessionId(this.workspaceId, null);
+      }
+      return true;
+    } catch (e) {
+      pushError(this.chat, mapRequestError(e));
+      return false;
+    }
+  }
+
+  /** Fresh conversation: stop anything running, forget the stored session, empty transcript (keeps older sessions in list). */
   async newConversation() {
     const old = this.sessionId;
     this.sessionId = null;
@@ -548,6 +719,11 @@ export class ChatController {
     clearTimeout(this.stopTimer); this.stopTimer = undefined;
     clearTimeout(this.resyncRetryTimer); this.resyncRetryTimer = undefined;
     writeSessionId(this.workspaceId, null);
+    if (old && this.activeSessions.has(old)) {
+      const next = new Set(this.activeSessions);
+      next.delete(old);
+      this.activeSessions = next;
+    }
     if (old) { try { await this.client.interrupt(old); } catch { /* idle already */ } }
   }
 

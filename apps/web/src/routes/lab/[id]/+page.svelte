@@ -762,7 +762,7 @@
   }
   function closeSocketsBeforeExit() {
     leaving = true;
-    for (const o of Object.values(termObjs)) { try { o.ws.close(); } catch {} }
+    for (const s of Object.values(termSessions)) { try { s.dispose(); } catch {} }
   }
   async function leaveWorkspace() {
     exitMenuOpen = false;

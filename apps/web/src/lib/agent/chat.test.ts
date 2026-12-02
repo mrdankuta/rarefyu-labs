@@ -25,6 +25,8 @@ function makeMockClient(overrides: Partial<AgentClient> = {}) {
     createSession: async () => ({ id: "ses_1" }),
     listSessions: async () => [],
     getSession: async (id) => ({ id }),
+    renameSession: async () => {},
+    deleteSession: async () => {},
     sendPrompt: async () => "msg_u1",
     interrupt: async () => {},
     listMessages: async () => [],
@@ -233,6 +235,143 @@ describe("ChatController stuck-spinner & resilience (#84)", () => {
     await ctl.dismissQuestion("q_2");
     expect(rejected).toEqual(["q_2"]);
     expect(ctl.chat.questions).toHaveLength(0);
+    ctl.dispose();
+  });
+});
+
+describe("ChatController conversation history (#86)", () => {
+  test("loadSessions filters child sessions, sorts newest first, and tracks active sessions", async () => {
+    const mock = makeMockClient({
+      listSessions: async () => [
+        { id: "ses_old", title: "First chat", time: { created: 1000, updated: 2000 } },
+        { id: "ses_child", parentID: "ses_new", title: "Subagent", time: { created: 5000, updated: 9000 } },
+        { id: "ses_new", title: "Second chat", time: { created: 3000, updated: 4000 } },
+      ],
+      activeSessionIds: async () => new Set(["ses_new"]),
+    });
+    const ctl = new ChatController("w-list", mock.client, { reconcileMs: 5000 });
+    await ctl.start();
+    expect(ctl.sessions.map((s) => s.id)).toEqual(["ses_new", "ses_old"]);
+    expect(ctl.activeSessions.has("ses_new")).toBe(true);
+    expect(ctl.activeSessions.has("ses_old")).toBe(false);
+    ctl.dispose();
+  });
+
+  test("selectSession resumes an earlier conversation, persists to localStorage, and loads messages", async () => {
+    const store = new Map<string, string>();
+    const prevStorage = globalThis.localStorage;
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    try {
+      const mock = makeMockClient({
+        listSessions: async () => [
+          { id: "ses_a", title: "Alpha", time: { updated: 1000 } },
+          { id: "ses_b", title: "Beta", time: { updated: 2000 } },
+        ],
+        listMessages: async (id) =>
+          id === "ses_a"
+            ? [{ id: "u1", type: "user", text: "from alpha" }, { id: "a1", type: "assistant", content: [{ type: "text", text: "reply alpha" }] }]
+            : [{ id: "u2", type: "user", text: "from beta" }],
+      });
+      const ctl = new ChatController("w-select", mock.client, { reconcileMs: 5000 });
+      await ctl.start();
+      await ctl.selectSession("ses_a");
+      expect(ctl.sessionId).toBe("ses_a");
+      expect(ctl.chat.title).toBe("Alpha");
+      expect(store.get("rfy_chat_session:w-select")).toBe("ses_a");
+      expect(ctl.chat.messages.map((m) => (m.kind === "user" ? m.text : m.kind))).toEqual(["from alpha", "assistant"]);
+
+      await ctl.selectSession("ses_b");
+      expect(ctl.sessionId).toBe("ses_b");
+      expect(ctl.chat.title).toBe("Beta");
+      expect(store.get("rfy_chat_session:w-select")).toBe("ses_b");
+      expect(ctl.chat.messages.map((m) => (m.kind === "user" ? m.text : m.kind))).toEqual(["from beta"]);
+      ctl.dispose();
+    } finally {
+      (globalThis as any).localStorage = prevStorage;
+    }
+  });
+
+  test("newConversation keeps older sessions in the list", async () => {
+    let nextId = 0;
+    const mock = makeMockClient({
+      createSession: async () => ({ id: `ses_${++nextId}`, time: { created: nextId * 1000, updated: nextId * 1000 } }),
+    });
+    const ctl = new ChatController("w-new", mock.client, { reconcileMs: 5000 });
+    await ctl.start();
+    mock.emitConnect();
+    await ctl.send("first message");
+    expect(ctl.sessionId).toBe("ses_1");
+    expect(ctl.sessions.map((s) => s.id)).toEqual(["ses_1"]);
+
+    await ctl.newConversation();
+    expect(ctl.sessionId).toBeNull();
+    expect(ctl.chat.messages).toEqual([]);
+    expect(ctl.sessions.map((s) => s.id)).toEqual(["ses_1"]);
+    ctl.dispose();
+  });
+
+  test("renameSession and deleteSession update sessions and active state", async () => {
+    const renamed: { id: string; title: string }[] = [];
+    const deleted: string[] = [];
+    const mock = makeMockClient({
+      listSessions: async () => [
+        { id: "ses_1", title: "Old name", time: { updated: 1000 } },
+        { id: "ses_2", title: "Other", time: { updated: 2000 } },
+      ],
+      renameSession: async (id, title) => { renamed.push({ id, title }); },
+      deleteSession: async (id) => { deleted.push(id); },
+    });
+    const ctl = new ChatController("w-ops", mock.client, { reconcileMs: 5000 });
+    await ctl.start();
+    await ctl.selectSession("ses_1");
+
+    expect(await ctl.renameSession("ses_1", "  Renamed chat  ")).toBe(true);
+    expect(renamed).toEqual([{ id: "ses_1", title: "Renamed chat" }]);
+    expect(ctl.chat.title).toBe("Renamed chat");
+    expect(ctl.sessions.find((s) => s.id === "ses_1")?.title).toBe("Renamed chat");
+
+    // Deleting non-active session keeps active session
+    expect(await ctl.deleteSession("ses_2")).toBe(true);
+    expect(deleted).toEqual(["ses_2"]);
+    expect(ctl.sessions.map((s) => s.id)).toEqual(["ses_1"]);
+    expect(ctl.sessionId).toBe("ses_1");
+
+    // Deleting active session clears transcript and sessionId
+    expect(await ctl.deleteSession("ses_1")).toBe(true);
+    expect(deleted).toEqual(["ses_2", "ses_1"]);
+    expect(ctl.sessions).toEqual([]);
+    expect(ctl.sessionId).toBeNull();
+    expect(ctl.chat.messages).toEqual([]);
+    ctl.dispose();
+  });
+
+  test("live SSE session.renamed, session.created, session.deleted, and execution events update list and active title", async () => {
+    const mock = makeMockClient({
+      listSessions: async () => [{ id: "ses_1", title: "Initial", time: { updated: 1000 } }],
+    });
+    const ctl = new ChatController("w-sse", mock.client, { reconcileMs: 5000 });
+    await ctl.start();
+    await ctl.selectSession("ses_1");
+    mock.emitConnect();
+
+    mock.emitEvent({ type: "session.renamed", data: { sessionID: "ses_1", title: "Auto Title" } });
+    expect(ctl.chat.title).toBe("Auto Title");
+    expect(ctl.sessions.find((s) => s.id === "ses_1")?.title).toBe("Auto Title");
+
+    mock.emitEvent({ type: "session.created", data: { sessionID: "ses_bg", title: "Background" } });
+    expect(ctl.sessions.map((s) => s.id)).toContain("ses_bg");
+
+    mock.emitEvent({ type: "session.execution.started", data: { sessionID: "ses_bg" } });
+    expect(ctl.activeSessions.has("ses_bg")).toBe(true);
+    mock.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_bg" } });
+    expect(ctl.activeSessions.has("ses_bg")).toBe(false);
+
+    mock.emitEvent({ type: "session.deleted", data: { sessionID: "ses_bg" } });
+    expect(ctl.sessions.map((s) => s.id)).not.toContain("ses_bg");
     ctl.dispose();
   });
 });
