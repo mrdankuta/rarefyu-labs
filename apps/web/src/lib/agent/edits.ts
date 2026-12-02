@@ -46,11 +46,42 @@ export function rootVariants(root?: string | string[] | null): string[] {
 const tidy = (s: string) => s.replace(/\/+/g, "/").replace(/^(\.\/)+/, "").replace(/\/\.(?=\/|$)/g, "").replace(/\/+$/, "");
 
 /**
- * Workspace-relative form of a path a tool call gave (models pass ABSOLUTE host paths). With a known `root` a path
- * under it is made relative; an absolute path outside it is returned unchanged (still starting with "/"), see
- * `isOutside`. Without a root the old behaviour applies (leading slashes are just stripped).
+ * Normalize a workspace-relative context directory (e.g. "src/app" -> "src/app", "/" or "." or traversal -> "").
  */
-export function normPath(p: string, root?: string | string[] | null): string {
+export function normalizeCwd(raw?: string | null): string {
+  if (typeof raw !== "string") return "";
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return "";
+  const s = raw.trim().replace(/\\/g, "/");
+  if (!s || s.startsWith("/")) return "";
+  const t = tidy(s).replace(/^\/+|\/+$/g, "");
+  if (!t || t === ".") return "";
+  const segs = t.split("/").filter(Boolean);
+  if (segs.some((seg) => seg === ".." || seg === ".")) return "";
+  return segs.join("/");
+}
+
+/** Resolve a relative path against a normalized workspace-relative `cwd`. */
+function resolveRelToCwd(rel: string, cwd: string): string {
+  const parts = [...cwd.split("/").filter(Boolean)];
+  for (const seg of rel.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return `../${rel}`;
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.join("/");
+}
+
+/**
+ * Workspace-relative form of a path a tool call gave (models pass ABSOLUTE host paths, or paths relative to `cwd`).
+ * With a known `root` an absolute path under it is made relative; an absolute path outside it is returned unchanged
+ * (still starting with "/"), see `isOutside`. Without a root the old behaviour applies (leading slashes are just stripped).
+ */
+export function normPath(p: string, root?: string | string[] | null, cwd?: string | null): string {
   const s = p.trim().replace(/\\/g, "/");
   const roots = rootVariants(root);
   if (roots.length) {
@@ -62,8 +93,14 @@ export function normPath(p: string, root?: string | string[] | null): string {
       }
       return c; // absolute and outside the workspace
     }
-  } else if (!s.startsWith("/")) return tidy(s);
-  return roots.length ? tidy(s) : tidy(s.replace(/^\/+/, ""));
+  } else if (!s.startsWith("/")) {
+    const t = tidy(s);
+    const base = normalizeCwd(cwd);
+    return base && t ? resolveRelToCwd(t, base) : t;
+  }
+  const t = roots.length ? tidy(s) : tidy(s.replace(/^\/+/, ""));
+  const base = normalizeCwd(cwd);
+  return base && t && !t.startsWith("/") ? resolveRelToCwd(t, base) : t;
 }
 
 /** A normalized path that is not inside the workspace (absolute, or climbing out with ".."). */
@@ -73,17 +110,17 @@ export const isOutside = (np: string) => np.startsWith("/") || np === ".." || np
 const keep = (paths: string[], root?: string | string[] | null) => paths.filter((x) => x && (!rootVariants(root).length ? !x.startsWith("../") : !isOutside(x)));
 
 /** Files a tool call writes. Empty for read-only and shell tools (shell effects are picked up from the Changes list). */
-export function editPathsOf(name: string, input?: Record<string, unknown>, root?: string | string[] | null): string[] {
+export function editPathsOf(name: string, input?: Record<string, unknown>, root?: string | string[] | null, cwd?: string | null): string[] {
   const i = input ?? {};
   const n = name.toLowerCase();
   if (FILE_EDIT_TOOLS.has(n)) {
     const p = str(i.path) || str(i.filePath) || str(i.file_path) || str(i.file) || str(i.filename);
-    return keep(p ? [normPath(p, root)] : [], root);
+    return keep(p ? [normPath(p, root, cwd)] : [], root);
   }
   if (n === "apply_patch") {
     const text = str(i.patchText) || str(i.patch) || str(i.input);
     const out: string[] = [];
-    for (const m of text.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/gm)) out.push(normPath(m[1]!, root));
+    for (const m of text.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/gm)) out.push(normPath(m[1]!, root, cwd));
     return keep([...new Set(out)], root);
   }
   return [];

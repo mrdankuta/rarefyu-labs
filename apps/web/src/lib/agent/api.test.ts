@@ -190,4 +190,49 @@ describe("vcs and contextLimit", () => {
     expect(await c.vcs()).toBeNull();
     expect(urls).toContain("/b/api/vcs");
   });
+
+  test("setDirectory attaches ?directory= and x-opencode-directory on scoped calls, but not on /api/location or /agent", async () => {
+    const seen: { url: string; dirHeader: string | null }[] = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      seen.push({ url, dirHeader: h.get("x-opencode-directory") });
+      if (url.includes("/api/location")) return Response.json("/tmp/ws");
+      if (url.includes("/api/vcs")) return Response.json({ data: { branch: "feat" } });
+      if (url.endsWith("/api/session") || url.includes("/api/session?")) return Response.json({ data: { id: "ses_1" } });
+      if (url.includes("/prompt")) return Response.json({ data: { id: "msg_1" } });
+      return Response.json({ state: "healthy" });
+    }) as unknown as typeof fetch;
+
+    const c = createAgentClient({ base: "/b", fetch: f });
+    c.setDirectory?.("/subapp/../subapp"); // invalid leading slash -> normalized to ""
+    expect(c.getDirectory?.()).toBe("");
+    c.setDirectory?.("./apps/web/");
+    expect(c.getDirectory?.()).toBe("apps/web");
+
+    await c.ensure();
+    await c.location();
+    await c.vcs();
+    await c.createSession();
+    await c.sendPrompt("ses_1", "hello");
+
+    const ensureCall = seen.find((x) => x.url === "/b");
+    expect(ensureCall?.dirHeader).toBeNull();
+    const locCall = seen.find((x) => x.url.includes("/api/location"));
+    expect(locCall?.url).toBe("/b/api/location");
+    expect(locCall?.dirHeader).toBeNull();
+    const vcsCall = seen.find((x) => x.url.includes("/api/vcs"));
+    expect(vcsCall?.url).toBe("/b/api/vcs?directory=apps%2Fweb");
+    expect(vcsCall?.dirHeader).toBe("apps/web");
+    const sesCall = seen.find((x) => x.url.includes("/api/session?"));
+    expect(sesCall?.url).toBe("/b/api/session?directory=apps%2Fweb");
+    expect(sesCall?.dirHeader).toBe("apps/web");
+    const promptCall = seen.find((x) => x.url.includes("/prompt"));
+    expect(promptCall?.url).toBe("/b/api/session/ses_1/prompt?directory=apps%2Fweb");
+    expect(promptCall?.dirHeader).toBe("apps/web");
+
+    c.setDirectory?.("");
+    await c.vcs();
+    expect(seen.at(-1)?.url).toBe("/b/api/vcs");
+    expect(seen.at(-1)?.dirHeader).toBeNull();
+  });
 });

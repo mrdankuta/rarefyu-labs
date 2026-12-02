@@ -4,6 +4,7 @@
  * The browser never sees the server password or the model key; cookies stay same-origin.
  * If OpenCode's API shifts, change this file (and events.ts for payload shapes), nothing else.
  */
+import { normalizeCwd } from "./edits";
 import { AgentApiError } from "./errors";
 import type { AgentEvent } from "./events";
 
@@ -61,6 +62,10 @@ export interface AgentClient {
   location(): Promise<string[] | null>;
   /** Active git branch/worktree for the workspace, or null if not a git repo or unavailable. */
   vcs(): Promise<VcsInfo | null>;
+  /** Set the active workspace-relative context directory (`""` = workspace root). */
+  setDirectory?(dir: string): void;
+  /** Get the active workspace-relative context directory (`""` = workspace root). */
+  getDirectory?(): string;
   /** Permission requests the agent is waiting on for this session (empty when none). */
   listPermissions(sessionId: string): Promise<any[]>;
   /** Answer a permission request: once = allow this time, reject = deny. */
@@ -124,15 +129,24 @@ export function vcsOf(body: unknown): VcsInfo | null {
 
 export function createAgentClient(opts: { base: string; fetch?: typeof fetch }): AgentClient {
   const f = (...a: Parameters<typeof fetch>) => (opts.fetch ?? fetch)(...a);
+  let cwd = "";
   const url = (p: string, q?: Record<string, string | number>) => {
     const qs = q ? `?${new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]))}` : "";
     return `${opts.base}${p}${qs}`;
   };
 
   async function call<T>(path: string, init?: RequestInit & { q?: Record<string, string | number> }): Promise<T> {
+    const scoped = Boolean(cwd) && path !== PATHS.agent && path !== PATHS.location;
+    const q = scoped ? { ...(init?.q ?? {}), directory: cwd } : init?.q;
+    let nextInit = init;
+    if (scoped) {
+      const headers = new Headers(init?.headers);
+      headers.set("x-opencode-directory", cwd);
+      nextInit = { ...init, headers };
+    }
     let res: Response;
     try {
-      res = await f(url(path, init?.q), init);
+      res = await f(url(path, q), nextInit);
     } catch {
       throw new AgentApiError(0, undefined, "network"); // fetch rejected: offline / server unreachable
     }
@@ -155,6 +169,8 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
     async vcs() {
       try { return vcsOf(await call<unknown>(PATHS.vcs)); } catch { return null; }
     },
+    setDirectory(dir: string) { cwd = normalizeCwd(dir); },
+    getDirectory() { return cwd; },
     status: () => call<AgentStatus>(PATHS.agent),
     async createSession() { return (await call<{ data: SessionInfo }>(PATHS.sessions, json("POST", {}))).data; },
     async listSessions(limit = 20) { return (await call<{ data: SessionInfo[] }>(PATHS.sessions, { q: { limit, order: "desc" } })).data ?? []; },

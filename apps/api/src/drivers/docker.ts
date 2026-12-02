@@ -125,6 +125,10 @@ export class DockerDriver implements ExecDriver {
     return { isolation, hibernate: true };
   }
 
+  workspaceDir(_sessionId: string): string {
+    return WORKSPACE;
+  }
+
   // --- docker CLI helpers ---
   private async docker(args: string[], opts?: { stdin?: Blob | string; timeoutMs?: number }): Promise<Out> {
     const proc = Bun.spawn([this.bin, ...args], {

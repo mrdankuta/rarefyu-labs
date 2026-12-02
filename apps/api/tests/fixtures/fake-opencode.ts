@@ -28,13 +28,25 @@ Bun.serve({
           limit: { context: 128000, output: 8192 },
         },
       });
-    if (url.pathname === "/api/vcs") return Response.json({ data: { branch: "main" } });
+    if (url.pathname === "/api/vcs") {
+      const reqDir = url.searchParams.get("directory") ?? req.headers.get("x-opencode-directory");
+      if (reqDir) {
+        const g1 = Bun.spawnSync(["git", "-C", reqDir, "symbolic-ref", "--short", "HEAD"], { stdout: "pipe", stderr: "ignore" });
+        const b1 = g1.exitCode === 0 ? new TextDecoder().decode(g1.stdout).trim() : "";
+        const g2 = b1 ? null : Bun.spawnSync(["git", "-C", reqDir, "rev-parse", "--abbrev-ref", "HEAD"], { stdout: "pipe", stderr: "ignore" });
+        const branch = b1 || (g2?.exitCode === 0 ? new TextDecoder().decode(g2.stdout).trim() : "");
+        return Response.json({ data: { branch: branch || "main", worktree: reqDir } });
+      }
+      return Response.json({ data: { branch: "main" } });
+    }
     if (url.pathname === "/api/location") return Response.json(process.cwd());
     if (url.pathname === "/api/session") return Response.json([]);
     if (url.pathname === "/api/_stub/echo")
       return Response.json({
         authorization: req.headers.get("authorization"), cookie: req.headers.get("cookie"), host: req.headers.get("host"),
         method: req.method, path: url.pathname + url.search, home: process.env.HOME, cwd: process.cwd(),
+        directoryQuery: url.searchParams.get("directory"),
+        directoryHeader: req.headers.get("x-opencode-directory"),
         user: process.env.USER ?? null, body: req.method === "GET" ? null : undefined,
       });
     if (url.pathname === "/api/credential") return Response.json({ data: [] });

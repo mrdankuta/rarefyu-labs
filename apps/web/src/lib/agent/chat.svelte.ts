@@ -9,8 +9,8 @@ import { AgentApiError, mapRequestError, type UiError } from "./errors";
 import { permissionFromPayload } from "./permissions";
 import { filterTopLevelSessions } from "./sessions";
 import { chatStatus, type AgentHealth } from "./status";
-import { readSessionId, writeSessionId } from "./storage";
-import { changedSince, type EditHost } from "./edits";
+import { readCwd, readSessionId, writeCwd, writeSessionId } from "./storage";
+import { changedSince, normalizeCwd, type EditHost } from "./edits";
 
 export type Phase = "idle" | "starting" | "ready" | "failed";
 
@@ -48,6 +48,8 @@ export class ChatController {
   contextLimit = $state<number | null>(null);
   /** Active git branch/worktree for the workspace, refreshed on boot and after turns. Null when unavailable. */
   vcs = $state<VcsInfo | null>(null);
+  /** Active workspace-relative context directory (`""` = workspace root). */
+  cwd = $state<string>("");
 
   /** The latest turn failed because the provider rejected the key: the header chip must not say "ready". */
   get keyRejected(): boolean {
@@ -102,6 +104,9 @@ export class ChatController {
     this.stopReconcileMs = opts?.stopReconcileMs ?? 1_500;
     this.resyncBackoffMs = opts?.resyncBackoffMs ?? 1_000;
     this.maxResyncRetries = opts?.maxResyncRetries ?? 5;
+    this.cwd = readCwd(workspaceId);
+    this.client.setDirectory?.(this.cwd);
+    this.chat.cwd = this.cwd;
   }
 
   /** Idempotent. Safe to call on every layout switch. */
@@ -305,7 +310,7 @@ export class ChatController {
         if (!this.root) await this.loadRoot(); // an earlier attempt failed: try again now
         this.model = modelOf(msgs) ?? this.model;
         this.activeSessions = new Set(active);
-        const next = mergeSnapshot(stateFromMessages(msgs, active.has(id), this.rootsOf()), this.chat);
+        const next = mergeSnapshot(stateFromMessages(msgs, active.has(id), this.rootsOf(), this.cwd), this.chat);
         next.permissions = perms.map((p) => permissionFromPayload(p)).filter((p): p is NonNullable<typeof p> => !!p);
         this.chat = next;
         this.resyncAttempts = 0;
@@ -343,6 +348,18 @@ export class ChatController {
     this.snap = this.host?.versions() ?? null;
   }
   /** Turn over: re-read the workspace now (not at the next 5s poll) and remember which files moved. */
+  /** Switch the active context directory (`""` = workspace root), updating client calls, path normalization, and git badge. */
+  async setCwd(rawDir: string): Promise<void> {
+    const next = normalizeCwd(rawDir);
+    if (next === this.cwd || this.disposed) return;
+    this.cwd = next;
+    this.chat.cwd = next;
+    writeCwd(this.workspaceId, next);
+    this.client.setDirectory?.(next);
+    await this.refreshVcs();
+    void this.loadSessions();
+    if (this.sessionId) void this.resync();
+  }
   private vcsLoad: Promise<void> | null = null;
   /** Refresh the workspace's active git branch/worktree via `GET /api/vcs`. Best-effort; never throws. */
   refreshVcs(): Promise<void> {
@@ -747,7 +764,7 @@ export class ChatController {
     this.sessionId = id;
     writeSessionId(this.workspaceId, id);
     const known = this.sessions.find((s) => s.id === id);
-    const next = newChatState(this.rootsOf());
+    const next = newChatState(this.rootsOf(), this.cwd);
     if (known?.title) next.title = known.title;
     this.chat = next;
     this.loading = true;
@@ -793,7 +810,7 @@ export class ChatController {
       }
       if (this.sessionId === id) {
         this.sessionId = null;
-        this.chat = newChatState(this.rootsOf());
+        this.chat = newChatState(this.rootsOf(), this.cwd);
         this.turnChanged = {}; this.snap = null; this.model = null;
         this.childSessionIds.clear();
         this.resyncAttempts = 0;
@@ -813,7 +830,7 @@ export class ChatController {
   async newConversation() {
     const old = this.sessionId;
     this.sessionId = null;
-    this.chat = newChatState(this.rootsOf());
+    this.chat = newChatState(this.rootsOf(), this.cwd);
     this.turnChanged = {}; this.snap = null; this.model = null;
     this.childSessionIds.clear();
     this.resyncAttempts = 0;

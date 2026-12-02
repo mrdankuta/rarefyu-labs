@@ -237,6 +237,7 @@
   let expanded = $state<Set<string>>(new Set());
   let selDir = $state(""); // where new files / uploads land
   let treeSeeded = false;
+  const workspaceDirs = $derived(tree.filter((e) => e.type === "dir").map((e) => e.path).sort());
 
   // Editor tabs: each open file is a tab; one CodeMirror view swaps per-tab EditorState.
   const edTabs = $derived(tabs.filter((t) => t.type === "editor"));
@@ -1404,7 +1405,7 @@
     {/if}
 
     <section class="chatp card" bind:this={chatEl} class:railed={panes.collapsed.chat && shell === "chat"} data-rail="Agent chat" aria-label="agent chat">
-      {#if chatCtl}<ChatPanel ctl={chatCtl} />{/if}
+      {#if chatCtl}<ChatPanel ctl={chatCtl} dirs={workspaceDirs} />{/if}
     </section>
 
     <aside class="files card" bind:this={filesEl} class:railed={panes.collapsed.files && shell === "classic"} data-rail="Files" class:dragover={dragOver} aria-label="explorer"
