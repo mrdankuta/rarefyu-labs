@@ -144,6 +144,7 @@ export function mountDashSeats(app: Hono, deps: { prefix: string; seatTtlMin: ()
       if (!wasRevoked) await revokeSeat(id);
       const stillLive = liveSessionForSeat(id);
       if (stillLive) await endSeatWorkspace(stillLive.id, "revoked");
+      else await driver.destroySeatVolume(id).catch(() => {});
       return c.json({ ok: true, already: wasRevoked, workspaceEnded: !!stillLive, audited: true });
     });
   });

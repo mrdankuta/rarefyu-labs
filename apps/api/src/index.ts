@@ -20,7 +20,7 @@ console.log(`restored ${loadSessions()} session(s)`);
 startSessionPersistence();
 
 // Reconcile backend state with the session store on boot and every 5 minutes.
-void reconcile().catch((e) => console.error("reconcile failed", e));
+void reconcile({ boot: true }).catch((e) => console.error("reconcile failed", e));
 setInterval(() => void reconcile().catch((e) => console.error("reconcile failed", e)), 5 * 60_000);
 
 // Grading-sandbox leftovers (rfy.sandbox containers/volumes, frozen snapshots) from a crash or failed cleanup.

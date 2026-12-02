@@ -23,6 +23,14 @@ export interface WorkspaceAddress {
 
 export interface CreateOpts {
   seedFiles?: { path: string; content: string }[];
+  /** When set, key the persistent home volume deterministically by seatId so files and agent history survive container recreation. */
+  seatId?: string;
+}
+
+export interface DestroyOpts {
+  /** Only delete a seat's persistent home volume when explicitly requested (admin destroy, seat revocation, or seat expiry). */
+  deleteVolume?: boolean;
+  seatId?: string;
 }
 
 export interface TerminalHandle {
@@ -163,6 +171,8 @@ export interface ExecDriver {
   stats?(sessionId: string): Promise<ContainerStats | undefined>;
   /** Ids of every workspace the backend currently holds (running or hibernated). */
   list(): Promise<string[]>;
-  /** Destroy workspace + shells. */
-  destroy(sessionId: string): Promise<void>;
+  /** Destroy workspace + shells. Seat volumes are preserved unless `opts.deleteVolume` is true. */
+  destroy(sessionId: string, opts?: DestroyOpts): Promise<void>;
+  /** Delete a seat's persistent home volume directly (e.g. when a seat is revoked without a live container). Idempotent. */
+  destroySeatVolume(seatId: string): Promise<void>;
 }

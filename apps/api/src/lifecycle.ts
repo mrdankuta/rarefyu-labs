@@ -1,5 +1,6 @@
 import { readdirSync, statSync, unlinkSync } from "node:fs";
 import { driver } from "./drivers";
+import type { DestroyOpts } from "./drivers/types";
 import {
   SNAPSHOT_RETENTION_DAYS,
   getAllPlaygroundIds,
@@ -12,6 +13,7 @@ import {
 import { auditEvent, noticeFor } from "./teach";
 import { dropConns } from "./conns";
 import { seatState } from "./seats";
+import { flushSessions } from "./session-store";
 
 /**
  * Workspace lifecycle policy applied to real workspaces (spec #30):
@@ -23,7 +25,7 @@ const SNAPSHOT_DIR = () => process.env.SNAPSHOT_DIR ?? "/tmp/labs-snapshots";
 const snapPath = (id: string) => `${SNAPSHOT_DIR()}/${id}.tar.gz`;
 
 /** Save the workspace tarball (best effort), then destroy the workspace. */
-export async function retireWorkspace(id: string): Promise<void> {
+export async function retireWorkspace(id: string, opts?: DestroyOpts): Promise<void> {
   try {
     await Bun.$`mkdir -p ${SNAPSHOT_DIR()}`.quiet();
     const stream = await driver.snapshotTar(id);
@@ -31,7 +33,7 @@ export async function retireWorkspace(id: string): Promise<void> {
   } catch {
     /* snapshot is best effort; never block destroy */
   }
-  await driver.destroy(id).catch(() => {});
+  await driver.destroy(id, opts).catch(() => {});
 }
 
 export type SnapshotLookup =
@@ -66,9 +68,11 @@ export async function endSeatWorkspace(id: string, reason: "revoked" | "expired"
   rec.endedReason ??= reason;
   dropConns(id);
   destroyPlayground(id);
+  flushSessions();
   auditEvent("system", `seat-${reason}`, id, `seat=${rec.seatId ?? "-"}`);
-  if (reason === "expired") await retireWorkspace(id);
-  else await driver.destroy(id).catch(() => {});
+  const opts: DestroyOpts = { deleteVolume: true, seatId: rec.seatId };
+  if (reason === "expired") await retireWorkspace(id, opts);
+  else await driver.destroy(id, opts).catch(() => {});
 }
 
 /**
@@ -82,14 +86,16 @@ export async function endSeatWorkspace(id: string, reason: "revoked" | "expired"
 export async function adminDestroyWorkspace(id: string): Promise<"destroyed" | "already" | "unknown"> {
   const rec = getPlayground(id);
   if (!rec) return "unknown";
+  const opts: DestroyOpts = { deleteVolume: true, seatId: rec.seatId };
   if (rec.status === "destroyed") {
     dropConns(id);
-    await driver.destroy(id).catch(() => {});
+    await driver.destroy(id, opts).catch(() => {});
     return "already";
   }
   dropConns(id);
   destroyPlayground(id);
-  await driver.destroy(id).catch(() => {});
+  flushSessions();
+  await driver.destroy(id, opts).catch(() => {});
   return "destroyed";
 }
 
@@ -116,6 +122,7 @@ export async function enforceSeatLifecycle(): Promise<number> {
 export async function runLifecycle(now?: number): Promise<SweepResult> {
   await enforceSeatLifecycle();
   const r = sweepPlaygrounds(now);
+  if (r.destroyed > 0) flushSessions();
   for (const id of r.hibernatedIds) auditEvent("system", "hibernate", id, "idle");
   for (const id of r.destroyedIds) auditEvent("system", "expire", id, "ttl reached; snapshot taken then destroyed");
   for (const id of r.warnedIds) {
