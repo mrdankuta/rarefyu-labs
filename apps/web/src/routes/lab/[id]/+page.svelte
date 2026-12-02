@@ -25,6 +25,7 @@
   import EditorBar from "$lib/components/EditorBar.svelte";
   import { oneDark } from "@codemirror/theme-one-dark";
   import { TerminalSession, type TermState } from "$lib/terminal";
+  import { deleteWorkspacePermanently, exitCopy, hibernateWorkspace, isDeleteConfirmationValid } from "$lib/workspace-exit";
   // xterm is client-only (CommonJS, needs DOM): dynamic-import inside onMount.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let XTerm: any = null;
@@ -141,7 +142,7 @@
   $effect(() => { try { localStorage.setItem("labs.hideLearn", hideLearn ? "1" : "0"); } catch { /* private mode */ } });
 
   // --- session + countdown ---
-  interface Playground { id: string; status: string; expiresAt: string; warned?: boolean; track?: string }
+  interface Playground { id: string; status: string; expiresAt: string; warned?: boolean; track?: string; isSeat?: boolean }
   let pg = $state<Playground | null>(null);
   let loading = $state(true);
   let loadError = $state("");
@@ -175,6 +176,7 @@
   }
   /** Ask the gate whether this seat is still ours (after a socket dropped, say). */
   function probeSeat() {
+    if (leaving) return;
     fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).then((r) => noteSeatEnd(r)).catch(() => {});
   }
   async function reenter() {
@@ -203,9 +205,14 @@
       if (r.status === 404) throw new Error("gone — it expired or was stopped");
       if (r.status === 403) throw new Error("this workspace belongs to another browser or account");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const got = await r.json();
+      let got = await r.json();
       if (got?.status === "destroyed" && got.endedReason) { seatEnd = got.endedReason === "expired" ? "seat_expired" : "seat_revoked"; throw new Error("seat ended"); }
       if (got?.status === "destroyed") throw new Error("gone — it expired, was stopped, or its class seat ended");
+      if (got?.status === "sleeping") {
+        const wake = await fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" });
+        if (await noteSeatEnd(wake)) throw new Error("seat ended");
+        if (wake.ok) got = await wake.json();
+      }
       pg = got;
       TRACK = pg?.track ?? "";
       tickTtl();
@@ -488,7 +495,11 @@
     const mod = e.ctrlKey || e.metaKey;
     if (mod && !e.shiftKey && e.key.toLowerCase() === "p") { e.preventDefault(); qo = { q: "", sel: 0 }; return; }
     if (mod && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); sideView = "search"; setTimeout(() => document.getElementById("proj-search")?.focus(), 0); return; }
-    if (e.key === "Escape" && qo) qo = null;
+    if (e.key === "Escape") {
+      if (qo) qo = null;
+      if (exitMenuOpen) exitMenuOpen = false;
+      if (deleteDialogOpen && !exitBusy) closeDeleteDialog();
+    }
   }
   async function qoPick(p: string) { qo = null; centerView = "code"; await openFile(p); }
   let sideView = $state<"files" | "search">("files");
@@ -732,7 +743,69 @@
   const hasUnsavedUnder = (paths: string[]) => edTabs.some((t) => dirtyIds.has(t.id) && paths.some((d) => t.params.path === d || (t.params.path as string).startsWith(`${d}/`)));
   let confirmResetFile = $state(false);
   let confirmResetProject = $state(false);
-  let confirmStop = $state(false);
+  let exitMenuOpen = $state(false);
+  let exitMenuPos = $state<{ right: number; top: number }>({ right: 18, top: 54 });
+  let deleteDialogOpen = $state(false);
+  let deleteConfirmText = $state("");
+  let exitBusy = $state<"hibernate" | "delete" | null>(null);
+  let exitError = $state("");
+  let leaving = false;
+  const exitText = $derived(exitCopy(Boolean(pg?.isSeat)));
+  function toggleExitMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    exitMenuPos = { right: Math.max(12, window.innerWidth - r.right), top: r.bottom + 6 };
+    exitError = "";
+    exitMenuOpen = !exitMenuOpen;
+  }
+  async function flushUnsavedBeforeExit() {
+    try { await flushSaves(); } catch { /* best effort before leaving */ }
+  }
+  function closeSocketsBeforeExit() {
+    leaving = true;
+    for (const o of Object.values(termObjs)) { try { o.ws.close(); } catch {} }
+  }
+  async function leaveWorkspace() {
+    exitMenuOpen = false;
+    await flushUnsavedBeforeExit();
+    closeSocketsBeforeExit();
+    location.assign("/");
+  }
+  async function hibernateAndLeave() {
+    if (exitBusy) return;
+    exitBusy = "hibernate";
+    exitError = "";
+    await flushUnsavedBeforeExit();
+    closeSocketsBeforeExit();
+    const res = await hibernateWorkspace(API, id);
+    if (res.ok) { location.assign("/"); return; }
+    leaving = false;
+    exitBusy = null;
+    exitError = res.error;
+    showToast(res.error);
+  }
+  function openDeleteDialog() {
+    exitMenuOpen = false;
+    deleteConfirmText = "";
+    exitError = "";
+    deleteDialogOpen = true;
+  }
+  function closeDeleteDialog() {
+    if (exitBusy) return;
+    deleteDialogOpen = false;
+    deleteConfirmText = "";
+    exitError = "";
+  }
+  async function confirmDeleteWorkspace() {
+    if (exitBusy || !isDeleteConfirmationValid(deleteConfirmText)) return;
+    exitBusy = "delete";
+    exitError = "";
+    closeSocketsBeforeExit();
+    const res = await deleteWorkspacePermanently(API, id);
+    if (res.ok) { location.assign("/"); return; }
+    leaving = false;
+    exitBusy = null;
+    exitError = res.error;
+  }
   async function resetFile() {
     if (!openPath || !confirmResetFile) return;
     confirmResetFile = false;
@@ -950,6 +1023,7 @@
   }
   function focusEl(el: HTMLInputElement) { el.focus(); el.select(); }
   function heartbeat() {
+    if (leaving) return;
     fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).then((r) => noteSeatEnd(r)).catch(() => {});
   }
 
@@ -1263,11 +1337,7 @@
       <button class="ibtn" aria-label="switch to {theme === 'dark' ? 'light' : 'dark'} mode" title="switch theme" onclick={() => (theme = toggleTheme())}>{theme === "dark" ? "☀" : "☾"}</button>
       <button class="ibtn" title="upload files from your computer" onclick={() => filePick?.click()}>⬆ Upload</button>
       <a class="ibtn" href={downloadUrl(API, id)} download title="download your project as a .zip (node_modules and .git left out)">⬇ Download .zip</a>
-      {#if confirmStop}
-        <span class="confirm-inline">Stop this workspace? <button class="ibtn danger" onclick={() => fetch(`${API}/api/playgrounds/${id}`, { method: "DELETE" }).then(() => location.assign("/"))}>yes, stop</button> <button class="ibtn" onclick={() => (confirmStop = false)}>keep</button></span>
-      {:else}
-        <button class="ibtn danger" onclick={() => (confirmStop = true)}>Stop</button>
-      {/if}
+      <button class="ibtn" data-testid="workspace-exit-btn" aria-haspopup="menu" aria-expanded={exitMenuOpen} onclick={toggleExitMenu}>{exitText.buttonLabel}</button>
     </div>
   </header>
 
@@ -1611,6 +1681,42 @@
   </div>
   {/if}
 {/if}
+{#if exitMenuOpen}
+  <div class="menu-veil" role="presentation" onclick={() => { if (!exitBusy) exitMenuOpen = false; }}></div>
+  <div class="menu exit-menu" role="menu" aria-label="workspace exit options" data-testid="workspace-exit-menu" style:right="{exitMenuPos.right}px" style:top="{exitMenuPos.top}px">
+    <button role="menuitem" class="exit-item" data-testid="action-leave" disabled={exitBusy !== null} onclick={leaveWorkspace}>
+      <b>{exitText.leaveTitle}</b>
+      <span>{exitText.leaveDesc}</span>
+    </button>
+    <button role="menuitem" class="exit-item" data-testid="action-hibernate" disabled={exitBusy !== null} onclick={hibernateAndLeave}>
+      <b>{exitBusy === "hibernate" ? "Hibernating…" : exitText.hibernateTitle}</b>
+      <span>{exitText.hibernateDesc}</span>
+    </button>
+    {#if exitError && !deleteDialogOpen}<div class="exit-err" role="alert">{exitError}</div>{/if}
+    <div class="exit-sep" role="separator"></div>
+    <button role="menuitem" class="exit-item danger" data-testid="action-delete-open" disabled={exitBusy !== null} onclick={openDeleteDialog}>
+      <b>{exitText.deleteMenuLabel}</b>
+      <span>Permanently erase all files in this workspace</span>
+    </button>
+  </div>
+{/if}
+{#if deleteDialogOpen}
+  <div class="modal-veil" role="presentation" onclick={closeDeleteDialog}></div>
+  <div class="modal exit-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-ws-title" data-testid="delete-workspace-dialog">
+    <h2 id="delete-ws-title">{exitText.deleteDialogTitle}</h2>
+    <p class="exit-warn">{exitText.deleteDialogWarning}</p>
+    <label class="exit-lbl" for="delete-confirm-input">Type <code>DELETE</code> to confirm permanent file deletion:</label>
+    <input id="delete-confirm-input" class="exit-input" data-testid="delete-confirm-input" bind:value={deleteConfirmText} placeholder="DELETE" autocomplete="off" spellcheck="false" use:focusEl
+      onkeydown={(e) => { if (e.key === "Enter" && isDeleteConfirmationValid(deleteConfirmText)) void confirmDeleteWorkspace(); }} />
+    {#if exitError}<p class="errtxt" role="alert">{exitError}</p>{/if}
+    <div class="exit-actions">
+      <button class="mini ghost" data-testid="delete-cancel-btn" disabled={exitBusy !== null} onclick={closeDeleteDialog}>Cancel</button>
+      <button class="mini danger" data-testid="delete-confirm-btn" disabled={exitBusy !== null || !isDeleteConfirmationValid(deleteConfirmText)} onclick={confirmDeleteWorkspace}>
+        {exitBusy === "delete" ? "Deleting…" : exitText.deleteConfirmButton}
+      </button>
+    </div>
+  </div>
+{/if}
 {#if toast}<div class="toast show">{toast}</div>{/if}
 {#if hasLesson && hideLearn}<button class="fab" onclick={() => (hideLearn = false)}>⟩ Learn</button>{/if}
 
@@ -1633,6 +1739,8 @@
   .agentchip.off{background:var(--danger-soft);color:var(--warn)}.agentchip.off i{background:var(--warn)}
   .retry,.mini{background:var(--accent);color:var(--accent-ink);border:0;border-radius:6px;padding:5px 12px;font-size:12px;cursor:pointer}
   .mini.ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
+  .mini.danger{background:var(--danger);color:#fff;font-weight:600}
+  .mini:disabled{opacity:.45;cursor:not-allowed}
   .errtxt{color:var(--danger)}
   .gone{position:fixed;inset:56px 0 0;z-index:50;display:grid;place-content:center;gap:.5rem;text-align:center;background:var(--bg,#0b1b26)}
   .gone h1{font-size:1.4rem;margin:0}
@@ -1773,6 +1881,21 @@
   .modal-veil{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:50}
   .modal{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:20px 24px;z-index:51;max-width:380px;box-shadow:var(--shadow)}
   .modal p{font-size:13px;color:var(--muted)}.modal button{margin-right:8px}
+  .exit-menu{width:300px;padding:6px;gap:2px}
+  .exit-item{display:flex;flex-direction:column;gap:2px;padding:9px 10px;border-radius:7px}
+  .exit-item b{font-size:13px;font-weight:600;color:inherit}
+  .exit-item span{font-size:12px;line-height:1.4;color:var(--muted);white-space:normal}
+  .exit-item.danger b{color:var(--danger)}
+  .exit-sep{height:1px;background:var(--border);margin:4px 6px}
+  .exit-err{padding:6px 10px;font-size:12px;color:var(--danger)}
+  .exit-modal{max-width:440px;width:min(440px,92vw)}
+  .exit-modal h2{margin:0 0 8px;font-size:16px;color:var(--danger)}
+  .exit-warn{margin:0 0 12px;padding:10px 12px;border-radius:8px;background:var(--danger-soft);color:var(--text)!important;line-height:1.5}
+  .exit-lbl{display:block;font-size:12.5px;color:var(--muted);margin-bottom:6px}
+  .exit-lbl code{font-family:var(--mono);font-weight:700;color:var(--text)}
+  .exit-input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:7px;border:1px solid var(--border);background:var(--surface2);color:var(--text);font:600 13px var(--mono);letter-spacing:.06em;margin-bottom:12px}
+  .exit-actions{display:flex;justify-content:flex-end;gap:8px}
+  .exit-actions button{margin-right:0;padding:7px 14px;font-size:13px}
   .qo{position:fixed;top:14vh;left:50%;transform:translateX(-50%);width:min(560px,92vw);background:var(--surface);border:1px solid var(--border);border-radius:12px;z-index:51;box-shadow:var(--shadow);overflow:hidden}
   .qo input{width:100%;box-sizing:border-box;border:0;border-bottom:1px solid var(--border);background:transparent;color:var(--text);font:15px var(--sans);padding:14px 16px;outline:none}
   .qi{display:flex;gap:10px;align-items:baseline;padding:8px 16px;font-size:13.5px;cursor:pointer}.qi i{color:var(--faint);font-style:normal;font-size:12px;font-family:var(--mono)}
