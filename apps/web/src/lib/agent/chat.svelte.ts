@@ -527,15 +527,20 @@ export class ChatController {
   }
 
   // --- user actions ------------------------------------------------------------------------------------------
-  async send(raw: string) {
-    const text = raw.trim();
-    if (!text || this.chat.running || this.sending || this.phase !== "ready" || this.agent !== "up") return;
-    this.sending = true;
-    this.chat.retry = null;
+  private handleActionError(e: unknown, pendingMsg = false) {
+    if (e instanceof AgentApiError && (e.status === 502 || e.status === 503)) {
+      // the agent went away under us: say so plainly and let the recovery path take over
+      const text = pendingMsg
+        ? "That message was not sent because the agent had stopped. Send it again once it is back."
+        : "That action could not complete because the agent had stopped. Try again once it is back.";
+      this.chat.messages.push({ kind: "notice", id: `note-${Date.now().toString(36)}-${nid++}`, text });
+      void this.checkAgent();
+    } else pushError(this.chat, mapRequestError(e));
+  }
+
+  private async dispatchPrompt(text: string): Promise<boolean> {
     let local: string | null = null;
     try {
-      // the agent must see what the student typed: get unsaved editor edits onto disk first
-      try { await this.host?.flushSaves(); } catch { /* the lab reports a failed save itself */ }
       if (!this.sessionId) {
         const s = await this.client.createSession();
         this.sessionId = s.id;
@@ -553,6 +558,7 @@ export class ChatController {
       this.syncReconcileTimer();
       const serverId = await this.client.sendPrompt(this.sessionId, text);
       adoptUserId(this.chat, local, serverId);
+      return true;
     } catch (e) {
       if (local) failPendingUser(this.chat, local);
       this.snap = null;
@@ -563,11 +569,83 @@ export class ChatController {
         this.activeSessions = next;
       }
       this.syncReconcileTimer();
-      if (e instanceof AgentApiError && (e.status === 502 || e.status === 503)) {
-        // the agent went away under us: say so plainly and let the recovery path take over
-        this.chat.messages.push({ kind: "notice", id: `note-${Date.now().toString(36)}-${nid++}`, text: "That message was not sent because the agent had stopped. Send it again once it is back." });
-        void this.checkAgent();
-      } else pushError(this.chat, mapRequestError(e));
+      this.handleActionError(e, true);
+      return false;
+    }
+  }
+
+  async send(raw: string) {
+    const text = raw.trim();
+    if (!text || this.chat.running || this.sending || this.phase !== "ready" || this.agent !== "up") return;
+    this.sending = true;
+    this.chat.retry = null;
+    try {
+      // the agent must see what the student typed: get unsaved editor edits onto disk first
+      try { await this.host?.flushSaves(); } catch { /* the lab reports a failed save itself */ }
+      await this.dispatchPrompt(text);
+    } finally { this.sending = false; }
+  }
+
+  /** Revert conversation + workspace file state to before `messageId`, refresh the file tree, and send the edited prompt. */
+  async rewindAndResend(messageId: string, raw: string): Promise<boolean> {
+    const text = raw.trim();
+    if (!text || !messageId || !this.sessionId || this.sending || this.phase !== "ready" || this.agent !== "up") return false;
+    this.sending = true;
+    this.chat.retry = null;
+    try {
+      if (this.chat.running) {
+        await this.client.interrupt(this.sessionId);
+        this.chat.running = false;
+      }
+      try { await this.host?.flushSaves(); } catch { /* the lab reports a failed save itself */ }
+      const userMsgs = this.chat.messages.filter((m) => m.kind === "user");
+      const targetTurnIdx = userMsgs.findIndex((m) => m.id === messageId);
+      await this.client.revertSession(this.sessionId, messageId);
+      if (targetTurnIdx >= 0) {
+        const kept: Record<number, string[]> = {};
+        for (const [k, v] of Object.entries(this.turnChanged)) {
+          if (Number(k) < targetTurnIdx) kept[Number(k)] = v;
+        }
+        this.turnChanged = kept;
+      } else {
+        this.turnChanged = {};
+      }
+      this.snap = null;
+      this.chat.permissions = [];
+      await this.resync();
+      try { await this.host?.syncNow(); } catch { /* ignore */ }
+      return await this.dispatchPrompt(text);
+    } catch (e) {
+      this.handleActionError(e);
+      return false;
+    } finally { this.sending = false; }
+  }
+
+  /** Branch a new session from `messageId` without altering the original, and send the edited prompt there. */
+  async forkAndResend(messageId: string, raw: string): Promise<boolean> {
+    const text = raw.trim();
+    if (!text || !messageId || !this.sessionId || this.sending || this.phase !== "ready" || this.agent !== "up") return false;
+    this.sending = true;
+    this.chat.retry = null;
+    try {
+      if (this.chat.running) {
+        await this.client.interrupt(this.sessionId);
+        this.chat.running = false;
+      }
+      try { await this.host?.flushSaves(); } catch { /* the lab reports a failed save itself */ }
+      const forked = await this.client.forkSession(this.sessionId, messageId);
+      this.sessionId = forked.id;
+      writeSessionId(this.workspaceId, forked.id);
+      this.sessions = [forked, ...this.sessions.filter((x) => x.id !== forked.id)];
+      this.chat = newChatState(this.rootsOf());
+      this.turnChanged = {};
+      this.snap = null;
+      this.model = null;
+      await this.resync();
+      return await this.dispatchPrompt(text);
+    } catch (e) {
+      this.handleActionError(e);
+      return false;
     } finally { this.sending = false; }
   }
 

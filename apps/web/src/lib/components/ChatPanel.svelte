@@ -13,6 +13,10 @@
 
   let { ctl }: { ctl: ChatController } = $props();
   let draft = $state("");
+  let editingId = $state<string | null>(null);
+  let editDraft = $state("");
+  let editSubmitting = $state<"rewind" | "fork" | null>(null);
+  let editTa: HTMLTextAreaElement | undefined = $state();
   let list: HTMLDivElement | undefined = $state();
   let stick = true; // follow the stream unless the student scrolled up
 
@@ -134,6 +138,43 @@
       e.stopPropagation();
       drawerOpen = false;
     }
+  }
+
+  $effect(() => {
+    ctl.sessionId;
+    if (!editSubmitting) { editingId = null; editDraft = ""; }
+  });
+
+  function startEdit(id: string, text: string) {
+    if (!ready || busy || editSubmitting) return;
+    editingId = id;
+    editDraft = text;
+    void tick().then(() => { editTa?.focus(); editTa?.select(); });
+  }
+
+  function cancelEdit() {
+    if (editSubmitting) return;
+    editingId = null;
+    editDraft = "";
+  }
+
+  async function submitEdit(mode: "rewind" | "fork") {
+    const id = editingId;
+    if (!id || !editDraft.trim() || !ready || editSubmitting) return;
+    editSubmitting = mode;
+    stick = true;
+    try {
+      const ok = mode === "rewind"
+        ? await ctl.rewindAndResend(id, editDraft)
+        : await ctl.forkAndResend(id, editDraft);
+      if (ok) { editingId = null; editDraft = ""; }
+    } finally {
+      editSubmitting = null;
+    }
+  }
+
+  function onEditKey(e: KeyboardEvent) {
+    if (e.key === "Escape") { e.preventDefault(); cancelEdit(); }
   }
 </script>
 
@@ -274,7 +315,37 @@
     {/if}
     {#each ctl.chat.messages as m (m.id)}
       {#if m.kind === "user"}
-        <div class="msg user"><div class="bub">{m.text}</div></div>
+        {#if editingId === m.id}
+          <div class="msg user editing">
+            <div class="edit-box">
+              <textarea
+                class="edit-ta"
+                rows="3"
+                bind:this={editTa}
+                bind:value={editDraft}
+                onkeydown={onEditKey}
+                disabled={!!editSubmitting}
+                aria-label="Edit prompt"
+              ></textarea>
+              <div class="edit-actions">
+                <button type="button" class="edit-cancel" onclick={cancelEdit} disabled={!!editSubmitting}>Cancel</button>
+                <button type="button" class="edit-fork" onclick={() => void submitEdit("fork")} disabled={!ready || !editDraft.trim() || !!editSubmitting}>
+                  {editSubmitting === "fork" ? "Forking…" : "Fork & resend"}
+                </button>
+                <button type="button" class="edit-rewind" onclick={() => void submitEdit("rewind")} disabled={!ready || !editDraft.trim() || !!editSubmitting}>
+                  {editSubmitting === "rewind" ? "Rewinding…" : "Rewind & resend"}
+                </button>
+              </div>
+            </div>
+          </div>
+        {:else}
+          <div class="msg user">
+            {#if ready && !busy && !m.pending}
+              <button type="button" class="edit-btn" onclick={() => startEdit(m.id, m.text)} aria-label="Edit prompt" title="Edit prompt">Edit</button>
+            {/if}
+            <div class="bub">{m.text}</div>
+          </div>
+        {/if}
       {:else if m.kind === "assistant"}
         <div class="msg assistant">
           {#if m.parts.length}<span class="av" aria-hidden="true"><img class="mk mk-dark" src="/brand/rtech-icon-secondary.svg" alt="" /><img class="mk mk-light" src="/brand/rtech-icon-primary.svg" alt="" /></span>{/if}
@@ -402,8 +473,26 @@
   .exb::before{content:"“";color:var(--muted)}.exb::after{content:"”";color:var(--muted)}
   .exb:hover{border-color:var(--accent);background:var(--accent-soft)}
   .exb:active{transform:translateY(1px)}
-  .msg.user{display:flex;justify-content:flex-end}
+  .msg.user{display:flex;justify-content:flex-end;align-items:flex-end;gap:6px}
   .bub{max-width:88%;padding:8px 12px;border-radius:12px 12px 3px 12px;background:var(--accent-soft);border:1px solid var(--border);white-space:pre-wrap;overflow-wrap:anywhere}
+  .edit-btn{height:24px;padding:0 8px;border-radius:7px;border:1px solid var(--border);background:var(--surface2);color:var(--muted);font:500 11.5px var(--sans);cursor:pointer;opacity:0;transition:opacity .12s,border-color .12s,color .12s;flex:none}
+  .msg.user:hover .edit-btn,.msg.user:focus-within .edit-btn,.edit-btn:focus-visible{opacity:1}
+  .edit-btn:hover{border-color:var(--accent);color:var(--text)}
+  .edit-btn:active{transform:translateY(1px)}
+  @media (hover:none){.edit-btn{opacity:1}}
+  .msg.user.editing{width:100%}
+  .edit-box{width:min(100%,92%);display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:12px;background:var(--surface2);border:1px solid var(--accent)}
+  .edit-ta{width:100%;box-sizing:border-box;min-height:64px;max-height:200px;resize:vertical;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font:13.5px/1.45 var(--sans)}
+  .edit-ta:focus-visible{outline:2px solid var(--ring);outline-offset:1px;border-color:var(--ring)}
+  .edit-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+  .edit-cancel,.edit-fork,.edit-rewind{height:28px;padding:0 11px;border-radius:8px;font:500 12px var(--sans);cursor:pointer;border:1px solid var(--border)}
+  .edit-cancel{background:none;color:var(--muted)}
+  .edit-cancel:hover:not(:disabled){border-color:var(--text);color:var(--text)}
+  .edit-fork{background:var(--surface2);color:var(--text)}
+  .edit-fork:hover:not(:disabled){border-color:var(--accent);background:var(--accent-soft)}
+  .edit-rewind{border-color:transparent;background:var(--accent);color:var(--accent-ink);font-weight:600}
+  .edit-rewind:hover:not(:disabled){filter:brightness(1.08)}
+  .edit-cancel:disabled,.edit-fork:disabled,.edit-rewind:disabled{opacity:.5;cursor:not-allowed}
   .msg.assistant{display:grid;grid-template-columns:24px minmax(0,1fr);gap:0 8px;min-width:0}
   .av{display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:var(--surface2);border:1px solid var(--border);padding:4px;box-sizing:border-box;margin-top:1px}
   .av :global(.mk){height:100%;width:auto}
