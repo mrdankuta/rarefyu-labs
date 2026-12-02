@@ -54,7 +54,7 @@ export interface PollerOptions {
 
 export function startPoller(opts: PollerOptions): { stop: () => void; pollNow: () => void } {
   const baseMs = opts.baseMs ?? POLL_BASE_MS;
-  const isHidden = opts.isHidden ?? (() => typeof document !== "undefined" && document.visibilityState === "hidden");
+  const isHidden = opts.isHidden ?? (() => typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden"));
   const doc = opts.doc ?? (typeof document !== "undefined" ? document : undefined);
   const setT = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearT = opts.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));

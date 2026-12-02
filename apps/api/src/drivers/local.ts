@@ -5,6 +5,7 @@ import { frameFiles, parseTransferResult, type ImportInput, type TransferResult 
 import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox, SandboxUnavailableError, unsafeLocalAllowed } from "./sandbox";
+import { RING_MAX, RingBuffer } from "./ring-buffer";
 import type { CreateOpts, DestroyOpts, DriverCapabilities, ExecDriver, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
 const playgroundRoot = () => process.env.PLAYGROUND_ROOT ?? "/tmp/labs-playgrounds";
@@ -13,12 +14,11 @@ const TRANSFER =
   process.env.LAB_TRANSFER ?? new URL("../../../../images/base-lab/lab-transfer", import.meta.url).pathname;
 /** A workspace folder name we would ever have created (uuid or test id): no dots, no leading "_" (internal dirs), no spaces. */
 const SAFE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const RING_MAX = 50 * 1024; // 50KB WS replay ring (plan.md T4.2)
 
 /** One persistent shell: long-lived bash + output ring + subscribers. */
 class Shell {
   proc: ReturnType<typeof Bun.spawn>;
-  ring = "";
+  ring = new RingBuffer(RING_MAX);
   subs = new Set<(d: string) => void>();
   decoder = new TextDecoder();
   exited = false;
@@ -43,7 +43,7 @@ class Shell {
   }
 
   private emit(text: string) {
-    this.ring = (this.ring + text).slice(-RING_MAX);
+    this.ring.push(text);
     for (const cb of this.subs) cb(text);
   }
 
@@ -233,12 +233,13 @@ export class LocalDriver implements ExecDriver {
       onData: (cb) => {
         s.subs.add(cb);
         // Replay scrollback so refresh/reconnect restores view.
-        if (s.ring) cb(s.ring);
+        const replay = s.ring.read();
+        if (replay) cb(replay);
         return () => {
           s.subs.delete(cb);
         };
       },
-      scrollback: () => s.ring,
+      scrollback: () => s.ring.read(),
       kill: () => {
         s.kill();
         this.shells.delete(key);

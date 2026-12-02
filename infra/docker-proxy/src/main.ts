@@ -23,5 +23,6 @@ startProxy({
   maxMemory: mem(env.PROXY_MAX_MEMORY ?? "8g"),
   maxNanoCpus: Number(env.PROXY_MAX_CPUS ?? 4) * 1e9,
   maxPids: Number(env.PROXY_MAX_PIDS ?? 4096),
+  maxConnections: env.PROXY_MAX_CONNECTIONS ? Number(env.PROXY_MAX_CONNECTIONS) : undefined,
 });
 console.error(`docker-proxy: listening on ${env.PROXY_SOCKET ?? "/run/docker-proxy/docker.sock"}, upstream ${env.UPSTREAM_SOCKET ?? "/var/run/docker.sock"}`);

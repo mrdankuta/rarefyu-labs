@@ -16,9 +16,13 @@ export interface ProxyOptions extends PolicyConfig {
   headTimeoutMs?: number;
   /** A non-hijacked connection with no traffic in either direction for this long is dropped. Default 120s. */
   idleTimeoutMs?: number;
-  /** Concurrent client connections; further ones are closed at once so idle sockets cannot starve the lab. Default 256. */
+  /** Concurrent client connections; further ones are closed at once so idle sockets cannot starve the lab. Default 1024. */
   maxConnections?: number;
+  /** TTL in ms for positive container-name ownership lookups (default 30_000). */
+  nameCacheTtlMs?: number;
 }
+
+export const DEFAULT_MAX_CONNECTIONS = 1024;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -116,8 +120,27 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
     if (!o.quiet) console.error(JSON.stringify({ t: new Date().toISOString(), event: m, method, target: target.split("?")[0], reason: why }));
   };
 
-  // Ownership lookups go straight to upstream on a throwaway connection. Positive answers are cached (ids are immutable).
+  // Ownership lookups go straight to upstream on a throwaway connection.
+  // Hex ids are immutable (cached forever once "ours"); container names are TTL-cached (and invalidated on DELETE).
   const cache = new Set<string>();
+  const nameCacheTtlMs = o.nameCacheTtlMs ?? 30_000;
+  const nameCache = new Map<string, number>();
+  const getNameCached = (key: string): boolean => {
+    const exp = nameCache.get(key);
+    if (exp === undefined) return false;
+    if (Date.now() < exp) return true;
+    nameCache.delete(key);
+    return false;
+  };
+  const setNameCached = (key: string): void => {
+    if (nameCacheTtlMs <= 0) return;
+    if (nameCache.size >= 4096) {
+      const now = Date.now();
+      for (const [k, exp] of nameCache) if (now >= exp) nameCache.delete(k);
+      if (nameCache.size >= 4096) nameCache.clear();
+    }
+    nameCache.set(key, Date.now() + nameCacheTtlMs);
+  };
   /** 404 -> "missing"; anything else that is not a clean 200 (engine down, odd status) -> null (treated as foreign). */
   const getJson = async (path: string): Promise<any | "missing" | null> => {
     try {
@@ -127,23 +150,24 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
     } catch { return null; }
   };
   const ownsLabel = (labels: unknown, label = "rfy.workspace") => !!labels && typeof labels === "object" && typeof (labels as Record<string, unknown>)[label] === "string";
-  // Only hex ids are cached (immutable, and a positive answer stays true); names are asked every time because a name
-  // can be freed and reused.
-  const lookup = async (key: string, path: string, labelsOf: (j: any) => unknown, cacheable: boolean, label = "rfy.workspace"): Promise<Owner> => {
-    if (cacheable && cache.has(key)) return "ours";
+  type CacheMode = "forever" | "ttl" | "none";
+  const lookup = async (key: string, path: string, labelsOf: (j: any) => unknown, mode: CacheMode, label = "rfy.workspace"): Promise<Owner> => {
+    if (mode === "forever" && cache.has(key)) return "ours";
+    if (mode === "ttl" && getNameCached(key)) return "ours";
     const j = await getJson(path);
     if (j === "missing") return "missing";
     if (!ownsLabel(labelsOf(j), label)) return "foreign";
-    if (cacheable) cache.add(key);
+    if (mode === "forever") cache.add(key);
+    else if (mode === "ttl") setNameCached(key);
     return "ours";
   };
   const isHex = (r: string) => /^[0-9a-f]{12,64}$/.test(r);
   const own: Ownership = {
-    container: (ref) => lookup(`c:${ref}`, `/containers/${ref}/json`, (j) => j?.Config?.Labels, isHex(ref)),
-    network: (ref) => lookup(`n:${ref}`, `/networks/${ref}`, (j) => j?.Labels, isHex(ref)),
-    volume: (name) => lookup(`v:${name}`, `/volumes/${name}`, (j) => j?.Labels, false),
-    sandboxContainer: (ref) => lookup(`sc:${ref}`, `/containers/${ref}/json`, (j) => j?.Config?.Labels, isHex(ref), "rfy.sandbox"),
-    sandboxVolume: (name) => lookup(`sv:${name}`, `/volumes/${name}`, (j) => j?.Labels, false, "rfy.sandbox"),
+    container: (ref) => lookup(`c:${ref}`, `/containers/${ref}/json`, (j) => j?.Config?.Labels, isHex(ref) ? "forever" : "ttl"),
+    network: (ref) => lookup(`n:${ref}`, `/networks/${ref}`, (j) => j?.Labels, isHex(ref) ? "forever" : "none"),
+    volume: (name) => lookup(`v:${name}`, `/volumes/${name}`, (j) => j?.Labels, "none"),
+    sandboxContainer: (ref) => lookup(`sc:${ref}`, `/containers/${ref}/json`, (j) => j?.Config?.Labels, isHex(ref) ? "forever" : "ttl", "rfy.sandbox"),
+    sandboxVolume: (name) => lookup(`sv:${name}`, `/volumes/${name}`, (j) => j?.Labels, "none", "rfy.sandbox"),
     async exec(id) {
       if (cache.has(`e:${id}`)) return true;
       const j = await getJson(`/exec/${id}/json`);
@@ -253,6 +277,13 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
         const d: Decision = await decide(o, own, { method, path, query, body });
         if (!d.ok) return fail(403, "Forbidden", d.reason);
         if (wantsUpgrade && !d.upgrade) return fail(403, "Forbidden", "connection upgrade not allowed here");
+        if (method === "DELETE") {
+          const del = /^\/containers\/([^/]+)$/.exec(path);
+          if (del) {
+            nameCache.delete(`c:${del[1]}`);
+            nameCache.delete(`sc:${del[1]}`);
+          }
+        }
 
         // --- forward a canonical request ---
         await connectUp(c);
@@ -283,7 +314,7 @@ export function startProxy(o: ProxyOptions): { stop(): void } {
   }
 
   const conns = new Set<Conn>();
-  const maxConns = o.maxConnections ?? 256;
+  const maxConns = o.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
   const headMs = o.headTimeoutMs ?? 10_000;
   const idleMs = o.idleTimeoutMs ?? 120_000;
   const sweeper = setInterval(() => {

@@ -81,6 +81,28 @@ describe("startPoller", () => {
     await flush();
     expect(r.timers).toHaveLength(0);
   });
+  test("evaluates visibility dynamically on scheduled timer ticks even without a visibilitychange event", async () => {
+    let hidden = false;
+    const timers: { fn: () => void; ms: number; id: number }[] = [];
+    let nid = 1;
+    let runs = 0;
+    const p = startPoller({
+      run: async () => { runs++; return { kind: "ok" }; },
+      isHidden: () => hidden,
+      doc: { addEventListener() {}, removeEventListener() {} },
+      setTimer: (fn, ms) => { const id = nid++; timers.push({ fn, ms, id }); return id; },
+      clearTimer: (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); },
+    });
+    await flush();
+    expect(runs).toBe(1);
+    expect(timers).toHaveLength(1);
+    hidden = true;
+    timers.shift()!.fn();
+    await flush();
+    expect(runs).toBe(1);
+    expect(timers).toHaveLength(0);
+    p.stop();
+  });
 });
 
 describe("startPoller: phase offset (two pollers on one page must not burst together)", () => {
