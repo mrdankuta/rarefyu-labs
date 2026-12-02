@@ -18,6 +18,8 @@ export const PATHS = {
   session: (id: string) => `/api/session/${encodeURIComponent(id)}`,
   prompt: (id: string) => `/api/session/${encodeURIComponent(id)}/prompt`,
   interrupt: (id: string) => `/api/session/${encodeURIComponent(id)}/interrupt`,
+  revert: (id: string) => `/api/session/${encodeURIComponent(id)}/revert`,
+  fork: (id: string) => `/api/session/${encodeURIComponent(id)}/fork`,
   messages: (id: string) => `/api/session/${encodeURIComponent(id)}/message`,
   active: "/api/session/active",
   permissions: (id: string) => `/api/session/${encodeURIComponent(id)}/permission`,
@@ -37,6 +39,10 @@ export interface AgentClient {
   /** Returns the id OpenCode gave the user message. */
   sendPrompt(sessionId: string, text: string): Promise<string>;
   interrupt(sessionId: string): Promise<void>;
+  /** Revert conversation history and workspace file edits to before `messageId`. */
+  revertSession(sessionId: string, messageId: string): Promise<void>;
+  /** Branch a new session from `messageId` without altering the original session. */
+  forkSession(sessionId: string, messageId: string): Promise<SessionInfo>;
   /** The latest (up to 200) messages, oldest first. */
   listMessages(sessionId: string): Promise<any[]>;
   /** Session ids with a turn running right now. */
@@ -132,6 +138,13 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
       return r.data.id;
     },
     async interrupt(sessionId) { await call(PATHS.interrupt(sessionId), json("POST", {})); },
+    async revertSession(sessionId, messageId) { await call(PATHS.revert(sessionId), json("POST", { messageID: messageId })); },
+    async forkSession(sessionId, messageId) {
+      const r = await call<{ data?: SessionInfo } & Partial<SessionInfo>>(PATHS.fork(sessionId), json("POST", { messageID: messageId }));
+      const s = r.data ?? r;
+      if (!s?.id) throw new AgentApiError(500, undefined, "invalid fork session response");
+      return s as SessionInfo;
+    },
     // The server caps `limit` at 200 (400 above that). Take the newest page and return it oldest-first.
     async listMessages(sessionId) { return ((await call<{ data: any[] }>(PATHS.messages(sessionId), { q: { order: "desc", limit: 200 } })).data ?? []).reverse(); },
     async activeSessionIds() {

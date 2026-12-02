@@ -46,6 +46,34 @@ describe("client paths and error handling", () => {
     const { c } = mk(() => Response.json({}, { status: 404 }));
     expect(await c.getSession("ses_gone")).toBeNull();
   });
+  test("revertSession POSTs messageID to /api/session/:id/revert", async () => {
+    const { c, calls } = mk(() => Response.json(true));
+    await c.revertSession("ses/1", "msg_2");
+    expect(calls[0]).toMatchObject({
+      url: "/api/playgrounds/p1/agent/api/session/ses%2F1/revert",
+      init: { method: "POST" },
+    });
+    expect(JSON.parse(calls[0]!.init!.body as string)).toEqual({ messageID: "msg_2" });
+  });
+  test("revertSession propagates HTTP errors", async () => {
+    const { c } = mk(() => Response.json({ error: "not found" }, { status: 404 }));
+    await expect(c.revertSession("ses_1", "msg_missing")).rejects.toMatchObject({ status: 404 });
+  });
+  test("forkSession POSTs messageID and supports { data } and bare session shapes", async () => {
+    const a = mk(() => Response.json({ data: { id: "ses_fork_1", title: "Forked" } }));
+    expect(await a.c.forkSession("ses/1", "msg_2")).toEqual({ id: "ses_fork_1", title: "Forked" });
+    expect(a.calls[0]!.url).toBe("/api/playgrounds/p1/agent/api/session/ses%2F1/fork");
+    expect(JSON.parse(a.calls[0]!.init!.body as string)).toEqual({ messageID: "msg_2" });
+
+    const b = mk(() => Response.json({ id: "ses_fork_2" }));
+    expect(await b.c.forkSession("ses_1", "msg_3")).toEqual({ id: "ses_fork_2" });
+  });
+  test("forkSession rejects invalid payload or HTTP failure", async () => {
+    const bad = mk(() => Response.json({ ok: true }));
+    await expect(bad.c.forkSession("ses_1", "msg_2")).rejects.toMatchObject({ status: 500 });
+    const err = mk(() => Response.json({ state: "stopped" }, { status: 503 }));
+    await expect(err.c.forkSession("ses_1", "msg_2")).rejects.toMatchObject({ status: 503, serverState: "stopped" });
+  });
   test("subscribe reconnects after a drop and asks for a resync", async () => {
     let n = 0;
     const states: string[] = [];
