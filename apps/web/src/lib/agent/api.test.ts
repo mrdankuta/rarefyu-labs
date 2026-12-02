@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createAgentClient, createSseParser, locationOf } from "./api";
+import { createAgentClient, createSseParser, locationOf, vcsOf } from "./api";
 import { AgentApiError } from "./errors";
 
 describe("createSseParser", () => {
@@ -125,5 +125,41 @@ describe("location (workspace root)", () => {
     expect(locationOf("relative")).toBeNull();
     expect(locationOf(null)).toBeNull();
     expect(locationOf(42)).toBeNull();
+  });
+});
+
+describe("vcs and contextLimit", () => {
+  test("vcsOf parses branch, worktree, dirty, and rejects empty/non-git payloads", () => {
+    expect(vcsOf({ data: { branch: "feat/demo", worktree: "/workspace", dirty: true } })).toEqual({
+      branch: "feat/demo",
+      worktree: "/workspace",
+      dirty: true,
+    });
+    expect(vcsOf({ branch: "main" })).toEqual({ branch: "main" });
+    expect(vcsOf({ data: { worktree: "/tmp/wt-1" } })).toEqual({ branch: "wt-1", worktree: "/tmp/wt-1" });
+    expect(vcsOf({ data: null })).toBeNull();
+    expect(vcsOf({ data: {} })).toBeNull();
+    expect(vcsOf("main")).toBeNull();
+  });
+
+  test("client.vcs() queries /api/vcs and returns null on HTTP failure; status/ensure preserve contextLimit", async () => {
+    let failVcs = false;
+    const urls: string[] = [];
+    const f = (async (url: string) => {
+      urls.push(url);
+      if (url.endsWith("/api/vcs")) {
+        if (failVcs) return new Response("err", { status: 503 });
+        return Response.json({ data: { branch: "issue-87" } });
+      }
+      return Response.json({ state: "healthy", keyed: true, contextLimit: 128000 });
+    }) as unknown as typeof fetch;
+
+    const c = createAgentClient({ base: "/b", fetch: f });
+    expect(await c.ensure()).toEqual({ state: "healthy", keyed: true, contextLimit: 128000 });
+    expect(await c.status()).toEqual({ state: "healthy", keyed: true, contextLimit: 128000 });
+    expect(await c.vcs()).toEqual({ branch: "issue-87" });
+    failVcs = true;
+    expect(await c.vcs()).toBeNull();
+    expect(urls).toContain("/b/api/vcs");
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { addPendingUser, adoptUserId, applyEvent, mergeSnapshot, newChatState, stateFromMessages, toolLabel, type AgentEvent, type ChatState } from "./events";
+import { addPendingUser, adoptUserId, applyEvent, mergeSnapshot, modelOf, newChatState, parseTokenUsage, stateFromMessages, toolLabel, type AgentEvent, type ChatState } from "./events";
 import { ERR } from "./errors";
 
 const ev = (type: string, data: Record<string, unknown> = {}): AgentEvent => ({ type, data: { sessionID: "ses_1", ...data } });
@@ -180,10 +180,64 @@ describe("stateFromMessages (history, oldest first)", () => {
   });
 });
 
-import { modelOf } from "./events";
 describe("modelOf", () => {
   test("newest assistant message that names a model", () => {
     expect(modelOf([{ type: "assistant", model: { id: "a", providerID: "p" } }, { type: "assistant", model: { id: "b" } }, { type: "idle" }])).toBe("b");
     expect(modelOf([{ type: "user" }, { type: "assistant" }])).toBeNull();
+  });
+});
+
+describe("token usage tracking", () => {
+  test("parseTokenUsage handles nested cache, reasoning, camelCase/snake_case, and invalid inputs", () => {
+    expect(parseTokenUsage({ input: 1000, output: 200, reasoning: 50, cache: { read: 500, write: 100 } })).toEqual({
+      input: 1000,
+      output: 250,
+      cacheRead: 500,
+      cacheWrite: 100,
+      total: 1850,
+    });
+    expect(parseTokenUsage({ input_tokens: 400, output_tokens: 100, cached_input_tokens: 50, total_tokens: 600 })).toEqual({
+      input: 400,
+      output: 100,
+      cacheRead: 50,
+      cacheWrite: 0,
+      total: 600,
+    });
+    expect(parseTokenUsage(null)).toBeNull();
+    expect(parseTokenUsage({})).toBeNull();
+    expect(parseTokenUsage({ input: -5 })).toBeNull();
+  });
+
+  test("session.usage.updated updates chat usage; empty payload is a no-op", () => {
+    const st = newChatState();
+    applyEvent(st, ev("session.usage.updated"));
+    expect(st.usage).toBeNull();
+    applyEvent(st, ev("session.usage.updated", { tokens: { input: 800, output: 200, cache: { read: 100, write: 50 } } }));
+    expect(st.usage).toEqual({ input: 800, output: 200, cacheRead: 100, cacheWrite: 50, total: 1150 });
+    applyEvent(st, ev("session.usage.updated", { usage: { inputTokens: 1200, outputTokens: 300 } }));
+    expect(st.usage).toEqual({ input: 1200, output: 300, cacheRead: 0, cacheWrite: 0, total: 1500 });
+  });
+
+  test("stateFromMessages hydrates usage from the newest assistant message with non-zero usage", () => {
+    const st = stateFromMessages([
+      { id: "u1", type: "user", text: "hi" },
+      { id: "a1", type: "assistant", content: [{ type: "text", text: "one" }], tokens: { input: 100, output: 50 } },
+      { id: "a2", type: "assistant", content: [{ type: "text", text: "two" }], metadata: { usage: { input: 500, output: 120, cache: { read: 80, write: 20 } } } },
+      { id: "a3", type: "assistant", content: [{ type: "text", text: "three" }] },
+    ]);
+    expect(st.usage).toEqual({ input: 500, output: 120, cacheRead: 80, cacheWrite: 20, total: 720 });
+  });
+
+  test("mergeSnapshot preserves live usage if snapshot messages lack usage, and prefers snapshot usage when present", () => {
+    const old = newChatState();
+    old.usage = { input: 300, output: 100, cacheRead: 0, cacheWrite: 0, total: 400 };
+    const snapWithoutUsage = stateFromMessages([{ id: "u1", type: "user", text: "hi" }]);
+    expect(mergeSnapshot(snapWithoutUsage, old).usage).toEqual(old.usage);
+
+    const snapWithUsage = stateFromMessages([
+      { id: "u1", type: "user", text: "hi" },
+      { id: "a1", type: "assistant", content: [{ type: "text", text: "ok" }], tokens: { input: 600, output: 200 } },
+    ]);
+    expect(mergeSnapshot(snapWithUsage, old).usage).toEqual({ input: 600, output: 200, cacheRead: 0, cacheWrite: 0, total: 800 });
   });
 });

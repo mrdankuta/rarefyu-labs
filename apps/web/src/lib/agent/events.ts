@@ -28,6 +28,13 @@ export interface UiQuestion {
   items: UiQuestionItem[];
   status: "pending" | "sending";
 }
+export interface TokenUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+}
 
 export interface ChatState {
   messages: UiMessage[];
@@ -43,8 +50,10 @@ export interface ChatState {
   title?: string;
   /** The agent server's working directory (the workspace root), once known. Tool-call paths are shown relative to it. */
   roots?: string[];
+  /** Latest token usage reported for the active session, or null until known. */
+  usage: TokenUsage | null;
 }
-export const newChatState = (roots?: string[]): ChatState => ({ messages: [], running: false, retry: null, permissions: [], questions: [], ...(roots ? { roots } : {}) });
+export const newChatState = (roots?: string[]): ChatState => ({ messages: [], running: false, retry: null, permissions: [], questions: [], usage: null, ...(roots ? { roots } : {}) });
 
 export interface AgentEvent { id?: string; type: string; data?: Record<string, any> }
 
@@ -100,6 +109,34 @@ function toolPart(m: Extract<UiMessage, { kind: "assistant" }>, id: string, name
   let p = m.parts.find((x) => x.type === "tool" && x.id === id) as Extract<UiPart, { type: "tool" }> | undefined;
   if (!p) { p = { type: "tool", id, name: name ?? "tool", status: "running", label: toolLabel(name ?? "tool") }; m.parts.push(p); }
   return p;
+}
+const nonNeg = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined);
+const firstNum = (...vals: unknown[]): number | undefined => {
+  for (const v of vals) { const n = nonNeg(v); if (n !== undefined) return n; }
+  return undefined;
+};
+
+/** Parse token usage from `session.usage.updated` or assistant message metadata. Returns `null` if no numeric token fields exist. */
+export function parseTokenUsage(raw: unknown): TokenUsage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const cache = r.cache && typeof r.cache === "object" ? (r.cache as Record<string, unknown>) : undefined;
+  const input = firstNum(r.input, r.inputTokens, r.input_tokens, r.promptTokens, r.prompt_tokens);
+  const baseOutput = firstNum(r.output, r.outputTokens, r.output_tokens, r.completionTokens, r.completion_tokens);
+  const reasoning = firstNum(r.reasoning, r.reasoningTokens, r.reasoning_tokens);
+  const output = baseOutput !== undefined || reasoning !== undefined ? (baseOutput ?? 0) + (reasoning ?? 0) : undefined;
+  const cacheRead = firstNum(cache?.read, r.cacheRead, r.cache_read, r.cacheReadTokens, r.cachedInputTokens, r.cached_input_tokens);
+  const cacheWrite = firstNum(cache?.write, r.cacheWrite, r.cache_write, r.cacheWriteTokens, r.cacheCreationInputTokens, r.cache_creation_input_tokens);
+  const explicitTotal = firstNum(r.total, r.totalTokens, r.total_tokens);
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined && explicitTotal === undefined) {
+    return null;
+  }
+  const i = input ?? 0;
+  const o = output ?? 0;
+  const cr = cacheRead ?? 0;
+  const cw = cacheWrite ?? 0;
+  const total = Math.max(explicitTotal ?? 0, i + o + cr + cw);
+  return { input: i, output: o, cacheRead: cr, cacheWrite: cw, total };
 }
 let seq = 0;
 const localId = (p: string) => `${p}-${Date.now().toString(36)}-${seq++}`;
@@ -275,6 +312,11 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
       if (title) st.title = title;
       return;
     }
+    case "session.usage.updated": {
+      const u = parseTokenUsage(d.usage ?? d.tokens ?? d);
+      if (u && u.total > 0) st.usage = u;
+      return;
+    }
     default:
       return;
   }
@@ -304,6 +346,8 @@ export function stateFromMessages(msgs: any[], running = false, roots?: string[]
       if (!running) for (const p of parts) if (p.type === "tool" && p.status === "running") p.status = "error";
       if (parts.length) st.messages.push({ kind: "assistant", id: m.id, parts });
       if (m.retry && running) { const e = mapAgentError(m.retry.error); if (e) st.retry = { error: e, attempt: Number(m.retry.attempt) || 0 }; }
+      const u = parseTokenUsage(m.usage ?? m.tokens ?? m.metadata?.usage ?? m.metadata?.tokens);
+      if (u && u.total > 0) st.usage = u;
     } else if (m.type === "idle") {
       if (m.outcome === "interrupted") st.messages.push({ kind: "stopped", id: m.id });
       else if (m.outcome === "failed") {
@@ -324,6 +368,9 @@ export function mergeSnapshot(snapshot: ChatState, old: ChatState): ChatState {
   if (!st.title && old.title) st.title = old.title;
   if (st.running && old.questions.length > 0 && st.questions.length === 0) {
     st.questions = old.questions;
+  }
+  if (st.usage === null && old.usage !== null && st.messages.length > 0) {
+    st.usage = old.usage;
   }
   for (const m of old.messages) {
     if (m.kind === "notice" || (m.kind === "error" && m.id.startsWith("err-"))) st.messages.push(m);

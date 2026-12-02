@@ -18,6 +18,76 @@ export interface AgentStatus {
   state: AgentState;
   /** OpenCode version reported by GET /api/info when healthy. */
   version?: string;
+  /** Safe positive integer context window limit of the active model, when known. Never exposes keys/provider config. */
+  contextLimit?: number;
+}
+
+function safePositiveInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined;
+}
+
+function limitFromObject(o: unknown): number | undefined {
+  if (!o || typeof o !== "object") return undefined;
+  const r = o as Record<string, unknown>;
+  const limit = r.limit && typeof r.limit === "object" ? (r.limit as Record<string, unknown>) : undefined;
+  const limits = r.limits && typeof r.limits === "object" ? (r.limits as Record<string, unknown>) : undefined;
+  for (const cand of [
+    limit?.context,
+    limits?.context,
+    r.contextLimit,
+    r.context_limit,
+    r.contextWindow,
+    r.context_window,
+  ]) {
+    const n = safePositiveInt(cand);
+    if (n !== undefined) return n;
+  }
+  return undefined;
+}
+
+/**
+ * Extract only the active model's safe positive integer context limit from an upstream
+ * `/api/model/default` or `/api/model` payload. Never returns credentials or provider config.
+ */
+export function extractContextLimit(
+  body: unknown,
+  active?: { providerID?: string; modelID?: string },
+): number | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const root = body as Record<string, unknown>;
+  const data = root.data;
+  if (Array.isArray(data) || Array.isArray(body)) {
+    const list = (Array.isArray(data) ? data : body) as unknown[];
+    const modelID = active?.modelID;
+    const providerID = active?.providerID;
+    if (!modelID) return undefined;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const m = item as Record<string, unknown>;
+      const idMatch = m.id === modelID || m.modelID === modelID;
+      const provMatch = !providerID || m.providerID === providerID || m.provider === providerID;
+      if (idMatch && provMatch) {
+        const n = limitFromObject(m);
+        if (n !== undefined) return n;
+      }
+    }
+    return undefined;
+  }
+  const d = data && typeof data === "object" ? (data as Record<string, unknown>) : undefined;
+  for (const cand of [d?.model, d, root.model, root]) {
+    const n = limitFromObject(cand);
+    if (n !== undefined) return n;
+  }
+  return undefined;
+}
+
+function activeModelRef(body: unknown): { providerID?: string; modelID?: string } | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const root = body as Record<string, unknown>;
+  const d = (root.data && typeof root.data === "object" ? root.data : root) as Record<string, unknown>;
+  const modelID = typeof d.modelID === "string" ? d.modelID : typeof d.id === "string" ? d.id : undefined;
+  const providerID = typeof d.providerID === "string" ? d.providerID : undefined;
+  return modelID ? { providerID, modelID } : undefined;
 }
 export interface AgentTarget {
   /** http origin of the server inside the workspace, never client-influenced. */
@@ -60,13 +130,44 @@ export class AgentServers {
     }
   }
 
+  private async fetchContextLimit(origin: string, authorization: string | undefined): Promise<number | undefined> {
+    const headers: Record<string, string> = authorization ? { authorization } : {};
+    try {
+      const res = await fetch(`${origin}/api/model/default`, {
+        headers,
+        signal: AbortSignal.timeout(2000),
+        redirect: "manual",
+      });
+      if (!res.ok) return undefined;
+      const j = await res.json().catch(() => undefined);
+      const direct = extractContextLimit(j);
+      if (direct !== undefined) return direct;
+      const ref = activeModelRef(j);
+      if (!ref?.modelID) return undefined;
+      const listRes = await fetch(`${origin}/api/model`, {
+        headers,
+        signal: AbortSignal.timeout(2000),
+        redirect: "manual",
+      });
+      if (!listRes.ok) return undefined;
+      const listJson = await listRes.json().catch(() => undefined);
+      return extractContextLimit(listJson, ref);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Read-only: what is the server doing right now? Never starts or restarts anything. */
   async status(id: string): Promise<AgentStatus> {
     if (this.inflight.has(id)) return { state: "starting" };
     const addr = await this.d.agentServerAddress(id);
     if (!addr) return { state: "stopped" };
-    const p = await this.probe(`http://${addr.host}:${addr.port}`, this.auth(id));
-    return p.r === "ok" ? { state: "healthy", version: p.version } : { state: "unhealthy" };
+    const origin = `http://${addr.host}:${addr.port}`;
+    const auth = this.auth(id);
+    const p = await this.probe(origin, auth);
+    if (p.r !== "ok") return { state: "unhealthy" };
+    const contextLimit = await this.fetchContextLimit(origin, auth);
+    return { state: "healthy", version: p.version, ...(contextLimit !== undefined ? { contextLimit } : {}) };
   }
 
   /**
@@ -88,8 +189,13 @@ export class AgentServers {
     const timeout = this.opts.startTimeoutMs ?? 45_000;
     let addr = await this.d.agentServerAddress(id);
     if (addr) {
-      const p = await this.probe(`http://${addr.host}:${addr.port}`, this.auth(id));
-      if (p.r === "ok") return { state: "healthy", version: p.version };
+      const origin = `http://${addr.host}:${addr.port}`;
+      const auth = this.auth(id);
+      const p = await this.probe(origin, auth);
+      if (p.r === "ok") {
+        const contextLimit = await this.fetchContextLimit(origin, auth);
+        return { state: "healthy", version: p.version, ...(contextLimit !== undefined ? { contextLimit } : {}) };
+      }
       if (p.r === "unauthorized" || !this.passwords.has(id)) {
         // Alive but we cannot talk to it (credentials lost): replace it.
         await this.d.stopAgentServer(id);
@@ -106,10 +212,13 @@ export class AgentServers {
     }
     const end = Date.now() + timeout;
     while (Date.now() < end) {
-      const p = await this.probe(`http://${addr.host}:${addr.port}`, this.auth(id));
+      const origin = `http://${addr.host}:${addr.port}`;
+      const auth = this.auth(id);
+      const p = await this.probe(origin, auth);
       if (p.r === "ok") {
-        if (fresh) await this.bridgeSeatKey(id, `http://${addr.host}:${addr.port}`);
-        return { state: "healthy", version: p.version };
+        if (fresh) await this.bridgeSeatKey(id, origin);
+        const contextLimit = await this.fetchContextLimit(origin, auth);
+        return { state: "healthy", version: p.version, ...(contextLimit !== undefined ? { contextLimit } : {}) };
       }
       if (!(await this.d.agentServerAddress(id))) throw new Error("agent server exited during startup");
       await Bun.sleep(150);

@@ -8,8 +8,9 @@ import { AgentApiError } from "./errors";
 import type { AgentEvent } from "./events";
 
 export type AgentState = "stopped" | "starting" | "healthy" | "unhealthy";
-export interface AgentStatus { state: AgentState; version?: string; /** Server-side: this workspace has a class seat (model key). Never the key itself. */ keyed?: boolean }
+export interface AgentStatus { state: AgentState; version?: string; /** Server-side: this workspace has a class seat (model key). Never the key itself. */ keyed?: boolean; /** Safe positive integer context window limit of the active model, when known. */ contextLimit?: number }
 export interface SessionInfo { id: string; parentID?: string; parentId?: string; title?: string; time?: { created?: number; updated?: number; idle?: number; busy?: number } }
+export interface VcsInfo { branch: string; worktree?: string; dirty?: boolean }
 
 /** Endpoint paths relative to the per-workspace proxy base. */
 export const PATHS = {
@@ -26,6 +27,7 @@ export const PATHS = {
   questionReject: (req: string) => `/api/question/${encodeURIComponent(req)}/reject`,
   events: "/api/event",
   location: "/api/location",
+  vcs: "/api/vcs",
 } as const;
 
 export type ConnState = "connecting" | "live" | "reconnecting";
@@ -51,6 +53,8 @@ export interface AgentClient {
    * null if it could not be read (not cached, so a later call retries).
    */
   location(): Promise<string[] | null>;
+  /** Active git branch/worktree for the workspace, or null if not a git repo or unavailable. */
+  vcs(): Promise<VcsInfo | null>;
   /** Permission requests the agent is waiting on for this session (empty when none). */
   listPermissions(sessionId: string): Promise<any[]>;
   /** Answer a permission request: once = allow this time, reject = deny. */
@@ -99,6 +103,19 @@ export function locationOf(body: unknown): string[] | null {
   return out.size ? [...out] : null;
 }
 
+/** Parse `GET /api/vcs` (`{ data: { branch, worktree?, dirty? } }` or bare object) into `VcsInfo`, or `null` if unavailable. */
+export function vcsOf(body: unknown): VcsInfo | null {
+  if (!body || typeof body !== "object") return null;
+  const raw = (body as any).data && typeof (body as any).data === "object" ? (body as any).data : (body as any);
+  if (!raw || typeof raw !== "object") return null;
+  const rawBranch = typeof raw.branch === "string" ? raw.branch.trim() : "";
+  const worktree = typeof raw.worktree === "string" ? raw.worktree.trim() : "";
+  const branch = rawBranch || (worktree ? worktree.split("/").filter(Boolean).pop() ?? "" : "");
+  if (!branch) return null;
+  const dirty = typeof raw.dirty === "boolean" ? raw.dirty : undefined;
+  return { branch, ...(worktree ? { worktree } : {}), ...(dirty !== undefined ? { dirty } : {}) };
+}
+
 export function createAgentClient(opts: { base: string; fetch?: typeof fetch }): AgentClient {
   const f = (...a: Parameters<typeof fetch>) => (opts.fetch ?? fetch)(...a);
   const url = (p: string, q?: Record<string, string | number>) => {
@@ -128,6 +145,9 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
       return (loc ??= (async () => {
         try { return locationOf(await call<unknown>(PATHS.location)); } catch { return null; }
       })().then((v) => { if (v === null) loc = null; return v; }));
+    },
+    async vcs() {
+      try { return vcsOf(await call<unknown>(PATHS.vcs)); } catch { return null; }
     },
     status: () => call<AgentStatus>(PATHS.agent),
     async createSession() { return (await call<{ data: SessionInfo }>(PATHS.sessions, json("POST", {}))).data; },
