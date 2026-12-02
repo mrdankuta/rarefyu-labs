@@ -18,6 +18,17 @@ Bun.serve({
     if (!url.pathname.startsWith("/api/")) return new Response("<html>stock UI</html>", { headers: { "content-type": "text/html" } });
     if (!password || req.headers.get("authorization") !== expected) return new Response("unauthorized", { status: 401 });
     if (url.pathname === "/api/info") return Response.json({ version: "0.0.0-stub", name: "fake-opencode" });
+    if (url.pathname === "/api/model/default")
+      return Response.json({
+        data: {
+          id: "stub-1",
+          providerID: "stub",
+          apiKey: "sk-stub-secret-never-leak",
+          options: { baseURL: "https://internal.secret" },
+          limit: { context: 128000, output: 8192 },
+        },
+      });
+    if (url.pathname === "/api/vcs") return Response.json({ data: { branch: "main" } });
     if (url.pathname === "/api/location") return Response.json(process.cwd());
     if (url.pathname === "/api/session") return Response.json([]);
     if (url.pathname === "/api/_stub/echo")

@@ -3,7 +3,7 @@
 //
 // Resilience (#55): a dropped stream reconnects with backoff and re-syncs from history; a dead agent server is
 // restarted once automatically and then on request; every state maps to one plain-language status line (status.ts).
-import { createAgentClient, type AgentClient, type ConnState } from "./api";
+import { createAgentClient, type AgentClient, type AgentStatus, type ConnState, type VcsInfo } from "./api";
 import { addPendingUser, adoptUserId, applyEvent, failPendingUser, mergeSnapshot, modelOf, newChatState, pushError, stateFromMessages, type AgentEvent } from "./events";
 import { AgentApiError, mapRequestError, type UiError } from "./errors";
 import { permissionFromPayload } from "./permissions";
@@ -38,6 +38,10 @@ export class ChatController {
   loading = $state(false);
   /** Model the active session actually used (from its latest assistant message), e.g. "deepseek-v4.1-flash-free". Null until known. */
   model = $state<string | null>(null);
+  /** Active model's safe integer context window limit, from the agent status endpoint. Null until known. */
+  contextLimit = $state<number | null>(null);
+  /** Active git branch/worktree for the workspace, refreshed on boot and after turns. Null when unavailable. */
+  vcs = $state<VcsInfo | null>(null);
 
   /** The latest turn failed because the provider rejected the key: the header chip must not say "ready". */
   get keyRejected(): boolean {
@@ -85,6 +89,12 @@ export class ChatController {
     return (this.starting ??= this.boot().finally(() => { this.starting = null; }));
   }
 
+  private applyStatus(st: AgentStatus) {
+    if (typeof st.contextLimit === "number" && Number.isSafeInteger(st.contextLimit) && st.contextLimit > 0) {
+      this.contextLimit = st.contextLimit;
+    }
+  }
+
   private async boot() {
     this.phase = "starting"; this.fatal = null;
     try {
@@ -92,13 +102,14 @@ export class ChatController {
       // OpenCode silently falls back to a limited free model when no key is installed, so "no key" is not an
       // error event: the API tells us whether this workspace has a class seat.
       this.noKey = st.keyed === false;
+      this.applyStatus(st);
     } catch (e) {
       this.fatal = mapRequestError(e, "start");
       this.phase = "failed";
       return;
     }
     this.agent = "up";
-    await this.loadRoot(); // before any event or history is mapped, so paths are normalized from the start
+    await Promise.all([this.loadRoot(), this.refreshVcs()]); // before any event or history is mapped, so paths are normalized from the start
     this.unsub ??= this.client.subscribe({
       onEvent: (ev) => this.onEvent(ev),
       onState: (s) => this.onConnState(s),
@@ -186,9 +197,19 @@ export class ChatController {
     this.snap = this.host?.versions() ?? null;
   }
   /** Turn over: re-read the workspace now (not at the next 5s poll) and remember which files moved. */
+  private vcsLoad: Promise<void> | null = null;
+  /** Refresh the workspace's active git branch/worktree via `GET /api/vcs`. Best-effort; never throws. */
+  refreshVcs(): Promise<void> {
+    return (this.vcsLoad ??= (async () => {
+      const v = await Promise.race([this.client.vcs(), new Promise<null>((res) => setTimeout(() => res(null), 4000))]).catch(() => null);
+      this.vcs = v;
+    })().finally(() => { this.vcsLoad = null; }));
+  }
+
   private async finishTurn() {
     const idx = this.turnIdx, snap = this.snap, host = this.host;
     this.snap = null;
+    void this.refreshVcs();
     if (!host || !snap) return;
     void this.refreshModel();
     await host.syncNow();
@@ -225,6 +246,7 @@ export class ChatController {
     this.checking = true;
     try {
       const st = await this.client.status();
+      this.applyStatus(st);
       if (st.state === "healthy") return; // server is fine: just a network blip, the stream will come back
       const recent = Date.now() - this.lastAutoRestart < AUTO_RESTART_WINDOW_MS;
       if (recent) { this.agent = "unavailable"; return; } // crashed again right after a restart: ask the student
@@ -240,7 +262,7 @@ export class ChatController {
       const wasRunning = this.chat.running;
       this.agent = "restarting";
       try {
-        await this.client.ensure();
+        this.applyStatus(await this.client.ensure());
       } catch {
         this.agent = "unavailable";
         return;
@@ -248,6 +270,7 @@ export class ChatController {
       this.agent = "up";
       this.unsub?.nudge();
       await this.resync();
+      void this.refreshVcs();
       if (wasRunning) {
         this.chat.running = false;
         void this.finishTurn(); // files the agent changed before it died still get their cards

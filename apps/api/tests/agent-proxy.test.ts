@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { app } from "../src/app";
 import { upstreamHeaders, upstreamPath } from "../src/agent-proxy";
+import { extractContextLimit } from "../src/agent-server";
 import { driver } from "../src/drivers";
 import { startServer } from "../src/server";
 
@@ -46,16 +47,30 @@ describe("agent proxy in the real app", () => {
     await fresh();
     expect((await app.request(`/api/playgrounds/${id}/agent`, { headers: { cookie } })).status).toBe(200);
     const s = await app.request(`/api/playgrounds/${id}/agent`, { method: "POST", headers: { cookie } });
-    const started = await s.json();
+    const startedText = await s.text();
+    const started = JSON.parse(startedText);
     expect(started.state).toBe("healthy");
     expect(started.keyed).toBe(false); // an anonymous playground has no class seat
-    expect((await app.request(`/api/playgrounds/${id}/agent/api/credential`, { headers: { cookie } })).status).toBe(404);
+    expect(started.contextLimit).toBe(128000);
+    expect(startedText).not.toMatch(/sk-stub-secret-never-leak|apiKey|internal\.secret|"options"/);
+    const statusRes = await app.request(`/api/playgrounds/${id}/agent`, { headers: { cookie } });
+    const statusText = await statusRes.text();
+    expect(statusRes.status).toBe(200);
+    expect(JSON.parse(statusText).contextLimit).toBe(128000);
+    expect(statusText).not.toMatch(/sk-stub-secret-never-leak|apiKey|internal\.secret|"options"/);
+    for (const blocked of ["credential", "model", "model/default", "provider", "config"]) {
+      expect((await app.request(`/api/playgrounds/${id}/agent/api/${blocked}`, { headers: { cookie } })).status).toBe(404);
+    }
+    const vcsRes = await app.request(`/api/playgrounds/${id}/agent/api/vcs`, { headers: { cookie } });
+    expect(vcsRes.status).toBe(200);
+    expect(await vcsRes.json()).toEqual({ data: { branch: "main" } });
     const info = await app.request(`/api/playgrounds/${id}/agent/api/info`, { headers: { cookie } });
     expect(info.status).toBe(200);
     for (const h of [{}, { cookie: "rfy_sid=other" }]) {
       expect((await app.request(`/api/playgrounds/${id}/agent`, { headers: h })).status).toBe(403);
       expect((await app.request(`/api/playgrounds/${id}/agent`, { method: "POST", headers: h })).status).toBe(403);
       expect((await app.request(`/api/playgrounds/${id}/agent/api/info`, { headers: h })).status).toBe(403);
+      expect((await app.request(`/api/playgrounds/${id}/agent/api/vcs`, { headers: h })).status).toBe(403);
     }
   });
 
@@ -96,7 +111,7 @@ describe("path mapping", () => {
     for (const p of ["/api/credential", "/api/credential/cred_1", "/api/integration", "/api/integration/opencode-go/connect/key", "/api/config", "/api/experimental/config", "/api/provider", "/api/provider/x", "/api/model", "/api/model/default", "/api/CREDENTIAL", "/api/%63redential"])
       expect([p, upstreamPath("w", pre + p)]).toEqual([p, null]);
     // what the chat panel needs still maps (note: "/api/modelling" style prefixes are not swept up by accident)
-    for (const p of ["/api/session", "/api/session/x/prompt", "/api/session/x/interrupt", "/api/session/active", "/api/event", "/api/info"])
+    for (const p of ["/api/session", "/api/session/x/prompt", "/api/session/x/interrupt", "/api/session/active", "/api/event", "/api/info", "/api/vcs"])
       expect(upstreamPath("w", pre + p)).toBe(p);
   });
   test("client credentials are dropped and server credentials injected", () => {
@@ -105,5 +120,32 @@ describe("path mapping", () => {
     expect(h.get("cookie")).toBeNull();
     expect(h.get("host")).toBeNull();
     expect(h.get("x-keep")).toBe("1");
+  });
+});
+
+describe("extractContextLimit", () => {
+  test("extracts safe positive integer from /api/model/default and /api/model shapes", () => {
+    expect(extractContextLimit({ data: { id: "m1", apiKey: "secret", limit: { context: 200000 } } })).toBe(200000);
+    expect(extractContextLimit({ limit: { context: 64000 } })).toBe(64000);
+    expect(extractContextLimit({ data: { model: { contextWindow: 32000 } } })).toBe(32000);
+    expect(
+      extractContextLimit(
+        {
+          data: [
+            { id: "m1", providerID: "p1", limit: { context: 16000 } },
+            { id: "m2", providerID: "p2", limit: { context: 128000 } },
+          ],
+        },
+        { providerID: "p2", modelID: "m2" },
+      ),
+    ).toBe(128000);
+  });
+
+  test("rejects non-integers, non-positive numbers, strings, and missing matches", () => {
+    for (const bad of [0, -100, 128.5, Number.NaN, Number.POSITIVE_INFINITY, "128000", null, undefined]) {
+      expect(extractContextLimit({ data: { limit: { context: bad } } })).toBeUndefined();
+    }
+    expect(extractContextLimit(null)).toBeUndefined();
+    expect(extractContextLimit({ data: [{ id: "m1", limit: { context: 1000 } }] }, { modelID: "other" })).toBeUndefined();
   });
 });

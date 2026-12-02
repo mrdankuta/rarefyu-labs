@@ -3,6 +3,7 @@
   import type { ChatController } from "$lib/agent/chat.svelte";
   import { renderMarkdown } from "$lib/agent/markdown";
   import { buildCards, lastAssistantIds, turnsOf, type Card } from "$lib/agent/edits";
+  import { contextMeter } from "$lib/agent/usage";
   import EditCards from "./EditCards.svelte";
   import { copyButtons } from "$lib/agent/copy";
   import Collapsible from "./Collapsible.svelte";
@@ -32,6 +33,14 @@
     return out;
   });
   const empty = $derived(ctl.chat.messages.length === 0);
+  const meter = $derived(contextMeter(ctl.chat.usage, ctl.contextLimit));
+  const vcsTitle = $derived(
+    ctl.vcs
+      ? ctl.vcs.worktree
+        ? `Branch: ${ctl.vcs.branch} · Worktree: ${ctl.vcs.worktree}`
+        : `Git branch: ${ctl.vcs.branch}`
+      : "",
+  );
 
   function onScroll() {
     if (!list) return;
@@ -62,6 +71,14 @@
 <div class="chat">
   <div class="top">
     <span class="ttl">Agent chat</span>
+    {#if ctl.vcs}
+      <span class="vcs" data-testid="git-badge" title={vcsTitle}>
+        <svg class="vcs-ic" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+          <path fill="currentColor" d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/>
+        </svg>
+        <span class="vcs-branch">{ctl.vcs.branch}</span>
+      </span>
+    {/if}
     <span class="sp"></span>
     <button class="ghost" onclick={() => ctl.newConversation()} disabled={!ready || (empty && !busy)} title="Start a fresh conversation">New conversation</button>
   </div>
@@ -133,13 +150,24 @@
       <button type="submit" class="send" disabled={!ready || !draft.trim()} aria-label="Send">Send</button>
     {/if}
   </form>
-  <div class="keys">Enter to send · Shift+Enter for a new line</div>
+  <div class="foot">
+    <div class="keys">Enter to send · Shift+Enter for a new line</div>
+    {#if meter}
+      <span class="ctx" class:warn={meter.tone === "warn"} class:danger={meter.tone === "danger"} data-testid="context-meter" title={meter.tooltip} aria-label={meter.ariaLabel}>
+        {#if meter.pct !== null}<span class="ctx-bar" aria-hidden="true"><i style:width="{meter.barPct}%"></i></span>{/if}
+        <span class="ctx-txt">{meter.label}</span>
+      </span>
+    {/if}
+  </div>
 </div>
 
 <style>
   .chat{display:flex;flex-direction:column;min-height:0;height:100%;font-size:13.5px;line-height:1.5;color:var(--text)}
   .top{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);flex:none}
   .ttl{font:600 12px var(--display);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .vcs{display:inline-flex;align-items:center;gap:4px;max-width:160px;padding:2px 7px;border-radius:999px;border:1px solid var(--border);background:var(--surface2);font:500 11px var(--mono);color:var(--text);min-width:0}
+  .vcs-ic{flex:none;color:var(--muted)}
+  .vcs-branch{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .sp{flex:1}
   .ghost{height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--border);background:none;color:var(--text);font:500 12px var(--sans);cursor:pointer;transition:border-color .12s,background .12s}
   .ghost:hover:not(:disabled){border-color:var(--accent);background:var(--accent-soft)}
@@ -208,7 +236,13 @@
   textarea::placeholder{color:var(--muted);opacity:1}
   textarea:focus-visible{outline:2px solid var(--ring);outline-offset:1px;border-color:var(--ring)}
   textarea:disabled{opacity:.6}
-  .keys{padding:0 12px 8px;font-size:11px;color:var(--muted);flex:none}
+  .foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 12px 8px;flex:none;min-width:0}
+  .keys{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ctx{display:inline-flex;align-items:center;gap:6px;font:500 11px var(--mono);color:var(--muted);flex:none;cursor:help}
+  .ctx-bar{width:40px;height:4px;border-radius:999px;background:var(--border);overflow:hidden;flex:none}
+  .ctx-bar i{display:block;height:100%;background:var(--accent);border-radius:999px;transition:width .2s ease}
+  .ctx.warn{color:var(--warn)}.ctx.warn .ctx-bar i{background:var(--warn)}
+  .ctx.danger{color:var(--danger)}.ctx.danger .ctx-bar i{background:var(--danger)}
   .send,.stop{height:38px;padding:0 16px;border:0;border-radius:10px;font:600 13.5px var(--sans);cursor:pointer;flex:none}
   .send{background:var(--accent);color:var(--accent-ink)}
   .send:hover:not(:disabled),.stop:hover{filter:brightness(1.08)}

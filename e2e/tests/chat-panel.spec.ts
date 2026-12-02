@@ -79,9 +79,26 @@ test.describe("chat panel", () => {
     expect(bodies.length).toBeGreaterThan(3);
     for (const b of bodies) expect(b).not.toContain(DUMMY_KEY);
     // key-bearing upstream endpoints are not reachable through the proxy at all
-    for (const p of ["credential", "config", "provider", "model/default"]) {
+    for (const p of ["credential", "config", "provider", "model", "model/default"]) {
       const r = await page.request.get(`${base}/api/playgrounds/${wsId}/agent/api/${p}`);
       expect([p, r.status()]).toEqual([p, 404]);
+    }
+    const agentRes = await page.request.get(`${base}/api/playgrounds/${wsId}/agent`);
+    expect(agentRes.status()).toBe(200);
+    const agentText = await agentRes.text();
+    expect(agentText).not.toContain(DUMMY_KEY);
+    const agentJson = JSON.parse(agentText);
+    if (agentJson.contextLimit !== undefined) {
+      expect(Number.isSafeInteger(agentJson.contextLimit) && agentJson.contextLimit > 0).toBe(true);
+    }
+    const meter = page.locator('[data-testid="context-meter"]');
+    if ((await meter.count()) > 0) {
+      await expect(meter).toBeVisible();
+      await expect(meter).toHaveAttribute("title", /Input:.*Output:.*Cache/);
+    }
+    const gitBadge = page.locator('[data-testid="git-badge"]');
+    if ((await gitBadge.count()) > 0) {
+      await expect(gitBadge).toBeVisible();
     }
   });
 
