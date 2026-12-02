@@ -61,7 +61,8 @@ export function redactJsonText(text: string): string {
 
 /**
  * Streaming SSE redactor: passes every COMPLETE frame (blank-line terminated) through as soon as it is complete, holding
- * back only a partial trailing frame. Nothing waits for later frames, so live events are not delayed.
+ * back only a partial trailing frame. Single-line SSE comments (`: keepalive\n`) are flushed immediately without waiting
+ * for a blank line. Nothing waits for later frames, so live events are not delayed.
  */
 export function createSseRedactor() {
   const dec = new TextDecoder();
@@ -71,11 +72,22 @@ export function createSseRedactor() {
   return {
     push(chunk: Uint8Array): Uint8Array | null {
       buf += dec.decode(chunk, { stream: true }).replace(/\r\n/g, "\n");
-      const i = buf.lastIndexOf("\n\n");
-      if (i < 0) return null;
-      const done = buf.slice(0, i + 2);
-      buf = buf.slice(i + 2);
-      return enc.encode(done.split("\n\n").map((f, k, a) => (k === a.length - 1 ? f : frame(f))).join("\n\n"));
+      let out = "";
+      while (buf.length > 0) {
+        if (buf.startsWith(":")) {
+          const nl = buf.indexOf("\n");
+          if (nl < 0) break;
+          const end = buf[nl + 1] === "\n" ? nl + 2 : nl + 1;
+          out += buf.slice(0, end);
+          buf = buf.slice(end);
+        } else {
+          const sep = buf.indexOf("\n\n");
+          if (sep < 0) break;
+          out += `${frame(buf.slice(0, sep))}\n\n`;
+          buf = buf.slice(sep + 2);
+        }
+      }
+      return out ? enc.encode(out) : null;
     },
   };
 }

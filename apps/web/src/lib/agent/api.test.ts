@@ -58,10 +58,12 @@ describe("client paths and error handling", () => {
     }) as unknown as typeof fetch;
     const c = createAgentClient({ base: "/b", fetch: f });
     const seen: string[] = [];
-    const off = c.subscribe({ onEvent: (e) => seen.push(e.type), onState: (s) => states.push(s), onReconnect: () => resync++ });
+    let connects = 0;
+    const off = c.subscribe({ onEvent: (e) => seen.push(e.type), onState: (s) => states.push(s), onConnect: () => connects++, onReconnect: () => resync++ });
     await Bun.sleep(1200);
     off();
     expect(seen).toEqual(["x", "y"]);
+    expect(connects).toBe(1);
     expect(resync).toBe(1);
     expect(states).toContain("reconnecting");
   });

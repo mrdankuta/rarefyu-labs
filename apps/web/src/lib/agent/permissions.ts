@@ -4,6 +4,8 @@
 
 export interface UiPermission {
   id: string;
+  /** Session that asked (may be a child `task` subagent session). */
+  sessionId?: string;
   /** Raw OpenCode action ("edit", "shell", "external_directory"...), kept for tests/analytics only. */
   action: string;
   title: string;
@@ -32,5 +34,6 @@ export function permissionFromPayload(d: Record<string, any> | undefined): UiPer
   if (!d || typeof d.id !== "string" || !d.id) return null;
   const action = typeof d.action === "string" ? d.action : "";
   const resources = Array.isArray(d.resources) ? d.resources.filter((r: unknown): r is string => typeof r === "string") : [];
-  return { id: d.id, action, ...describePermission(action, resources), status: "pending" };
+  const sessionId = typeof d.sessionID === "string" && d.sessionID ? d.sessionID : typeof d.sessionId === "string" && d.sessionId ? d.sessionId : undefined;
+  return { id: d.id, ...(sessionId ? { sessionId } : {}), action, ...describePermission(action, resources), status: "pending" };
 }

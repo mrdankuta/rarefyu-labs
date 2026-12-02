@@ -79,6 +79,7 @@ describe("chatStatus (the plain-language status line)", () => {
     expect(chatStatus({ ...base, phase: "failed" })).toMatchObject({ kind: "unavailable", restart: true });
     expect(chatStatus({ ...base, phase: "starting" })).toMatchObject({ kind: "starting" });
     expect(chatStatus({ ...base, running: true, pendingPermissions: 1 })).toMatchObject({ kind: "waiting" });
+    expect(chatStatus({ ...base, running: true, pendingQuestions: 1 })).toMatchObject({ kind: "waiting" });
   });
   test("a dead agent outranks a dead stream, which outranks working", () => {
     expect(chatStatus({ ...base, agent: "restarting", conn: "reconnecting", running: true }).kind).toBe("restarting");

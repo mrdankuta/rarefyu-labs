@@ -9,7 +9,7 @@ import type { AgentEvent } from "./events";
 
 export type AgentState = "stopped" | "starting" | "healthy" | "unhealthy";
 export interface AgentStatus { state: AgentState; version?: string; /** Server-side: this workspace has a class seat (model key). Never the key itself. */ keyed?: boolean }
-export interface SessionInfo { id: string; title?: string; time?: { created?: number; updated?: number } }
+export interface SessionInfo { id: string; parentID?: string; parentId?: string; title?: string; time?: { created?: number; updated?: number } }
 
 /** Endpoint paths relative to the per-workspace proxy base. */
 export const PATHS = {
@@ -22,6 +22,8 @@ export const PATHS = {
   active: "/api/session/active",
   permissions: (id: string) => `/api/session/${encodeURIComponent(id)}/permission`,
   permissionReply: (id: string, req: string) => `/api/session/${encodeURIComponent(id)}/permission/${encodeURIComponent(req)}/reply`,
+  questionReply: (req: string) => `/api/question/${encodeURIComponent(req)}/reply`,
+  questionReject: (req: string) => `/api/question/${encodeURIComponent(req)}/reject`,
   events: "/api/event",
   location: "/api/location",
 } as const;
@@ -51,12 +53,17 @@ export interface AgentClient {
   listPermissions(sessionId: string): Promise<any[]>;
   /** Answer a permission request: once = allow this time, reject = deny. */
   replyPermission(sessionId: string, requestId: string, decision: "once" | "reject"): Promise<void>;
+  /** Answer an interactive question (`question.asked`). */
+  replyQuestion?(requestId: string, answers: string[][]): Promise<void>;
+  /** Dismiss/reject an interactive question (`question.asked`). */
+  rejectQuestion?(requestId: string): Promise<void>;
   /**
    * Subscribe to the server-wide event stream; reconnects with backoff. Returns an unsubscribe function
    * (with `.nudge()` to cut the current backoff wait, e.g. right after the agent was restarted).
+   * `onConnect` runs on initial connection; `onReconnect` runs on subsequent reconnections.
    * `onFail` runs for every failed connection attempt, with the HTTP status (0 = network).
    */
-  subscribe(h: { onEvent(e: AgentEvent): void; onState(s: ConnState): void; onReconnect(): void; onFail?(status: number): void }): (() => void) & { nudge(): void };
+  subscribe(h: { onEvent(e: AgentEvent): void; onState(s: ConnState): void; onConnect?(): void; onReconnect(): void; onFail?(status: number): void }): (() => void) & { nudge(): void };
 }
 
 /** Incremental SSE parser: feed text chunks, get complete `data:` payloads (comments/heartbeats are skipped). */
@@ -140,6 +147,8 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
     },
     async listPermissions(sessionId) { return (await call<{ data: any[] }>(PATHS.permissions(sessionId))).data ?? []; },
     async replyPermission(sessionId, requestId, decision) { await call(PATHS.permissionReply(sessionId, requestId), json("POST", { decision })); },
+    async replyQuestion(requestId, answers) { await call(PATHS.questionReply(requestId), json("POST", { answers })); },
+    async rejectQuestion(requestId) { await call(PATHS.questionReject(requestId), json("POST", {})); },
     subscribe(h) {
       let stopped = false;
       let wake: (() => void) | null = null;
@@ -158,7 +167,8 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
             if (!res.ok || !res.body) throw new AgentApiError(res.status);
             attempt = 0;
             h.onState("live");
-            if (!first) h.onReconnect(); // events may have been missed while away: caller re-syncs history
+            if (first) h.onConnect?.();
+            else h.onReconnect(); // events may have been missed while away: caller re-syncs history
             first = false;
             arm();
             const dec = new TextDecoder();

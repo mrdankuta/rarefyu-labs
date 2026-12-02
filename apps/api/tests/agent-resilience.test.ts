@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { agentRoutes } from "../src/agent-proxy";
 import { AGENT_SERVER_CONFIG, agentServerConfigJson } from "../src/agent-policy";
 import type { AgentServers } from "../src/agent-server";
+import { dropConns } from "../src/conns";
 
 // Upstream stand-in: sends one SSE frame, then its connection dies (the agent server was killed).
 function dyingSse() {
@@ -19,14 +20,14 @@ function dyingSse() {
     },
   });
 }
-const routes = (port: number, testHooks?: boolean) => {
+const routes = (port: number, testHooks?: boolean, keepaliveMs?: number) => {
   const crashed: string[] = [];
   const servers = {
     target: async () => ({ origin: `http://127.0.0.1:${port}`, host: "127.0.0.1", port, authorization: "Basic x" }),
     crash: async (id: string) => { crashed.push(id); },
     status: async () => ({ state: "healthy" }),
   } as unknown as AgentServers;
-  return { app: agentRoutes({ servers, access: async () => "ok", testHooks }), crashed };
+  return { app: agentRoutes({ servers, access: async () => "ok", testHooks, keepaliveMs }), crashed };
 };
 
 describe("agent proxy: upstream dies mid-stream", () => {
@@ -41,6 +42,37 @@ describe("agent proxy: upstream dies mid-stream", () => {
       expect(new TextDecoder().decode(first.value)).toContain("server.connected");
       const end = await reader.read(); // would throw if the upstream error leaked through
       expect(end.done).toBe(true);
+    } finally { up.stop(true); }
+  });
+
+  test("emits periodic : keepalive\\n\\n when upstream is silent and releases conns tracking on normal close", async () => {
+    let closeUpstream: (() => void) | null = null;
+    const up = Bun.serve({
+      port: 0,
+      fetch() {
+        const body = new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('data: {"type":"server.connected"}\n\n'));
+            closeUpstream = () => { try { c.close(); } catch {} };
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      const { app } = routes(up.port, false, 30);
+      const res = await app.request("/api/playgrounds/p-ka/agent/api/event");
+      const reader = res.body!.getReader();
+      const dec = new TextDecoder();
+      const first = dec.decode((await reader.read()).value);
+      expect(first).toContain("server.connected");
+      const ka = dec.decode((await reader.read()).value);
+      expect(ka).toBe(": keepalive\n\n");
+      // Normal upstream close should release conns tracking (dropConns returns 0)
+      closeUpstream?.();
+      const end = await reader.read();
+      expect(end.done).toBe(true);
+      expect(dropConns("p-ka")).toBe(0);
     } finally { up.stop(true); }
   });
 });
