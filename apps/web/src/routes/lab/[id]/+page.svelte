@@ -17,6 +17,7 @@
   import Gutter from "$lib/components/Gutter.svelte";
   import { isCustom, paneVars, readPanes, resetPane, setWidth, storePanes, toggleCollapsed, emptyPanes, type PaneKey, type PaneState } from "$lib/panes";
   import { PreviewController, previewFrameSrc, previewMessageOk, previewSandbox, previewTargetOrigin, type PreviewIsolation, type PreviewUi } from "$lib/preview";
+  import { startPoller } from "$lib/poller";
   import { EditorState, Compartment } from "@codemirror/state";
   import { EditorView } from "@codemirror/view";
   import { captureState, createEditorState, placeholderState, swapState } from "$lib/editor/state";
@@ -220,7 +221,6 @@
     ttlUrgent = ms < 15 * 60_000;
     ttlText = `${String(Math.floor(ms / 3600000)).padStart(2, "0")}h${String(Math.floor((ms % 3600000) / 60000)).padStart(2, "0")}m`;
   }
-  setInterval(tickTtl, 30000);
 
   // --- files: one recursive tree feeds explorer, quick-open, search and change tracking ---
   interface Entry { path: string; type: "file" | "dir"; size: number; mtime: number; collapsed?: boolean }
@@ -953,7 +953,6 @@
   function heartbeat() {
     fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).then((r) => noteSeatEnd(r)).catch(() => {});
   }
-  setInterval(heartbeat, 5 * 60_000);
 
   // --- demo track + in-session checks + preview (issue #6) ---
   // Lesson this workspace was launched for; empty = free playground (no instructions panel).
@@ -1097,11 +1096,6 @@
     tabs = [...tabs, { id: "br-preview", type: "browser", title: "Preview", params: { port: 3000, path: "/" } }];
     persistLayout();
   }
-  setInterval(() => {
-    if (centerView === "preview" && previewTab) checkBrowser(previewTab.id);
-    const t = tabs.find((x) => x.id === runTab);
-    if (t?.type === "browser") checkBrowser(t.id);
-  }, 3000);
 
   // --- learner notices (issue #8): reset/extend/announce toasts ---
   let toast = $state("");
@@ -1176,10 +1170,13 @@
       }
     } catch { /* retry next tick */ }
   }
-  setInterval(pollNotices, 15000);
   $effect(() => { if (runTab === "Agent") refreshAgent(); });
 
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let treePoller: ReturnType<typeof startPoller> | null = null;
+  let browserPoller: ReturnType<typeof startPoller> | null = null;
+  let noticesPoller: ReturnType<typeof startPoller> | null = null;
+  let ttlTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   onMount(() => {
     theme = currentTheme();
     window.addEventListener("rfy-theme", onThemeEvent);
@@ -1200,14 +1197,45 @@
       state: placeholderState(themeComp.of(themeExt())),
       parent: editorEl!,
     });
-    pollTimer = setInterval(() => { void refreshTree(); }, document.hidden ? 15000 : 5000);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) void refreshTree(); });
+    treePoller = startPoller({
+      baseMs: 5000,
+      run: async () => {
+        if (pg) await refreshTree();
+        return { kind: "ok" };
+      },
+    });
+    browserPoller = startPoller({
+      baseMs: 3000,
+      phaseMs: 1500,
+      run: async () => {
+        if (pg) {
+          if (centerView === "preview" && previewTab) await checkBrowser(previewTab.id);
+          const t = tabs.find((x) => x.id === runTab);
+          if (t?.type === "browser") await checkBrowser(t.id);
+        }
+        return { kind: "ok" };
+      },
+    });
+    noticesPoller = startPoller({
+      baseMs: 15000,
+      phaseMs: 2500,
+      run: async () => {
+        if (pg) await pollNotices();
+        return { kind: "ok" };
+      },
+    });
+    ttlTimer = setInterval(tickTtl, 30000);
+    heartbeatTimer = setInterval(heartbeat, 5 * 60_000);
     heartbeat();
   });
   onDestroy(() => {
     chatCtl?.dispose();
     previewCtl?.dispose();
-    if (pollTimer) clearInterval(pollTimer);
+    treePoller?.stop();
+    browserPoller?.stop();
+    noticesPoller?.stop();
+    if (ttlTimer) clearInterval(ttlTimer);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", refitTerms);
       window.removeEventListener("rfy-theme", onThemeEvent);

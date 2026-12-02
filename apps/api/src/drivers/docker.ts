@@ -4,12 +4,12 @@ import { assertHomeRel, assertNewDirPath, resolveInside } from "./paths";
 import { agentServerConfigJson } from "../agent-policy";
 import { DockerSandbox } from "./sandbox";
 import { computeStats } from "./docker-stats";
+import { RING_MAX, RingBuffer } from "./ring-buffer";
 import type { ContainerStats, CreateOpts, DriverCapabilities, ExecDriver, Isolation, SandboxInput, SandboxResult, TerminalHandle, WorkspaceAddress } from "./types";
 
 const HOME = "/home/student";
 const WORKSPACE = `${HOME}/workspace`;
 const STARTER = `${HOME}/.starter`;
-const RING_MAX = 50 * 1024;
 const LABEL = "rfy.workspace";
 /** Label values we would ever have written; `<no value>`, empty or odd values are never workspace ids. */
 const SAFE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -29,6 +29,8 @@ export interface DockerDriverOptions {
   pids?: number;
   /** Docker CLI binary. */
   bin?: string;
+  /** TTL in ms for cached container running-state entries (default 30_000). */
+  cacheTtlMs?: number;
 }
 
 interface Out { stdout: string; stderr: string; exitCode: number }
@@ -36,7 +38,7 @@ interface Out { stdout: string; stderr: string; exitCode: number }
 /** One attached tmux client per terminal: bun pty running `docker exec -it ... tmux attach`. */
 class Attach {
   proc: ReturnType<typeof Bun.spawn>;
-  ring = "";
+  ring = new RingBuffer(RING_MAX);
   subs = new Set<(d: string) => void>();
   decoder = new TextDecoder();
   constructor(argv: string[]) {
@@ -50,7 +52,7 @@ class Attach {
     });
   }
   private emit(text: string) {
-    this.ring = (this.ring + text).slice(-RING_MAX);
+    this.ring.push(text);
     for (const cb of this.subs) cb(text);
   }
   write(data: string) {
@@ -91,6 +93,9 @@ export class DockerDriver implements ExecDriver {
   private resolvConf: string | undefined;
   private attaches = new Map<string, Attach>(); // `${sessionId}/${termId}`
   private runtimeChecked: Promise<void> | null = null;
+  private cacheTtlMs: number;
+  private runningCache = new Map<string, number>(); // sessionId -> expiry timestamp
+  private ipCache = new Map<string, string>(); // sessionId -> container IP
 
   constructor(opts: DockerDriverOptions = {}) {
     this.backend = opts.backend ?? "docker-gvisor";
@@ -101,6 +106,7 @@ export class DockerDriver implements ExecDriver {
     this.pids = opts.pids ?? Number(process.env.WORKSPACE_PIDS ?? 512);
     this.bin = opts.bin ?? "docker";
     this.resolvConf = process.env.WORKSPACE_RESOLV_CONF || undefined;
+    this.cacheTtlMs = opts.cacheTtlMs ?? 30_000;
   }
 
   capabilities(): DriverCapabilities {
@@ -127,10 +133,14 @@ export class DockerDriver implements ExecDriver {
     return { stdout, stderr, exitCode };
   }
 
-  private async dockerBytes(args: string[]): Promise<{ bytes: Uint8Array; exitCode: number }> {
-    const proc = Bun.spawn([this.bin, ...args], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-    const buf = await new Response(proc.stdout as ReadableStream).arrayBuffer();
-    return { bytes: new Uint8Array(buf), exitCode: await proc.exited };
+  private async dockerBytes(args: string[]): Promise<{ bytes: Uint8Array; stderr: string; exitCode: number }> {
+    const proc = Bun.spawn([this.bin, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+    const [buf, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout as ReadableStream).arrayBuffer(),
+      new Response(proc.stderr as ReadableStream).text(),
+      proc.exited,
+    ]);
+    return { bytes: new Uint8Array(buf), stderr, exitCode };
   }
 
   private cname(id: string) { return `rfy-${id}`; }
@@ -152,15 +162,39 @@ export class DockerDriver implements ExecDriver {
     await this.runtimeChecked;
   }
 
+  private isCachedRunning(id: string): boolean {
+    const exp = this.runningCache.get(id);
+    if (exp === undefined) return false;
+    if (Date.now() < exp) return true;
+    this.runningCache.delete(id);
+    return false;
+  }
+
+  private markRunning(id: string): void {
+    if (this.cacheTtlMs > 0) this.runningCache.set(id, Date.now() + this.cacheTtlMs);
+  }
+
+  private invalidate(id: string): void {
+    this.runningCache.delete(id);
+    this.ipCache.delete(id);
+  }
+
   private async state(id: string): Promise<"running" | "stopped" | "missing"> {
+    if (this.isCachedRunning(id)) return "running";
     const r = await this.docker(["container", "inspect", "--format", "{{.State.Running}}", this.cname(id)]);
     if (r.exitCode !== 0) return "missing";
-    return r.stdout.trim() === "true" ? "running" : "stopped";
+    if (r.stdout.trim() === "true") {
+      this.markRunning(id);
+      return "running";
+    }
+    return "stopped";
   }
 
   /** Exec a command (argv, no shell) inside the workspace container. */
-  private exec(id: string, argv: string[], opts?: { stdin?: Blob | string; timeoutMs?: number; cwd?: string }) {
-    return this.docker(["exec", ...(opts?.stdin !== undefined ? ["-i"] : []), "-w", opts?.cwd ?? WORKSPACE, this.cname(id), ...argv], opts);
+  private async exec(id: string, argv: string[], opts?: { stdin?: Blob | string; timeoutMs?: number; cwd?: string }) {
+    const r = await this.docker(["exec", ...(opts?.stdin !== undefined ? ["-i"] : []), "-w", opts?.cwd ?? WORKSPACE, this.cname(id), ...argv], opts);
+    if (r.exitCode !== 0 && /is not running|no such container/i.test(r.stderr)) this.invalidate(id);
+    return r;
   }
 
   private async ensureRunning(id: string) {
@@ -169,6 +203,8 @@ export class DockerDriver implements ExecDriver {
     if (st === "stopped") {
       const r = await this.docker(["start", this.cname(id)]);
       if (r.exitCode !== 0) throw new Error(`cannot start workspace: ${r.stderr.trim()}`);
+      this.ipCache.delete(id);
+      this.markRunning(id);
       return;
     }
     // Resume-only: a missing container is never recreated here. Creation goes through create(), called
@@ -228,6 +264,7 @@ export class DockerDriver implements ExecDriver {
       await this.destroy(sessionId);
       throw new Error(`cannot seed workspace: ${seed.stderr.trim()}`);
     }
+    this.markRunning(sessionId);
     return { workspaceDir: WORKSPACE };
   }
 
@@ -252,10 +289,11 @@ export class DockerDriver implements ExecDriver {
       resize: (c, r) => s.resize(c, r),
       onData: (cb) => {
         s.subs.add(cb);
-        if (s.ring) cb(s.ring);
+        const replay = s.ring.read();
+        if (replay) cb(replay);
         return () => { s.subs.delete(cb); };
       },
-      scrollback: () => s.ring,
+      scrollback: () => s.ring.read(),
       kill: () => { void this.closeTerminal(sessionId, termId); },
     };
   }
@@ -369,20 +407,26 @@ export class DockerDriver implements ExecDriver {
   // --- lifecycle ---
   async hibernate(sessionId: string): Promise<void> {
     this.dropAttaches(sessionId);
-    if ((await this.state(sessionId)) === "running") await this.docker(["stop", "-t", "2", this.cname(sessionId)]);
+    const st = await this.state(sessionId);
+    this.invalidate(sessionId);
+    if (st === "running") await this.docker(["stop", "-t", "2", this.cname(sessionId)]);
   }
 
   async wake(sessionId: string): Promise<void> {
+    this.invalidate(sessionId);
     await this.ensureRunning(sessionId);
   }
 
   async address(sessionId: string, port: number): Promise<WorkspaceAddress> {
     await this.ensureRunning(sessionId);
+    const cached = this.ipCache.get(sessionId);
+    if (cached) return { host: cached, port };
     const r = await this.docker([
       "container", "inspect", "--format", `{{(index .NetworkSettings.Networks "${this.nname(sessionId)}").IPAddress}}`, this.cname(sessionId),
     ]);
     const host = r.stdout.trim();
     if (r.exitCode !== 0 || !host) throw new Error("workspace has no network address");
+    this.ipCache.set(sessionId, host);
     return { host, port };
   }
 
@@ -459,6 +503,7 @@ export class DockerDriver implements ExecDriver {
 
   async destroy(sessionId: string): Promise<void> {
     this.dropAttaches(sessionId);
+    this.invalidate(sessionId);
     await this.docker(["rm", "-f", this.cname(sessionId)]);
     await this.docker(["network", "rm", this.nname(sessionId)]);
     await this.docker(["volume", "rm", "-f", this.vname(sessionId)]);
@@ -502,12 +547,17 @@ export class DockerDriver implements ExecDriver {
     await this.ensureRunning(sessionId);
     const full = this.resolve(path);
     const MAX = 256 * 1024;
-    const exists = await this.exec(sessionId, ["test", "-f", full]);
-    if (exists.exitCode !== 0) throw new Error("file not found");
-    const sz = await this.exec(sessionId, ["wc", "-c", full]);
-    const size = Number(sz.stdout.trim().split(/\s+/)[0]);
-    const { bytes } = await this.dockerBytes(["exec", this.cname(sessionId), "head", "-c", String(MAX), full]);
-    if (size > MAX) return { content: new TextDecoder().decode(bytes), truncated: true };
+    const { bytes, stderr, exitCode } = await this.dockerBytes([
+      "exec", this.cname(sessionId), "sh", "-c",
+      '[ -f "$1" ] || exit 2; exec head -c "$2" -- "$1"',
+      "_", full, String(MAX + 1),
+    ]);
+    if (exitCode === 2) throw new Error("file not found");
+    if (exitCode !== 0) {
+      if (/is not running|no such container/i.test(stderr)) this.invalidate(sessionId);
+      throw new Error(stderr.trim() || "cannot read file");
+    }
+    if (bytes.length > MAX) return { content: new TextDecoder().decode(bytes.subarray(0, MAX)), truncated: true };
     if (bytes.includes(0)) throw new Error("binary file — preview not supported");
     return { content: new TextDecoder().decode(bytes), truncated: false };
   }
