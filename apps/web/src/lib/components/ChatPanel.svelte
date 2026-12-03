@@ -9,6 +9,7 @@
   import Collapsible from "./Collapsible.svelte";
   import PermissionCard from "./PermissionCard.svelte";
   import QuestionCard from "./QuestionCard.svelte";
+  import FormCard from "./FormCard.svelte";
   import { formatRelativeTime, sessionDisplayTitle } from "$lib/agent/sessions";
   import {
     DEFAULT_COMMANDS,
@@ -87,7 +88,7 @@
   }
   $effect(() => {
     // re-run on any transcript change (text deltas included) and keep the latest in view
-    ctl.chat.messages.length; ctl.chat.running; ctl.chat.retry; ctl.chat.permissions.length; ctl.chat.questions.length;
+    ctl.chat.messages.length; ctl.chat.running; ctl.chat.retry; ctl.chat.permissions.length; ctl.chat.questions.length; ctl.chat.forms.length;
     for (const m of ctl.chat.messages) if (m.kind === "assistant") for (const p of m.parts) if (p.type === "text") p.text.length;
     if (stick) tick().then(() => { if (list) list.scrollTop = list.scrollHeight; });
   });
@@ -547,6 +548,9 @@
     {/each}
     {#each ctl.chat.questions as q (q.id)}
       <QuestionCard question={q} onanswer={(a) => ctl.answerQuestion(q.id, a)} ondismiss={() => ctl.dismissQuestion(q.id)} />
+    {/each}
+    {#each ctl.chat.forms as f (f.id)}
+      <FormCard form={f} onanswer={(a) => ctl.answerForm(f.id, a)} ondismiss={() => ctl.cancelForm(f.id)} />
     {/each}
   </div>
 

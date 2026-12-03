@@ -14,6 +14,39 @@ export type AgentState = "stopped" | "starting" | "healthy" | "unhealthy";
 export interface AgentStatus { state: AgentState; version?: string; /** Server-side: this workspace has a class seat (model key). Never the key itself. */ keyed?: boolean; /** Safe positive integer context window limit of the active model, when known. */ contextLimit?: number }
 export interface SessionInfo { id: string; parentID?: string; parentId?: string; title?: string; time?: { created?: number; updated?: number; idle?: number; busy?: number } }
 export interface VcsInfo { branch: string; worktree?: string; dirty?: boolean }
+export interface FormOption { value: string; label: string; description?: string }
+export interface FormWhen { key: string; op: "eq" | "neq"; value: string | number | boolean }
+export type FormValue = string | number | boolean | string[];
+export interface FormField {
+  key: string;
+  type: "string" | "number" | "integer" | "boolean" | "multiselect" | "external";
+  title?: string;
+  description?: string;
+  required?: boolean;
+  hidden?: boolean;
+  when?: FormWhen[];
+  format?: "email" | "uri" | "date" | "date-time";
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  placeholder?: string;
+  default?: FormValue;
+  options?: FormOption[];
+  custom?: boolean;
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  maxItems?: number;
+  url?: string;
+}
+export type FormAnswer = Record<string, FormValue>;
+export interface FormInfo {
+  id: string;
+  sessionID: string;
+  title: string;
+  metadata?: Record<string, unknown>;
+  fields: FormField[];
+}
 
 /** Endpoint paths relative to the per-workspace proxy base. */
 export const PATHS = {
@@ -30,6 +63,9 @@ export const PATHS = {
   permissionReply: (id: string, req: string) => `/api/session/${encodeURIComponent(id)}/permission/${encodeURIComponent(req)}/reply`,
   questionReply: (req: string) => `/api/question/${encodeURIComponent(req)}/reply`,
   questionReject: (req: string) => `/api/question/${encodeURIComponent(req)}/reject`,
+  forms: (id: string) => `/api/session/${encodeURIComponent(id)}/form`,
+  formReply: (id: string, formId: string) => `/api/session/${encodeURIComponent(id)}/form/${encodeURIComponent(formId)}/reply`,
+  formCancel: (id: string, formId: string) => `/api/session/${encodeURIComponent(id)}/form/${encodeURIComponent(formId)}`,
   events: "/api/event",
   location: "/api/location",
   vcs: "/api/vcs",
@@ -79,6 +115,12 @@ export interface AgentClient {
   replyQuestion?(requestId: string, answers: string[][]): Promise<void>;
   /** Dismiss/reject an interactive question (`question.asked`). */
   rejectQuestion?(requestId: string): Promise<void>;
+  /** Pending interactive forms (`form.created` / OpenCode 2.4.1 `question` tool). */
+  listForms?(sessionId: string): Promise<FormInfo[]>;
+  /** Submit an answer to a pending form. */
+  replyForm?(sessionId: string, formId: string, answer: FormAnswer): Promise<void>;
+  /** Cancel a pending form. */
+  cancelForm?(sessionId: string, formId: string, message?: string): Promise<void>;
   /**
    * Subscribe to the server-wide event stream; reconnects with backoff. Returns an unsubscribe function
    * (with `.nudge()` to cut the current backoff wait, e.g. right after the agent was restarted).
@@ -215,6 +257,11 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
     async replyPermission(sessionId, requestId, decision) { await call(PATHS.permissionReply(sessionId, requestId), json("POST", { decision })); },
     async replyQuestion(requestId, answers) { await call(PATHS.questionReply(requestId), json("POST", { answers })); },
     async rejectQuestion(requestId) { await call(PATHS.questionReject(requestId), json("POST", {})); },
+    async listForms(sessionId) { return (await call<{ data?: FormInfo[] }>(PATHS.forms(sessionId))).data ?? []; },
+    async replyForm(sessionId, formId, answer) { await call(PATHS.formReply(sessionId, formId), json("POST", { answer })); },
+    async cancelForm(sessionId, formId, message) {
+      await call(PATHS.formCancel(sessionId, formId), { method: "DELETE", ...(message ? { q: { message } } : {}) });
+    },
     subscribe(h) {
       let stopped = false;
       let wake: (() => void) | null = null;

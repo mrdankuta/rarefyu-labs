@@ -240,6 +240,54 @@ describe("ChatController stuck-spinner & resilience (#84)", () => {
     expect(ctl.chat.questions).toHaveLength(0);
     ctl.dispose();
   });
+
+  test("form.created (OpenCode 2.4.1 question tool) surfaces, hydrates on resync, and answerForm/cancelForm clear it", async () => {
+    const replied: { sid: string; fid: string; answer: Record<string, unknown> }[] = [];
+    const cancelled: { sid: string; fid: string }[] = [];
+    let serverForms: any[] = [
+      { id: "frm_hist", sessionID: "ses_1", title: "Starting point", fields: [{ key: "start", type: "string", title: "What are you building?" }] },
+    ];
+    const mock = makeMockClient({
+      listForms: async () => serverForms,
+      replyForm: async (sid, fid, answer) => {
+        replied.push({ sid, fid, answer });
+        serverForms = serverForms.filter((f) => f.id !== fid);
+      },
+      cancelForm: async (sid, fid) => {
+        cancelled.push({ sid, fid });
+        serverForms = serverForms.filter((f) => f.id !== fid);
+      },
+    });
+    const ctl = new ChatController("w-form", mock.client, { reconcileMs: 5000 });
+    await ctl.start();
+    mock.emitConnect();
+    await ctl.send("grill me");
+    await ctl.resync();
+    expect(ctl.chat.forms).toHaveLength(1);
+    expect(ctl.chat.forms[0]?.id).toBe("frm_hist");
+
+    await ctl.answerForm("frm_hist", { start: "A roguelike" });
+    expect(replied).toEqual([{ sid: "ses_1", fid: "frm_hist", answer: { start: "A roguelike" } }]);
+    expect(ctl.chat.forms).toHaveLength(0);
+
+    // Live form.created event (sessionID nested inside data.form, not top-level data)
+    mock.emitEvent({
+      type: "form.created",
+      data: {
+        form: {
+          id: "frm_live",
+          sessionID: "ses_1",
+          title: "Next",
+          fields: [{ key: "confirm", type: "boolean", title: "Proceed?" }],
+        },
+      },
+    });
+    expect(ctl.chat.forms).toHaveLength(1);
+    await ctl.cancelForm("frm_live");
+    expect(cancelled).toEqual([{ sid: "ses_1", fid: "frm_live" }]);
+    expect(ctl.chat.forms).toHaveLength(0);
+    ctl.dispose();
+  });
 });
 
 describe("ChatController conversation history (#86)", () => {

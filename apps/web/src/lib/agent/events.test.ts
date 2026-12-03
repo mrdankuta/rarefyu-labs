@@ -136,6 +136,36 @@ describe("applyEvent (shapes captured from opencode 2.4.1)", () => {
     applyEvent(st, ev("question.rejected", { requestID: "q2" }));
     expect(st.questions).toHaveLength(0);
   });
+  test("form.created, form.replied, and form.cancelled manage pending forms; permission.rejected clears permissions", () => {
+    const st = run(newChatState(), [
+      ev("session.execution.started", { assistantMessageID: A }),
+      ev("permission.asked", { id: "perm_1", sessionID: "ses_1", permission: "bash" }),
+      ev("form.created", {
+        form: {
+          id: "frm_1",
+          sessionID: "ses_1",
+          title: "Choose",
+          fields: [{ key: "mode", type: "string", title: "Mode", options: [{ value: "a", label: "A" }] }],
+        },
+      }),
+    ]);
+    expect(st.permissions).toHaveLength(1);
+    expect(st.forms).toHaveLength(1);
+    expect(st.forms[0]).toMatchObject({ id: "frm_1", sessionId: "ses_1", title: "Choose", status: "pending" });
+
+    applyEvent(st, ev("permission.rejected", { requestID: "perm_1" }));
+    expect(st.permissions).toHaveLength(0);
+
+    applyEvent(st, ev("form.replied", { id: "frm_1", sessionID: "ses_1", answer: { mode: "a" } }));
+    expect(st.forms).toHaveLength(0);
+
+    applyEvent(st, ev("form.created", {
+      form: { id: "frm_2", sessionID: "ses_1", title: "Again", fields: [{ key: "ok", type: "boolean" }] },
+    }));
+    expect(st.forms).toHaveLength(1);
+    applyEvent(st, ev("form.cancelled", { id: "frm_2", sessionID: "ses_1" }));
+    expect(st.forms).toHaveLength(0);
+  });
 });
 
 describe("toolLabel", () => {

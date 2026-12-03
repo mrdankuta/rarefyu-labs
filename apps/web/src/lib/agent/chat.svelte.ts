@@ -3,8 +3,8 @@
 //
 // Resilience (#55): a dropped stream reconnects with backoff and re-syncs from history; a dead agent server is
 // restarted once automatically and then on request; every state maps to one plain-language status line (status.ts).
-import { createAgentClient, type AgentClient, type AgentStatus, type ConnState, type PaletteCommand, type SessionInfo, type VcsInfo } from "./api";
-import { addPendingUser, adoptUserId, applyEvent, failPendingUser, mergeSnapshot, modelOf, newChatState, pushError, stateFromMessages, type AgentEvent } from "./events";
+import { createAgentClient, type AgentClient, type AgentStatus, type ConnState, type FormAnswer, type PaletteCommand, type SessionInfo, type VcsInfo } from "./api";
+import { addPendingUser, adoptUserId, applyEvent, failPendingUser, formFromPayload, mergeSnapshot, modelOf, newChatState, pushError, stateFromMessages, type AgentEvent } from "./events";
 import { AgentApiError, mapRequestError, type UiError } from "./errors";
 import { permissionFromPayload } from "./permissions";
 import { filterTopLevelSessions } from "./sessions";
@@ -249,6 +249,25 @@ export class ChatController {
     return out;
   }
 
+  private async listAllForms(parentId: string): Promise<any[]> {
+    if (typeof this.client.listForms !== "function") return [];
+    await this.refreshChildSessions(parentId);
+    const sids = [parentId, ...this.childSessionIds];
+    const lists = await Promise.all(
+      sids.map((sid) => this.client.listForms!(sid).then((items) => items.map((f) => ({ ...f, sessionID: f?.sessionID ?? sid }))).catch(() => [] as any[])),
+    );
+    const seen = new Set<string>();
+    const out: any[] = [];
+    for (const items of lists) {
+      for (const f of items) {
+        if (!f?.id || seen.has(f.id)) continue;
+        seen.add(f.id);
+        out.push(f);
+      }
+    }
+    return out;
+  }
+
   private syncReconcileTimer() {
     if (this.disposed || !this.chat.running || !this.sessionId) {
       clearTimeout(this.reconcileTimer);
@@ -270,9 +289,10 @@ export class ChatController {
     this.reconciling = true;
     const id = this.sessionId;
     try {
-      const [active, perms] = await Promise.all([
+      const [active, perms, forms] = await Promise.all([
         this.client.activeSessionIds(),
         this.listAllPermissions(id).catch(() => null),
+        this.listAllForms(id).catch(() => null),
       ]);
       if (this.disposed || this.sessionId !== id || !this.chat.running) return;
       if (perms !== null) {
@@ -281,6 +301,13 @@ export class ChatController {
           .map((p) => permissionFromPayload(p))
           .filter((p): p is NonNullable<typeof p> => !!p)
           .map((p) => (sendingIds.has(p.id) ? { ...p, status: "sending" as const } : p));
+      }
+      if (forms !== null) {
+        const sendingFormIds = new Set(this.chat.forms.filter((f) => f.status === "sending").map((f) => f.id));
+        this.chat.forms = forms
+          .map((f) => formFromPayload(f))
+          .filter((f): f is NonNullable<typeof f> => !!f)
+          .map((f) => (sendingFormIds.has(f.id) ? { ...f, status: "sending" as const } : f));
       }
       if (!active.has(id)) await this.resync();
     } catch { /* transient poll failure: next tick retries */ }
@@ -303,10 +330,11 @@ export class ChatController {
     try {
       for (let round = 0; round < 3; round++) {
         this.dirty = false;
-        const [msgs, active, perms] = await Promise.all([
+        const [msgs, active, perms, forms] = await Promise.all([
           this.client.listMessages(id),
           this.client.activeSessionIds(),
           this.listAllPermissions(id).catch(() => [] as any[]),
+          this.listAllForms(id).catch(() => [] as any[]),
         ]);
         if (this.disposed || this.sessionId !== id) return;
         const wasRunning = this.chat.running;
@@ -315,6 +343,7 @@ export class ChatController {
         this.activeSessions = new Set(active);
         const next = mergeSnapshot(stateFromMessages(msgs, active.has(id), this.rootsOf(), this.cwd), this.chat);
         next.permissions = perms.map((p) => permissionFromPayload(p)).filter((p): p is NonNullable<typeof p> => !!p);
+        next.forms = forms.map((f) => formFromPayload(f)).filter((f): f is NonNullable<typeof f> => !!f);
         this.chat = next;
         this.resyncAttempts = 0;
         clearTimeout(this.resyncRetryTimer);
@@ -403,7 +432,15 @@ export class ChatController {
 
   private onEvent(ev: AgentEvent) {
     if (this.disposed) return;
-    const evSid = typeof ev.data?.sessionID === "string" ? ev.data.sessionID : typeof ev.data?.sessionId === "string" ? ev.data.sessionId : "";
+    const evSid = typeof ev.data?.sessionID === "string"
+      ? ev.data.sessionID
+      : typeof ev.data?.sessionId === "string"
+        ? ev.data.sessionId
+        : typeof ev.data?.form?.sessionID === "string"
+          ? ev.data.form.sessionID
+          : typeof ev.data?.form?.sessionId === "string"
+            ? ev.data.form.sessionId
+            : "";
 
     // Global session lifecycle updates (apply across all sessions, even when no session is active)
     if (ev.type === "session.created") {
@@ -457,8 +494,8 @@ export class ChatController {
         this.childSessionIds.add(cid);
       }
     }
-    const isInteractiveAsk = ev.type === "permission.asked" || ev.type === "question.asked";
-    const isInteractiveReply = ev.type === "permission.replied" || ev.type === "question.replied" || ev.type === "question.rejected" || ev.type === "question.answered";
+    const isInteractiveAsk = ev.type === "permission.asked" || ev.type === "question.asked" || ev.type === "form.created";
+    const isInteractiveReply = ev.type === "permission.replied" || ev.type === "permission.rejected" || ev.type === "question.replied" || ev.type === "question.rejected" || ev.type === "question.answered" || ev.type === "form.replied" || ev.type === "form.cancelled";
     if (evSid !== this.sessionId) {
       if (isInteractiveAsk) {
         const pid = typeof ev.data?.parentID === "string" ? ev.data.parentID : typeof ev.data?.parentId === "string" ? ev.data.parentId : "";
@@ -479,7 +516,7 @@ export class ChatController {
         }
       } else if (isInteractiveReply) {
         const reqId = typeof ev.data?.requestID === "string" ? ev.data.requestID : typeof ev.data?.id === "string" ? ev.data.id : "";
-        const matchesPending = !!reqId && (this.chat.permissions.some((p) => p.id === reqId) || this.chat.questions.some((q) => q.id === reqId));
+        const matchesPending = !!reqId && (this.chat.permissions.some((p) => p.id === reqId) || this.chat.questions.some((q) => q.id === reqId) || this.chat.forms.some((f) => f.id === reqId));
         if (!matchesPending && (!evSid || !this.childSessionIds.has(evSid))) return;
       } else {
         return;
@@ -736,6 +773,46 @@ export class ChatController {
         void this.resync();
       } else {
         q.status = "pending";
+        pushError(this.chat, mapRequestError(e));
+      }
+    }
+  }
+
+  /** Submit an answer to an interactive form (`form.created` / OpenCode 2.4.1 `question` tool). */
+  async answerForm(formId: string, answer: FormAnswer) {
+    const f = this.chat.forms.find((x) => x.id === formId);
+    const sid = f?.sessionId || this.sessionId;
+    if (!sid || !f || f.status === "sending" || !this.client.replyForm) return;
+    f.status = "sending";
+    try {
+      await this.client.replyForm(sid, formId, answer);
+      this.chat.forms = this.chat.forms.filter((x) => x.id !== formId);
+    } catch (e) {
+      if (e instanceof AgentApiError && e.status >= 400 && e.status < 500) {
+        this.chat.forms = this.chat.forms.filter((x) => x.id !== formId);
+        void this.resync();
+      } else {
+        f.status = "pending";
+        pushError(this.chat, mapRequestError(e));
+      }
+    }
+  }
+
+  /** Cancel/dismiss an interactive form. */
+  async cancelForm(formId: string, message?: string) {
+    const f = this.chat.forms.find((x) => x.id === formId);
+    const sid = f?.sessionId || this.sessionId;
+    if (!sid || !f || f.status === "sending" || !this.client.cancelForm) return;
+    f.status = "sending";
+    try {
+      await this.client.cancelForm(sid, formId, message);
+      this.chat.forms = this.chat.forms.filter((x) => x.id !== formId);
+    } catch (e) {
+      if (e instanceof AgentApiError && e.status >= 400 && e.status < 500) {
+        this.chat.forms = this.chat.forms.filter((x) => x.id !== formId);
+        void this.resync();
+      } else {
+        f.status = "pending";
         pushError(this.chat, mapRequestError(e));
       }
     }

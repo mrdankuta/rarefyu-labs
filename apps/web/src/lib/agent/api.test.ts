@@ -261,4 +261,29 @@ describe("vcs and contextLimit", () => {
     fail = true;
     expect(await c.listCommands?.()).toEqual([]);
   });
+
+  test("listForms, replyForm, and cancelForm call OpenCode 2.4.1 form endpoints", async () => {
+    const calls: { url: string; method: string; body?: string }[] = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : undefined });
+      if ((init?.method ?? "GET") === "GET") {
+        return Response.json({
+          data: [{ id: "frm_1", sessionID: "ses_1", title: "Pick", fields: [{ key: "choice", type: "string" }] }],
+        });
+      }
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const c = createAgentClient({ base: "/b", fetch: f });
+    const forms = await c.listForms?.("ses_1");
+    expect(forms).toHaveLength(1);
+    expect(forms?.[0]?.id).toBe("frm_1");
+    expect(calls[0]).toEqual({ url: "/b/api/session/ses_1/form", method: "GET", body: undefined });
+
+    await c.replyForm?.("ses_1", "frm_1", { choice: "A" });
+    expect(calls[1]).toEqual({ url: "/b/api/session/ses_1/form/frm_1/reply", method: "POST", body: '{"answer":{"choice":"A"}}' });
+
+    await c.cancelForm?.("ses_1", "frm_1", "dismissed");
+    expect(calls[2]).toEqual({ url: "/b/api/session/ses_1/form/frm_1?message=dismissed", method: "DELETE", body: undefined });
+  });
 });

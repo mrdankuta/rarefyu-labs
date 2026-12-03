@@ -4,6 +4,7 @@
 import { mapAgentError, isAbort, type StructuredError, type UiError } from "./errors";
 import { editPathsOf, normalizeCwd, normPath, rootVariants } from "./edits";
 import { permissionFromPayload, type UiPermission } from "./permissions";
+import type { FormField } from "./api";
 
 export type ToolStatus = "running" | "done" | "error";
 export type UiPart =
@@ -28,6 +29,13 @@ export interface UiQuestion {
   items: UiQuestionItem[];
   status: "pending" | "sending";
 }
+export interface UiForm {
+  id: string;
+  sessionId: string;
+  title: string;
+  fields: FormField[];
+  status: "pending" | "sending";
+}
 export interface TokenUsage {
   input: number;
   output: number;
@@ -46,6 +54,8 @@ export interface ChatState {
   permissions: UiPermission[];
   /** Interactive questions the agent is waiting on (`question.asked`). */
   questions: UiQuestion[];
+  /** Interactive forms the agent is waiting on (`form.created` / OpenCode 2.4.1 `question` tool). */
+  forms: UiForm[];
   /** Live or restored conversation title (`session.renamed`). */
   title?: string;
   /** The agent server's working directory (the workspace root), once known. Tool-call paths are shown relative to it. */
@@ -55,7 +65,7 @@ export interface ChatState {
   /** Latest token usage reported for the active session, or null until known. */
   usage: TokenUsage | null;
 }
-export const newChatState = (roots?: string[], cwd?: string): ChatState => ({ messages: [], running: false, retry: null, permissions: [], questions: [], usage: null, ...(roots ? { roots } : {}), ...(cwd ? { cwd } : {}) });
+export const newChatState = (roots?: string[], cwd?: string): ChatState => ({ messages: [], running: false, retry: null, permissions: [], questions: [], forms: [], usage: null, ...(roots ? { roots } : {}), ...(cwd ? { cwd } : {}) });
 
 export interface AgentEvent { id?: string; type: string; data?: Record<string, any> }
 
@@ -84,6 +94,7 @@ export function toolLabel(name: string, input?: Record<string, unknown>, root?: 
   if (n === "webfetch" || n === "fetch") return `Fetching ${clip(str(i.url) || "a page")}`;
   if (n === "todowrite" || n === "todoread") return "Updating its to-do list";
   if (n === "task") return "Working with a helper agent";
+  if (n === "question") return "Asking a question";
   return `Using ${name}`;
 }
 
@@ -200,6 +211,24 @@ export function questionFromPayload(d: Record<string, any> | undefined): UiQuest
   return { id, ...(sessionId ? { sessionId } : {}), items, status: "pending" };
 }
 
+export function formFromPayload(d: Record<string, any> | undefined): UiForm | null {
+  if (!d) return null;
+  const f = d.form && typeof d.form === "object" ? (d.form as Record<string, any>) : d;
+  const id = str(f.id);
+  const sessionId = str(f.sessionID) || str(f.sessionId);
+  if (!id || !sessionId || !Array.isArray(f.fields)) return null;
+  const fields: FormField[] = f.fields.filter(
+    (x: any): x is FormField => !!x && typeof x === "object" && typeof x.key === "string" && typeof x.type === "string",
+  );
+  return {
+    id,
+    sessionId,
+    title: str(f.title) || "Input required",
+    fields,
+    status: "pending",
+  };
+}
+
 function finalizeRunningTools(st: ChatState, messageId?: string) {
   for (const m of st.messages) {
     if (m.kind !== "assistant") continue;
@@ -235,13 +264,13 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
     case "session.execution.started":
       st.running = true; st.retry = null; return;
     case "session.execution.succeeded":
-      st.running = false; st.retry = null; st.permissions = []; st.questions = []; finalizeRunningTools(st); return;
+      st.running = false; st.retry = null; st.permissions = []; st.questions = []; st.forms = []; finalizeRunningTools(st); return;
     case "session.execution.interrupted":
-      st.running = false; st.retry = null; st.permissions = []; st.questions = []; finalizeRunningTools(st);
+      st.running = false; st.retry = null; st.permissions = []; st.questions = []; st.forms = []; finalizeRunningTools(st);
       st.messages.push({ kind: "stopped", id: localId("stop") });
       return;
     case "session.execution.failed": {
-      st.running = false; st.retry = null; st.permissions = []; st.questions = []; finalizeRunningTools(st);
+      st.running = false; st.retry = null; st.permissions = []; st.questions = []; st.forms = []; finalizeRunningTools(st);
       if (isAbort(d.error)) { st.messages.push({ kind: "stopped", id: localId("stop") }); return; }
       pushDedupedError(st, mapAgentError(d.error));
       return;
@@ -300,6 +329,7 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
       return;
     }
     case "permission.replied":
+    case "permission.rejected":
       st.permissions = st.permissions.filter((x) => x.id !== str(d.requestID));
       return;
     case "question.asked": {
@@ -312,6 +342,17 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
     case "question.answered": {
       const qid = str(d.requestID) || str(d.id);
       if (qid) st.questions = st.questions.filter((x) => x.id !== qid);
+      return;
+    }
+    case "form.created": {
+      const f = formFromPayload(d);
+      if (f && !st.forms.some((x) => x.id === f.id)) st.forms.push(f);
+      return;
+    }
+    case "form.replied":
+    case "form.cancelled": {
+      const fid = str(d.id) || str(d.formID);
+      if (fid) st.forms = st.forms.filter((x) => x.id !== fid);
       return;
     }
     case "session.renamed": {
@@ -375,6 +416,9 @@ export function mergeSnapshot(snapshot: ChatState, old: ChatState): ChatState {
   if (!st.title && old.title) st.title = old.title;
   if (st.running && old.questions.length > 0 && st.questions.length === 0) {
     st.questions = old.questions;
+  }
+  if (st.running && old.forms.length > 0 && st.forms.length === 0) {
+    st.forms = old.forms;
   }
   if (st.usage === null && old.usage !== null && st.messages.length > 0) {
     st.usage = old.usage;
