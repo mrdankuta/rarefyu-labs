@@ -1,5 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { codesCsv, createSeats, csvCell, daysToMinutes, listSeats, parseKeyedLines, parseLabelLines, rotateSeatKey, setSeatExpiry, revokeSeat, checkKey, statusWord } from "./admin-seats";
+import {
+  codesCsv,
+  createSeats,
+  csvCell,
+  daysToMinutes,
+  DEFAULT_SEAT_FILTER,
+  filterAndSortSeats,
+  hasActiveSeatFilters,
+  listSeats,
+  nextSeatSort,
+  parseKeyedLines,
+  parseLabelLines,
+  rotateSeatKey,
+  setSeatExpiry,
+  revokeSeat,
+  checkKey,
+  seatAriaSort,
+  seatBatches,
+  statusWord,
+  type SeatRow,
+} from "./admin-seats";
 
 const reply = (status: number, body: unknown = {}, headers: Record<string, string> = {}) => (async () => new Response(JSON.stringify(body), { status, headers })) as unknown as typeof fetch;
 const boom = (async () => { throw new TypeError("fail"); }) as unknown as typeof fetch;
@@ -135,5 +155,115 @@ describe("seats CSV import", () => {
     expect(JSON.stringify(mixed)).not.toContain("secret");
     expect(importSeatsCsv("label,key\n").ok).toBe(false);
     expect(importSeatsCsv("a,b,c").ok).toBe(false);
+  });
+});
+
+describe("seat filtering and sorting", () => {
+  const sample: SeatRow[] = [
+    {
+      id: "seat-1",
+      label: "Dan Kuta",
+      code: "DK••••••",
+      status: "active",
+      createdAt: "2026-12-01T10:00:00Z",
+      expiresAt: "2026-12-14T18:00:00Z",
+      revokedAt: null,
+      batch: "6a4d8082-1111",
+      inUse: true,
+      workspaceId: "4643589b-aaaa",
+    },
+    {
+      id: "seat-2",
+      label: "Yvonne Musukuma",
+      code: "FU••••••",
+      status: "active",
+      createdAt: "2026-12-02T10:00:00Z",
+      expiresAt: "2026-12-12T18:00:00Z",
+      revokedAt: null,
+      batch: "462c8102-2222",
+      inUse: false,
+      workspaceId: null,
+    },
+    {
+      id: "seat-3",
+      label: "Abiola Akande",
+      code: "R2••••••",
+      status: "revoked",
+      createdAt: "2026-11-30T10:00:00Z",
+      expiresAt: "2026-12-10T18:00:00Z",
+      revokedAt: "2026-12-01T12:00:00Z",
+      batch: "462c8102-2222",
+      inUse: false,
+      workspaceId: null,
+    },
+    {
+      id: "seat-4",
+      label: "Confidence Idam",
+      code: "KE••••••",
+      status: "expired",
+      createdAt: "2026-11-29T10:00:00Z",
+      expiresAt: "2026-12-01T18:00:00Z",
+      revokedAt: null,
+      batch: undefined,
+      inUse: true,
+      workspaceId: "ws-9999",
+    },
+  ];
+
+  test("seatBatches returns sorted unique non-empty batch IDs", () => {
+    expect(seatBatches(sample)).toEqual(["462c8102-2222", "6a4d8082-1111"]);
+  });
+
+  test("hasActiveSeatFilters reflects query, status, batch, and usage", () => {
+    expect(hasActiveSeatFilters(DEFAULT_SEAT_FILTER)).toBe(false);
+    expect(hasActiveSeatFilters({ ...DEFAULT_SEAT_FILTER, q: "   " })).toBe(false);
+    expect(hasActiveSeatFilters({ ...DEFAULT_SEAT_FILTER, q: "dan" })).toBe(true);
+    expect(hasActiveSeatFilters({ ...DEFAULT_SEAT_FILTER, status: "active" })).toBe(true);
+    expect(hasActiveSeatFilters({ ...DEFAULT_SEAT_FILTER, batch: "462c8102-2222" })).toBe(true);
+    expect(hasActiveSeatFilters({ ...DEFAULT_SEAT_FILTER, usage: "in-use" })).toBe(true);
+  });
+
+  test("filterAndSortSeats searches by label, code, batch, id, and workspaceId", () => {
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, q: "dan" }).map((s) => s.id)).toEqual(["seat-1"]);
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, q: "r2" }).map((s) => s.id)).toEqual(["seat-3"]);
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, q: "6a4d8082" }).map((s) => s.id)).toEqual(["seat-1"]);
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, q: "ws-9999" }).map((s) => s.id)).toEqual(["seat-4"]);
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, q: "seat-2" }).map((s) => s.id)).toEqual(["seat-2"]);
+  });
+
+  test("filterAndSortSeats filters by status, batch, usage, and combinations", () => {
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, status: "revoked" }).map((s) => s.id)).toEqual(["seat-3"]);
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, batch: "462c8102-2222" }).map((s) => s.id)).toEqual(["seat-2", "seat-3"]);
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, usage: "in-use" }).map((s) => s.id)).toEqual(["seat-1", "seat-4"]);
+    expect(filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, usage: "unused" }).map((s) => s.id)).toEqual(["seat-2", "seat-3"]);
+    expect(
+      filterAndSortSeats(sample, { ...DEFAULT_SEAT_FILTER, status: "active", batch: "462c8102-2222", usage: "unused" }).map((s) => s.id),
+    ).toEqual(["seat-2"]);
+  });
+
+  test("nextSeatSort, seatAriaSort, and sorting across columns", () => {
+    const byLabelAsc = nextSeatSort(DEFAULT_SEAT_FILTER, "label");
+    expect(byLabelAsc).toMatchObject({ sort: "label", dir: "asc" });
+    expect(seatAriaSort(byLabelAsc, "label")).toBe("ascending");
+    expect(seatAriaSort(byLabelAsc, "status")).toBe("none");
+    expect(filterAndSortSeats(sample, byLabelAsc).map((s) => s.id)).toEqual(["seat-3", "seat-4", "seat-1", "seat-2"]);
+
+    const byLabelDesc = nextSeatSort(byLabelAsc, "label");
+    expect(byLabelDesc).toMatchObject({ sort: "label", dir: "desc" });
+    expect(seatAriaSort(byLabelDesc, "label")).toBe("descending");
+    expect(filterAndSortSeats(sample, byLabelDesc).map((s) => s.id)).toEqual(["seat-2", "seat-1", "seat-4", "seat-3"]);
+
+    const byStatus = nextSeatSort(DEFAULT_SEAT_FILTER, "status");
+    expect(filterAndSortSeats(sample, byStatus).map((s) => s.id)).toEqual(["seat-1", "seat-2", "seat-4", "seat-3"]);
+
+    const byExpires = nextSeatSort(DEFAULT_SEAT_FILTER, "expires");
+    expect(byExpires.dir).toBe("desc");
+    expect(filterAndSortSeats(sample, byExpires).map((s) => s.id)).toEqual(["seat-1", "seat-2", "seat-3", "seat-4"]);
+
+    const byBatch = nextSeatSort(DEFAULT_SEAT_FILTER, "batch");
+    expect(filterAndSortSeats(sample, byBatch).map((s) => s.id)).toEqual(["seat-4", "seat-3", "seat-2", "seat-1"]);
+
+    const byWorkspace = nextSeatSort(DEFAULT_SEAT_FILTER, "workspace");
+    expect(filterAndSortSeats(sample, byWorkspace).map((s) => s.id)).toEqual(["seat-3", "seat-2", "seat-4", "seat-1"]);
   });
 });

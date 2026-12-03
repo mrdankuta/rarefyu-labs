@@ -227,3 +227,94 @@ export async function rotateSeatKey(id: string, key: string, f: typeof fetch = f
   const a = ((await r.json().catch(() => ({}))) as { applied?: Applied }).applied;
   return { ok: true, applied: a === "live" || a === "no-workspace" ? a : "next-start" };
 }
+
+export type SeatSortKey = "label" | "status" | "expires" | "batch" | "workspace" | "created";
+export type SeatUsageFilter = "" | "in-use" | "unused";
+export interface SeatFilterState {
+  q: string;
+  status: "" | SeatRow["status"];
+  batch: string;
+  usage: SeatUsageFilter;
+  sort: SeatSortKey;
+  dir: "asc" | "desc";
+}
+
+export const SEAT_STATUS_OPTIONS: readonly SeatRow["status"][] = ["active", "expired", "revoked"];
+export const DEFAULT_SEAT_FILTER: SeatFilterState = {
+  q: "",
+  status: "",
+  batch: "",
+  usage: "",
+  sort: "created",
+  dir: "desc",
+};
+
+const STATUS_RANK: Record<SeatRow["status"], number> = { active: 0, expired: 1, revoked: 2 };
+
+/** Sorted unique non-empty batch IDs present in the seat list. */
+export function seatBatches(seats: SeatRow[]): string[] {
+  const seen = new Set<string>();
+  for (const s of seats) {
+    if (s.batch) seen.add(s.batch);
+  }
+  return [...seen].sort((a, b) => a.localeCompare(b));
+}
+
+/** True when any search query or dropdown filter is active. */
+export function hasActiveSeatFilters(f: SeatFilterState): boolean {
+  return f.q.trim() !== "" || f.status !== "" || f.batch !== "" || f.usage !== "";
+}
+
+/** Flip direction on the active sort column, or switch to a new column with its natural initial direction. */
+export function nextSeatSort(f: SeatFilterState, key: SeatSortKey): SeatFilterState {
+  if (f.sort === key) return { ...f, dir: f.dir === "asc" ? "desc" : "asc" };
+  return { ...f, sort: key, dir: key === "expires" || key === "created" ? "desc" : "asc" };
+}
+
+/** ARIA sort attribute value for a seat table column header. */
+export function seatAriaSort(f: SeatFilterState, key: SeatSortKey): "ascending" | "descending" | "none" {
+  return f.sort !== key ? "none" : f.dir === "asc" ? "ascending" : "descending";
+}
+
+/** Filter seats by search query, status, batch, and workspace usage, then sort deterministically. */
+export function filterAndSortSeats(seats: SeatRow[], f: SeatFilterState): SeatRow[] {
+  const q = f.q.trim().toLowerCase();
+  const filtered = seats.filter((s) => {
+    if (f.status && s.status !== f.status) return false;
+    if (f.batch && (s.batch ?? "") !== f.batch) return false;
+    if (f.usage === "in-use" && !s.inUse) return false;
+    if (f.usage === "unused" && s.inUse) return false;
+    if (q) {
+      const hay = `${s.label}\n${s.code}\n${s.batch ?? ""}\n${s.id}\n${s.workspaceId ?? ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const sign = f.dir === "desc" ? -1 : 1;
+  return filtered.sort((a, b) => {
+    let cmp = 0;
+    switch (f.sort) {
+      case "label":
+        cmp = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+        break;
+      case "status":
+        cmp = STATUS_RANK[a.status] - STATUS_RANK[b.status];
+        break;
+      case "expires":
+        cmp = (Date.parse(a.expiresAt) || 0) - (Date.parse(b.expiresAt) || 0);
+        break;
+      case "batch":
+        cmp = (a.batch ?? "").localeCompare(b.batch ?? "");
+        break;
+      case "workspace":
+        cmp = Number(a.inUse) - Number(b.inUse);
+        break;
+      case "created":
+        cmp = (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0);
+        break;
+    }
+    if (cmp !== 0) return cmp * sign;
+    return a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id);
+  });
+}

@@ -1,7 +1,29 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { ADMIN_CHANGED, notifyAdminChanged } from "$lib/admin-actions";
-  import { checkKey, daysToMinutes, listSeats, revealSeatCode, revokeSeat, rotateSeatKey, setSeatExpiry, statusWord, type Applied, type SeatDefaults, type SeatRow } from "$lib/admin-seats";
+  import {
+    checkKey,
+    daysToMinutes,
+    DEFAULT_SEAT_FILTER,
+    filterAndSortSeats,
+    hasActiveSeatFilters,
+    listSeats,
+    nextSeatSort,
+    revealSeatCode,
+    revokeSeat,
+    rotateSeatKey,
+    SEAT_STATUS_OPTIONS,
+    seatAriaSort,
+    seatBatches,
+    setSeatExpiry,
+    statusWord,
+    type Applied,
+    type SeatDefaults,
+    type SeatFilterState,
+    type SeatRow,
+    type SeatSortKey,
+    type SeatUsageFilter,
+  } from "$lib/admin-seats";
   import CreateSeats from "./CreateSeats.svelte";
 
   // Class seats (dashboard): list, create, revoke, extend/shorten, replace the key. Nothing is edited optimistically: every
@@ -35,6 +57,13 @@
   });
 
   const counts = $derived({ active: seats.filter((s) => s.status === "active").length, expired: seats.filter((s) => s.status === "expired").length, revoked: seats.filter((s) => s.status === "revoked").length, inUse: seats.filter((s) => s.inUse).length });
+  let filter = $state<SeatFilterState>({ ...DEFAULT_SEAT_FILTER });
+  const batches = $derived(seatBatches(seats));
+  const filtered = $derived(filterAndSortSeats(seats, filter));
+  const filteredActive = $derived(hasActiveSeatFilters(filter));
+  function setFilter(patch: Partial<SeatFilterState>) { filter = { ...filter, ...patch }; }
+  function clearFilters() { filter = { ...filter, q: "", status: "", batch: "", usage: "" }; }
+  function sortBy(key: SeatSortKey) { filter = nextSeatSort(filter, key); }
   const when = (iso: string) => { const t = Date.parse(iso); return Number.isFinite(t) ? new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "—"; };
   const left = (iso: string) => { const m = Math.round((Date.parse(iso) - Date.now()) / 60_000); if (!Number.isFinite(m)) return ""; if (m <= 0) return "ended"; return m >= 2880 ? `in ${Math.round(m / 1440)} days` : m >= 120 ? `in ${Math.round(m / 60)} h` : `in ${m} min`; };
 
@@ -117,20 +146,70 @@
 <div class="card" data-testid="admin-seats">
   <div class="head">
     <h2>Seats</h2>
-    <p class="sum" data-testid="seats-summary">{#if loaded}{seats.length} seat{seats.length === 1 ? "" : "s"}: {counts.active} active ({counts.inUse} in use), {counts.expired} expired, {counts.revoked} revoked.{:else}Loading…{/if}</p>
+    <p class="sum" data-testid="seats-summary">
+      {#if !loaded}Loading…{:else if filteredActive}Showing {filtered.length} of {seats.length} seat{seats.length === 1 ? "" : "s"} ({counts.active} active, {counts.inUse} in use, {counts.expired} expired, {counts.revoked} revoked).{:else}{seats.length} seat{seats.length === 1 ? "" : "s"}: {counts.active} active ({counts.inUse} in use), {counts.expired} expired, {counts.revoked} revoked.{/if}
+    </p>
     <div class="head-actions">
       <button type="button" onclick={load} disabled={loading} data-testid="seats-refresh">{loading ? "Refreshing…" : "Refresh"}</button>
       <button type="button" class="primary" onclick={() => create?.open()} aria-haspopup="dialog" data-testid="seats-create-open">Create seats…</button>
     </div>
   </div>
+  <form class="controls" role="search" aria-label="Filter seats" onsubmit={(e) => e.preventDefault()}>
+    <label>Search
+      <input type="search" placeholder="label, code, batch or id" value={filter.q} oninput={(e) => setFilter({ q: e.currentTarget.value })} data-testid="seats-search" autocomplete="off" />
+    </label>
+    <label>Status
+      <select value={filter.status} onchange={(e) => setFilter({ status: e.currentTarget.value as SeatFilterState["status"] })} data-testid="seats-status">
+        <option value="">All</option>
+        {#each SEAT_STATUS_OPTIONS as st}<option value={st}>{statusWord(st)}</option>{/each}
+      </select>
+    </label>
+    <label>Batch
+      <select value={filter.batch} onchange={(e) => setFilter({ batch: e.currentTarget.value })} data-testid="seats-batch">
+        <option value="">All</option>
+        {#each batches as b}<option value={b}>{b.slice(0, 8)}</option>{/each}
+        {#if filter.batch && !batches.includes(filter.batch)}<option value={filter.batch}>{filter.batch.slice(0, 8)}</option>{/if}
+      </select>
+    </label>
+    <label>Workspace
+      <select value={filter.usage} onchange={(e) => setFilter({ usage: e.currentTarget.value as SeatUsageFilter })} data-testid="seats-usage">
+        <option value="">All</option>
+        <option value="in-use">In use</option>
+        <option value="unused">None</option>
+      </select>
+    </label>
+    {#if filteredActive}
+      <button type="button" class="clear-btn" onclick={clearFilters} data-testid="seats-clear">Clear</button>
+    {/if}
+  </form>
   {#if notice}<p class="ok" role="status" data-testid="seats-notice">{notice}</p>{/if}
   {#if error}<p class="err" role="alert" data-testid="seats-error">{error}{#if signedOut}<a href="/sign-in?next=%2Fadmin">Sign in</a>{/if}</p>{/if}
   <div class="scroll">
     <table data-testid="seats-table">
       <caption class="sr">Class seats</caption>
-      <thead><tr><th>Label</th><th>Code</th><th>Status</th><th>Expires</th><th>Batch</th><th>Workspace</th><th><span class="sr">Actions</span></th></tr></thead>
+      <thead>
+        <tr>
+          <th scope="col" class="sort" aria-sort={seatAriaSort(filter, "label")}>
+            <button type="button" onclick={() => sortBy("label")} data-testid="seats-sort-label">Label<span class="arrow" aria-hidden="true">{filter.sort === "label" ? (filter.dir === "asc" ? "▲" : "▼") : ""}</span></button>
+          </th>
+          <th scope="col">Code</th>
+          <th scope="col" class="sort" aria-sort={seatAriaSort(filter, "status")}>
+            <button type="button" onclick={() => sortBy("status")} data-testid="seats-sort-status">Status<span class="arrow" aria-hidden="true">{filter.sort === "status" ? (filter.dir === "asc" ? "▲" : "▼") : ""}</span></button>
+          </th>
+          <th scope="col" class="sort" aria-sort={seatAriaSort(filter, "expires")}>
+            <button type="button" onclick={() => sortBy("expires")} data-testid="seats-sort-expires">Expires<span class="arrow" aria-hidden="true">{filter.sort === "expires" ? (filter.dir === "asc" ? "▲" : "▼") : ""}</span></button>
+          </th>
+          <th scope="col" class="sort" aria-sort={seatAriaSort(filter, "batch")}>
+            <button type="button" onclick={() => sortBy("batch")} data-testid="seats-sort-batch">Batch<span class="arrow" aria-hidden="true">{filter.sort === "batch" ? (filter.dir === "asc" ? "▲" : "▼") : ""}</span></button>
+          </th>
+          <th scope="col" class="sort" aria-sort={seatAriaSort(filter, "workspace")}>
+            <button type="button" onclick={() => sortBy("workspace")} data-testid="seats-sort-workspace">Workspace<span class="arrow" aria-hidden="true">{filter.sort === "workspace" ? (filter.dir === "asc" ? "▲" : "▼") : ""}</span></button>
+          </th>
+          <th scope="col"><span class="sr">Actions</span></th>
+        </tr>
+      </thead>
       <tbody>
-        {#each seats as s (s.id)}
+        {#each filtered as s (s.id)}
           <tr data-testid="seat-row" data-seat-id={s.id} data-status={s.status}>
             <td class="label">{s.label}</td>
             <td><code>{s.code}</code></td>
@@ -148,7 +227,7 @@
             </td>
           </tr>
         {:else}
-          <tr><td colspan="7" class="empty" data-testid="seats-empty">{loaded ? "No seats yet. Create seats to hand out class codes." : "Loading…"}</td></tr>
+          <tr><td colspan="7" class="empty" data-testid="seats-empty">{!loaded ? "Loading…" : filteredActive ? "No seats match these filters." : "No seats yet. Create seats to hand out class codes."}</td></tr>
         {/each}
       </tbody>
     </table>
@@ -212,6 +291,11 @@
   h2 { font-family: var(--display); font-size: 16px; margin: 0; }
   .sum { margin: 0; font-size: 13px; color: var(--muted); }
   .head-actions { margin-left: auto; display: flex; gap: 8px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 12px; }
+  .controls label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+  .controls input[type="search"], .controls select { background: var(--surface2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; font-size: 13px; min-width: 130px; }
+  .controls input[type="search"] { min-width: 230px; }
+  .clear-btn { padding: 6px 10px; }
   button { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface2); color: var(--text); cursor: pointer; }
   button.primary { background: var(--link); border-color: var(--link); color: #fff; }
   button.danger { color: var(--danger); }
@@ -221,6 +305,12 @@
   .scroll { overflow-x: auto; max-height: 420px; overflow-y: auto; }
   table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; }
   th { text-align: left; padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--surface); }
+  th.sort { padding: 0; }
+  th.sort button { all: unset; box-sizing: border-box; width: 100%; padding: 6px 10px; cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); display: flex; gap: 4px; align-items: center; }
+  th.sort button:hover { color: var(--text); }
+  th.sort button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+  th[aria-sort="ascending"] button, th[aria-sort="descending"] button { color: var(--text); }
+  .arrow { font-size: 9px; width: 10px; }
   td { padding: 6px 10px; border-top: 1px solid var(--border); vertical-align: middle; overflow-wrap: anywhere; }
   td.label { font-weight: 500; }
   td.empty { text-align: center; color: var(--muted); padding: 18px 10px; }
@@ -250,4 +340,5 @@
   .row input { width: 110px; }
   .quick { display: flex; gap: 8px; margin-bottom: 12px; }
   .buttons { display: flex; gap: 10px; justify-content: flex-end; margin-top: 12px; }
+  @media (max-width: 640px) { .controls input[type="search"] { min-width: 0; width: 100%; } .controls label { flex: 1 1 140px; } }
 </style>
