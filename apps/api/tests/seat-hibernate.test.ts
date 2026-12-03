@@ -166,6 +166,10 @@ describe("seat leave / hibernate vs explicit delete", () => {
     expect(del.status).toBe(200);
     expect(getPlayground(first.pg.id)?.status).toBe("destroyed");
 
+    const delAgain = await app.request(`/api/playgrounds/${first.pg.id}`, { method: "DELETE", headers: as(first.sid) });
+    expect(delAgain.status).toBe(200);
+    expect(await delAgain.json()).toEqual({ ok: true });
+
     const second = await claim(s.code, { ...as(first.sid), "x-real-client-ip": "198.51.100.50" });
     expect(second.res.status).toBe(201);
     expect(second.pg.id).not.toBe(first.pg.id);

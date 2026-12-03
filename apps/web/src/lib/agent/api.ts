@@ -56,7 +56,10 @@ export const PATHS = {
   prompt: (id: string) => `/api/session/${encodeURIComponent(id)}/prompt`,
   interrupt: (id: string) => `/api/session/${encodeURIComponent(id)}/interrupt`,
   revert: (id: string) => `/api/session/${encodeURIComponent(id)}/revert`,
+  revertStage: (id: string) => `/api/session/${encodeURIComponent(id)}/revert/stage`,
+  revertCommit: (id: string) => `/api/session/${encodeURIComponent(id)}/revert/commit`,
   fork: (id: string) => `/api/session/${encodeURIComponent(id)}/fork`,
+  move: (id: string) => `/api/session/${encodeURIComponent(id)}/move`,
   messages: (id: string) => `/api/session/${encodeURIComponent(id)}/message`,
   active: "/api/session/active",
   permissions: (id: string) => `/api/session/${encodeURIComponent(id)}/permission`,
@@ -107,6 +110,8 @@ export interface AgentClient {
   setDirectory?(dir: string): void;
   /** Get the active workspace-relative context directory (`""` = workspace root). */
   getDirectory?(): string;
+  /** Move an existing session to a workspace-relative context directory (`""` = workspace root). */
+  moveSession?(sessionId: string, directory?: string): Promise<void>;
   /** Permission requests the agent is waiting on for this session (empty when none). */
   listPermissions(sessionId: string): Promise<any[]>;
   /** Answer a permission request: once = allow this time, reject = deny. */
@@ -184,11 +189,11 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
 
   async function call<T>(path: string, init?: RequestInit & { q?: Record<string, string | number> }): Promise<T> {
     const scoped = Boolean(cwd) && path !== PATHS.agent && path !== PATHS.location;
-    const q = scoped ? { ...(init?.q ?? {}), directory: cwd } : init?.q;
+    const q = scoped ? { directory: cwd, ...(init?.q ?? {}) } : init?.q;
     let nextInit = init;
     if (scoped) {
       const headers = new Headers(init?.headers);
-      headers.set("x-opencode-directory", cwd);
+      if (!headers.has("x-opencode-directory")) headers.set("x-opencode-directory", cwd);
       nextInit = { ...init, headers };
     }
     let res: Response;
@@ -239,10 +244,26 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
       const r = await call<{ data: { id: string } }>(PATHS.prompt(sessionId), json("POST", { text }));
       return r.data.id;
     },
+    async moveSession(sessionId, directory) {
+      const target = normalizeCwd(directory ?? cwd);
+      await call(PATHS.move(sessionId), {
+        ...json("POST", { directory: target }),
+        q: { directory: target },
+        headers: { "content-type": "application/json", "x-opencode-directory": target },
+      });
+    },
     async interrupt(sessionId) { await call(PATHS.interrupt(sessionId), json("POST", {})); },
-    async revertSession(sessionId, messageId) { await call(PATHS.revert(sessionId), json("POST", { messageID: messageId })); },
+    async revertSession(sessionId, messageId) {
+      await call(PATHS.revertStage(sessionId), json("POST", { messageID: messageId }));
+      try {
+        await call(PATHS.revertCommit(sessionId), { method: "POST" });
+      } catch (e) {
+        await call(PATHS.revert(sessionId), { method: "DELETE" }).catch(() => {});
+        throw e;
+      }
+    },
     async forkSession(sessionId, messageId) {
-      const r = await call<{ data?: SessionInfo } & Partial<SessionInfo>>(PATHS.fork(sessionId), json("POST", { messageID: messageId }));
+      const r = await call<{ data?: SessionInfo } & Partial<SessionInfo>>(PATHS.fork(sessionId), json("POST", { before: messageId }));
       const s = r.data ?? r;
       if (!s?.id) throw new AgentApiError(500, undefined, "invalid fork session response");
       return s as SessionInfo;

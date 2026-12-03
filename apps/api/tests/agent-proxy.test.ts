@@ -216,6 +216,42 @@ describe("context directory clamping and proxy forwarding", () => {
     expect(vcsSub.status).toBe(200);
     expect(await vcsSub.json()).toEqual({ data: { branch: "feature-sub", worktree: `${wsRoot}/subapp` } });
 
+    const createRes = await app.request(`/api/playgrounds/${id}/agent/api/session?directory=subapp`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(createRes.status).toBe(200);
+    expect(await createRes.json()).toMatchObject({
+      body: { location: { directory: `${wsRoot}/subapp` } },
+      directoryQuery: `${wsRoot}/subapp`,
+      directoryHeader: `${wsRoot}/subapp`,
+    });
+
+    const moveSub = await app.request(`/api/playgrounds/${id}/agent/api/session/ses_1/move?directory=subapp`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ directory: "subapp" }),
+    });
+    expect(moveSub.status).toBe(200);
+    expect(await moveSub.json()).toMatchObject({
+      body: { directory: `${wsRoot}/subapp` },
+      directoryQuery: `${wsRoot}/subapp`,
+      directoryHeader: `${wsRoot}/subapp`,
+    });
+
+    const moveRoot = await app.request(`/api/playgrounds/${id}/agent/api/session/ses_1/move?directory=`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ directory: "" }),
+    });
+    expect(moveRoot.status).toBe(200);
+    expect(await moveRoot.json()).toMatchObject({
+      body: { directory: wsRoot },
+      directoryQuery: wsRoot,
+      directoryHeader: wsRoot,
+    });
+
     // Traversal & external paths rejected with 400
     for (const badUrl of [
       `/api/playgrounds/${id}/agent/api/vcs?directory=${encodeURIComponent("../etc")}`,

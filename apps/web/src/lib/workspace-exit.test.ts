@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { deleteWorkspacePermanently, exitCopy, hibernateWorkspace, isDeleteConfirmationValid } from "./workspace-exit";
+import { deleteWorkspacePermanently, exitCopy, hibernateWorkspace, isDeleteConfirmationValid, isWorkspaceGoneStatus } from "./workspace-exit";
 
 describe("isDeleteConfirmationValid", () => {
   test("accepts DELETE regardless of case or surrounding whitespace", () => {
@@ -84,6 +84,16 @@ describe("deleteWorkspacePermanently", () => {
     expect(res).toEqual({ ok: true });
     expect(calledUrl).toBe("/api/playgrounds/ws-456");
     expect(calledMethod).toBe("DELETE");
+  });
+
+  test("treats 404 and 410 as ok when workspace is already gone", async () => {
+    for (const status of [404, 410]) {
+      const fakeFetch = (async () => new Response(JSON.stringify({ error: "playground not found" }), { status })) as typeof fetch;
+      expect(await deleteWorkspacePermanently("", "ws-456", fakeFetch)).toEqual({ ok: true });
+    }
+    expect(isWorkspaceGoneStatus(404)).toBe(true);
+    expect(isWorkspaceGoneStatus(410)).toBe(true);
+    expect(isWorkspaceGoneStatus(500)).toBe(false);
   });
 
   test("falls back to HTTP status when body is not JSON", async () => {

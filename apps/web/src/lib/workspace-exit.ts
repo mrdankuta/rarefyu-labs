@@ -63,6 +63,11 @@ export async function hibernateWorkspace(
   }
 }
 
+/** Returns true when an HTTP status indicates the workspace no longer exists. */
+export function isWorkspaceGoneStatus(status: number): boolean {
+  return status === 404 || status === 410;
+}
+
 /** Permanently destroy the workspace container, home volume, and all files. */
 export async function deleteWorkspacePermanently(
   api: string,
@@ -71,8 +76,8 @@ export async function deleteWorkspacePermanently(
 ): Promise<ExitActionResult> {
   try {
     const res = await fetchImpl(`${api}/api/playgrounds/${id}`, { method: "DELETE" });
-    if (!res.ok) return { ok: false, error: await readError(res, "Could not delete workspace") };
-    return { ok: true };
+    if (res.ok || isWorkspaceGoneStatus(res.status)) return { ok: true };
+    return { ok: false, error: await readError(res, "Could not delete workspace") };
   } catch (e) {
     return { ok: false, error: `Could not reach the server (${(e as Error).message}).` };
   }

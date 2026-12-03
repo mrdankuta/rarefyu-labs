@@ -48,7 +48,27 @@ Bun.serve({
         ],
       });
     }
+    if (url.pathname === "/api/session" && req.method === "POST") {
+      return req.json().catch(() => null).then((body) =>
+        Response.json({
+          id: "ses_new",
+          body,
+          directoryQuery: url.searchParams.get("directory"),
+          directoryHeader: req.headers.get("x-opencode-directory"),
+        }),
+      );
+    }
     if (url.pathname === "/api/session") return Response.json([]);
+    if (/^\/api\/session\/[^/]+\/move$/.test(url.pathname) && req.method === "POST") {
+      return req.json().catch(() => null).then((body) =>
+        Response.json({
+          ok: true,
+          body,
+          directoryQuery: url.searchParams.get("directory"),
+          directoryHeader: req.headers.get("x-opencode-directory"),
+        }),
+      );
+    }
     if (url.pathname === "/api/_stub/echo")
       return Response.json({
         authorization: req.headers.get("authorization"), cookie: req.headers.get("cookie"), host: req.headers.get("host"),

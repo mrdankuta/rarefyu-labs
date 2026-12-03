@@ -300,13 +300,40 @@ export function agentRoutes(deps: AgentRouteDeps) {
     c.req.raw.signal.addEventListener("abort", () => ctl.abort());
     const untrack = trackConn(id, () => ctl.abort(), sidFromHeaders(c.req.raw.headers));
     ctl.signal.addEventListener("abort", untrack);
+    const headers = upstreamHeaders(c.req.raw.headers, t, dirCheck.directory);
     const init: RequestInit & { duplex?: string } = {
       method,
-      headers: upstreamHeaders(c.req.raw.headers, t, dirCheck.directory),
+      headers,
       redirect: "manual",
       signal: ctl.signal,
     };
-    if (method !== "GET" && method !== "HEAD") {
+    const needsDirBody =
+      Boolean(dirCheck.directory) &&
+      method === "POST" &&
+      (path === "/api/session" || /^\/api\/session\/[^/]+\/move$/.test(path));
+    if (needsDirBody) {
+      const rawText = await c.req.text().catch(() => "");
+      let parsed: Record<string, unknown> = {};
+      if (rawText.trim()) {
+        try {
+          const v = JSON.parse(rawText);
+          if (v && typeof v === "object" && !Array.isArray(v)) parsed = v as Record<string, unknown>;
+        } catch {
+          /* fall back to empty object */
+        }
+      }
+      if (path === "/api/session") {
+        const loc = parsed.location && typeof parsed.location === "object" && !Array.isArray(parsed.location)
+          ? (parsed.location as Record<string, unknown>)
+          : {};
+        parsed.location = { ...loc, directory: dirCheck.directory };
+      } else {
+        parsed.directory = dirCheck.directory;
+      }
+      headers.set("content-type", "application/json");
+      headers.delete("content-length");
+      init.body = JSON.stringify(parsed);
+    } else if (method !== "GET" && method !== "HEAD") {
       init.body = c.req.raw.body;
       init.duplex = "half";
     }

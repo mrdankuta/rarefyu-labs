@@ -25,7 +25,7 @@
   import EditorBar from "$lib/components/EditorBar.svelte";
   import { oneDark } from "@codemirror/theme-one-dark";
   import { TerminalSession, type TermState } from "$lib/terminal";
-  import { deleteWorkspacePermanently, exitCopy, hibernateWorkspace, isDeleteConfirmationValid } from "$lib/workspace-exit";
+  import { deleteWorkspacePermanently, exitCopy, hibernateWorkspace, isDeleteConfirmationValid, isWorkspaceGoneStatus } from "$lib/workspace-exit";
   // xterm is client-only (CommonJS, needs DOM): dynamic-import inside onMount.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let XTerm: any = null;
@@ -177,7 +177,9 @@
   /** Ask the gate whether this seat is still ours (after a socket dropped, say). */
   function probeSeat() {
     if (leaving) return;
-    fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).then((r) => noteSeatEnd(r)).catch(() => {});
+    fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" })
+      .then(async (r) => { if (!(await noteSeatEnd(r))) noteWorkspaceGone(r); })
+      .catch(() => {});
   }
   async function reenter() {
     const code = reenterCode.trim();
@@ -382,7 +384,7 @@
     refreshing = true;
     try {
       const r = await fetch(`${API}/api/playgrounds/${id}/tree`);
-      if (!r.ok) return;
+      if (!r.ok) { noteWorkspaceGone(r); return; }
       const body = await r.json();
       tree = body.entries;
       treeTruncated = !!body.truncated;
@@ -764,7 +766,26 @@
   }
   function closeSocketsBeforeExit() {
     leaving = true;
+    chatCtl?.dispose();
+    previewCtl?.dispose();
+    treePoller?.stop();
+    browserPoller?.stop();
+    noticesPoller?.stop();
+    if (ttlTimer) { clearInterval(ttlTimer); ttlTimer = null; }
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     for (const s of Object.values(termSessions)) { try { s.dispose(); } catch {} }
+  }
+  function redirectHomeAfterDelete() {
+    deleteDialogOpen = false;
+    exitMenuOpen = false;
+    exitBusy = null;
+    closeSocketsBeforeExit();
+    location.replace("/");
+  }
+  function noteWorkspaceGone(r: Response): boolean {
+    if (leaving || !pg || !isWorkspaceGoneStatus(r.status)) return false;
+    redirectHomeAfterDelete();
+    return true;
   }
   async function leaveWorkspace() {
     exitMenuOpen = false;
@@ -803,7 +824,15 @@
     exitError = "";
     closeSocketsBeforeExit();
     const res = await deleteWorkspacePermanently(API, id);
-    if (res.ok) { location.assign("/"); return; }
+    if (res.ok) { redirectHomeAfterDelete(); return; }
+    try {
+      const check = await fetch(`${API}/api/playgrounds/${id}`);
+      if (isWorkspaceGoneStatus(check.status)) { redirectHomeAfterDelete(); return; }
+      if (check.ok) {
+        const body = await check.json().catch(() => null);
+        if (body?.status === "destroyed") { redirectHomeAfterDelete(); return; }
+      }
+    } catch { /* fall through to showing exitError */ }
     leaving = false;
     exitBusy = null;
     exitError = res.error;
@@ -1026,7 +1055,9 @@
   function focusEl(el: HTMLInputElement) { el.focus(); el.select(); }
   function heartbeat() {
     if (leaving) return;
-    fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" }).then((r) => noteSeatEnd(r)).catch(() => {});
+    fetch(`${API}/api/playgrounds/${id}/heartbeat`, { method: "POST" })
+      .then(async (r) => { if (!(await noteSeatEnd(r))) noteWorkspaceGone(r); })
+      .catch(() => {});
   }
 
   // --- demo track + in-session checks + preview (issue #6) ---
@@ -1237,7 +1268,7 @@
   async function pollNotices() {
     try {
       const r = await fetch(`${API}/api/playgrounds/${id}/notices`);
-      if (!r.ok) { await noteSeatEnd(r); return; }
+      if (!r.ok) { if (!(await noteSeatEnd(r))) noteWorkspaceGone(r); return; }
       const body = await r.json();
       for (const n of body.notices) {
         showToast(n.message);

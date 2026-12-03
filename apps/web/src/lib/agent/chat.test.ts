@@ -426,14 +426,16 @@ describe("ChatController conversation history (#86)", () => {
     ctl.dispose();
   });
 
-  test("setCwd updates directory, refreshes vcs badge, and re-normalizes tool paths", async () => {
+  test("setCwd updates directory, moves active session, refreshes vcs badge, and re-normalizes tool paths", async () => {
     let dir = "";
     const dirsSeen: string[] = [];
+    const moved: { sid: string; dir?: string }[] = [];
     const mock = makeMockClient({
       location: async () => ["/workspace"],
       vcs: async () => (dir === "subapp" ? { branch: "feature-sub", worktree: "/workspace/subapp" } : { branch: "main" }),
       setDirectory: (d: string) => { dir = d; dirsSeen.push(d); },
       getDirectory: () => dir,
+      moveSession: async (sid: string, d?: string) => { moved.push({ sid, dir: d }); },
       createSession: async () => ({ id: "ses_cwd", time: { created: 1000, updated: 1000 } }),
       sendPrompt: async () => "u_1",
       listMessages: async () => [
@@ -452,6 +454,7 @@ describe("ChatController conversation history (#86)", () => {
     expect(ctl.cwd).toBe("subapp");
     expect(ctl.chat.cwd).toBe("subapp");
     expect(dirsSeen).toContain("subapp");
+    expect(moved).toEqual([{ sid: "ses_cwd", dir: "subapp" }]);
     expect(ctl.vcs).toEqual({ branch: "feature-sub", worktree: "/workspace/subapp" });
 
     // Wait a microtask for void this.resync() to finish

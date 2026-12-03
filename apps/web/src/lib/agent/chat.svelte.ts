@@ -399,6 +399,9 @@ export class ChatController {
     this.chat.cwd = next;
     writeCwd(this.workspaceId, next);
     this.client.setDirectory?.(next);
+    if (this.sessionId && this.client.moveSession) {
+      await this.client.moveSession(this.sessionId, next).catch(() => {});
+    }
     await this.refreshVcs();
     void this.loadSessions();
     void this.loadCommands();

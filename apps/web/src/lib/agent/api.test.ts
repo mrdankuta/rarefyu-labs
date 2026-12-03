@@ -63,24 +63,43 @@ describe("client paths and error handling", () => {
     expect(calls[2]!.url).toBe("/api/playgrounds/p1/agent/api/session/ses_1");
     expect(calls[2]!.init?.method).toBe("DELETE");
   });
-  test("revertSession POSTs messageID to /api/session/:id/revert", async () => {
+  test("revertSession stages then commits via OpenCode 2.4.1 revert endpoints", async () => {
     const { c, calls } = mk(() => Response.json(true));
     await c.revertSession("ses/1", "msg_2");
+    expect(calls).toHaveLength(2);
     expect(calls[0]).toMatchObject({
-      url: "/api/playgrounds/p1/agent/api/session/ses%2F1/revert",
+      url: "/api/playgrounds/p1/agent/api/session/ses%2F1/revert/stage",
       init: { method: "POST" },
     });
     expect(JSON.parse(calls[0]!.init!.body as string)).toEqual({ messageID: "msg_2" });
+    expect(calls[1]).toMatchObject({
+      url: "/api/playgrounds/p1/agent/api/session/ses%2F1/revert/commit",
+      init: { method: "POST" },
+    });
   });
-  test("revertSession propagates HTTP errors", async () => {
-    const { c } = mk(() => Response.json({ error: "not found" }, { status: 404 }));
-    await expect(c.revertSession("ses_1", "msg_missing")).rejects.toMatchObject({ status: 404 });
+  test("revertSession clears staged revert if commit fails and propagates HTTP errors", async () => {
+    const missing = mk(() => Response.json({ error: "not found" }, { status: 404 }));
+    await expect(missing.c.revertSession("ses_1", "msg_missing")).rejects.toMatchObject({ status: 404 });
+    expect(missing.calls).toHaveLength(1);
+
+    let step = 0;
+    const commitFail = mk(() => {
+      step++;
+      if (step === 2) return Response.json({ error: "commit failed" }, { status: 409 });
+      return Response.json(true);
+    });
+    await expect(commitFail.c.revertSession("ses_1", "msg_2")).rejects.toMatchObject({ status: 409 });
+    expect(commitFail.calls.map((x) => `${x.init?.method} ${x.url}`)).toEqual([
+      "POST /api/playgrounds/p1/agent/api/session/ses_1/revert/stage",
+      "POST /api/playgrounds/p1/agent/api/session/ses_1/revert/commit",
+      "DELETE /api/playgrounds/p1/agent/api/session/ses_1/revert",
+    ]);
   });
-  test("forkSession POSTs messageID and supports { data } and bare session shapes", async () => {
+  test("forkSession POSTs { before } and supports { data } and bare session shapes", async () => {
     const a = mk(() => Response.json({ data: { id: "ses_fork_1", title: "Forked" } }));
     expect(await a.c.forkSession("ses/1", "msg_2")).toEqual({ id: "ses_fork_1", title: "Forked" });
     expect(a.calls[0]!.url).toBe("/api/playgrounds/p1/agent/api/session/ses%2F1/fork");
-    expect(JSON.parse(a.calls[0]!.init!.body as string)).toEqual({ messageID: "msg_2" });
+    expect(JSON.parse(a.calls[0]!.init!.body as string)).toEqual({ before: "msg_2" });
 
     const b = mk(() => Response.json({ id: "ses_fork_2" }));
     expect(await b.c.forkSession("ses_1", "msg_3")).toEqual({ id: "ses_fork_2" });
@@ -285,5 +304,36 @@ describe("vcs and contextLimit", () => {
 
     await c.cancelForm?.("ses_1", "frm_1", "dismissed");
     expect(calls[2]).toEqual({ url: "/b/api/session/ses_1/form/frm_1?message=dismissed", method: "DELETE", body: undefined });
+  });
+
+  test("moveSession POSTs directory with explicit ?directory= and x-opencode-directory (including root '')", async () => {
+    const calls: { url: string; method: string; body?: string; dirHeader: string | null }[] = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: typeof init?.body === "string" ? init.body : undefined,
+        dirHeader: h.get("x-opencode-directory"),
+      });
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const c = createAgentClient({ base: "/b", fetch: f });
+    await c.moveSession?.("ses_1", "./apps/web/");
+    expect(calls[0]).toEqual({
+      url: "/b/api/session/ses_1/move?directory=apps%2Fweb",
+      method: "POST",
+      body: '{"directory":"apps/web"}',
+      dirHeader: "apps/web",
+    });
+
+    await c.moveSession?.("ses_1", "");
+    expect(calls[1]).toEqual({
+      url: "/b/api/session/ses_1/move?directory=",
+      method: "POST",
+      body: '{"directory":""}',
+      dirHeader: "",
+    });
   });
 });
