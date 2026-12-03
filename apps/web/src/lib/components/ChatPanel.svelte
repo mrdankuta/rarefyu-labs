@@ -1,6 +1,12 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import type { ChatController } from "$lib/agent/chat.svelte";
+  import {
+    extractClipboardFiles,
+    formatFileSize,
+    isImageMime,
+    validateAttachments,
+  } from "$lib/agent/attachments";
   import { renderMarkdown } from "$lib/agent/markdown";
   import { buildCards, lastAssistantIds, turnsOf, type Card } from "$lib/agent/edits";
   import { contextMeter } from "$lib/agent/usage";
@@ -93,14 +99,94 @@
     if (stick) tick().then(() => { if (list) list.scrollTop = list.scrollHeight; });
   });
 
+  interface PendingAttachment {
+    id: string;
+    file: File;
+    name: string;
+    mime: string;
+    size: number;
+    previewUrl?: string;
+  }
+  let pendingFiles = $state<PendingAttachment[]>([]);
+  let attachError = $state<string | null>(null);
+  let draggingFiles = $state(false);
+  let fileInput: HTMLInputElement | undefined = $state();
+  let attSeq = 0;
+
+  function addFiles(list: File[]) {
+    if (!list.length) return;
+    const { accepted, error } = validateAttachments(pendingFiles.length, list);
+    attachError = error;
+    if (!accepted.length) return;
+    const added: PendingAttachment[] = accepted.map((file) => {
+      const mime = file.type || "application/octet-stream";
+      return {
+        id: `att-${++attSeq}`,
+        file,
+        name: file.name || (isImageMime(mime) ? "pasted-image.png" : "attachment"),
+        mime,
+        size: file.size,
+        previewUrl: isImageMime(mime) ? URL.createObjectURL(file) : undefined,
+      };
+    });
+    pendingFiles = [...pendingFiles, ...added];
+  }
+
+  function removePending(id: string) {
+    const target = pendingFiles.find((p) => p.id === id);
+    if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    pendingFiles = pendingFiles.filter((p) => p.id !== id);
+    if (pendingFiles.length === 0) attachError = null;
+  }
+
+  function clearPending() {
+    for (const p of pendingFiles) {
+      if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+    }
+    pendingFiles = [];
+    attachError = null;
+  }
+
+  function onFilePicked(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const files = input.files ? Array.from(input.files) : [];
+    input.value = "";
+    addFiles(files);
+  }
+
+  function onPaste(e: ClipboardEvent) {
+    if (!ready || busy) return;
+    const files = extractClipboardFiles(e.clipboardData);
+    if (!files.length) return;
+    addFiles(files);
+    if (!e.clipboardData?.getData("text/plain")) e.preventDefault();
+  }
+
+  function onComposerDrop(e: DragEvent) {
+    draggingFiles = false;
+    if (!ready || busy) return;
+    const files = extractClipboardFiles(e.dataTransfer);
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files);
+  }
+
+  onDestroy(() => {
+    for (const p of pendingFiles) {
+      if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+    }
+  });
+
   async function submit() {
     const t = draft;
-    if (!t.trim() || busy || !ready) return;
+    const files = pendingFiles.map((p) => p.file);
+    if ((!t.trim() && files.length === 0) || busy || !ready) return;
     draft = "";
     cursor = 0;
     dismissed = null;
     stick = true;
-    await ctl.send(t);
+    clearPending();
+    await ctl.send(t, files.length ? files : undefined);
   }
   const examples = ["Make the heading teal", "Add a contact form", "Explain this file"];
   let ta: HTMLTextAreaElement | undefined = $state();
@@ -511,7 +597,19 @@
             {#if ready && !busy && !m.pending}
               <button type="button" class="edit-btn" onclick={() => startEdit(m.id, m.text)} aria-label="Edit prompt" title="Edit prompt">Edit</button>
             {/if}
-            <div class="bub">{m.text}</div>
+            <div class="bub">
+              {#if m.attachments?.length}
+                <div class="msg-atts" data-testid="user-attachments">
+                  {#each m.attachments as a}
+                    <span class="att-chip" title={a.name}>
+                      <span class="att-ic" aria-hidden="true">{isImageMime(a.mime) ? "🖼" : "📎"}</span>
+                      <span class="att-name">{a.name}</span>
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+              {#if m.text}<div>{m.text}</div>{/if}
+            </div>
           </div>
         {/if}
       {:else if m.kind === "assistant"}
@@ -563,7 +661,17 @@
     </div>
   {/if}
 
-  <div class="composer-wrap">
+  <div
+    class="composer-wrap"
+    class:dragover={draggingFiles}
+    ondragover={(e) => {
+      if (!ready || busy || !e.dataTransfer?.types.includes("Files")) return;
+      e.preventDefault();
+      draggingFiles = true;
+    }}
+    ondragleave={(e) => { if (e.currentTarget === e.target) draggingFiles = false; }}
+    ondrop={onComposerDrop}
+  >
     {#if trigger}
       <div
         id="composer-autocomplete"
@@ -637,7 +745,50 @@
         </div>
       </div>
     {/if}
+    {#if pendingFiles.length > 0}
+      <div class="pending-atts" data-testid="pending-attachments">
+        {#each pendingFiles as p (p.id)}
+          <div class="pending-chip">
+            {#if p.previewUrl}
+              <img class="pending-thumb" src={p.previewUrl} alt={p.name} />
+            {:else}
+              <span class="pending-ic" aria-hidden="true">📎</span>
+            {/if}
+            <span class="pending-meta">
+              <span class="pending-name" title={p.name}>{p.name}</span>
+              <span class="pending-size">{formatFileSize(p.size)}</span>
+            </span>
+            <button type="button" class="pending-rm" onclick={() => removePending(p.id)} aria-label={`Remove ${p.name}`}>×</button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if attachError}
+      <div class="att-err" role="alert" data-testid="attachment-error">{attachError}</div>
+    {/if}
+    <input
+      type="file"
+      hidden
+      multiple
+      accept="image/*,.pdf,.txt,.md,.json,.csv,.html,.css,.js,.ts,.tsx,.jsx,.py,.xml,.yaml,.yml,.svg"
+      bind:this={fileInput}
+      onchange={onFilePicked}
+      aria-label="Attach image or file"
+    />
     <form class="composer" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <button
+        type="button"
+        class="attach-btn"
+        onclick={() => fileInput?.click()}
+        disabled={!ready || busy}
+        aria-label="Attach image or file"
+        title="Attach image or file"
+        data-testid="chat-attach-btn"
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <path fill="currentColor" d="M4.5 3a2.5 2.5 0 0 1 5 0v9a1.5 1.5 0 0 1-3 0V5a.75.75 0 0 1 1.5 0v7a.25.25 0 0 0 .5 0V3a1 1 0 0 0-2 0v9a3 3 0 0 0 6 0V5a.75.75 0 0 1 1.5 0v7a4.5 4.5 0 1 1-9 0V3Z"/>
+        </svg>
+      </button>
       <textarea
         rows="2"
         bind:this={ta}
@@ -647,22 +798,23 @@
         onkeyup={syncCursor}
         onselect={syncCursor}
         onkeydown={onKey}
+        onpaste={onPaste}
         disabled={!ready}
         aria-label="Message the agent"
         aria-autocomplete="list"
         aria-expanded={!!trigger}
         aria-controls={trigger ? "composer-autocomplete" : undefined}
-        placeholder={ready ? "Ask the agent to build something… (@ files, / skills)" : ctl.agent === "up" && ctl.phase !== "failed" ? "Starting the agent…" : "The agent is not running"}
+        placeholder={ready ? "Ask the agent to build something… (@ files, / skills, paste or drop images)" : ctl.agent === "up" && ctl.phase !== "failed" ? "Starting the agent…" : "The agent is not running"}
       ></textarea>
       {#if busy}
         <button type="button" class="stop" onclick={() => ctl.stop()} aria-label="Stop">■ Stop</button>
       {:else}
-        <button type="submit" class="send" disabled={!ready || !draft.trim()} aria-label="Send">Send</button>
+        <button type="submit" class="send" disabled={!ready || (!draft.trim() && pendingFiles.length === 0)} aria-label="Send">Send</button>
       {/if}
     </form>
   </div>
   <div class="foot">
-    <div class="keys">Enter to send · Shift+Enter for a new line · @ files · / skills</div>
+    <div class="keys">Enter to send · Shift+Enter newline · Paste/drop images &amp; files · @ files · / skills</div>
     {#if meter}
       <span class="ctx" class:warn={meter.tone === "warn"} class:danger={meter.tone === "danger"} data-testid="context-meter" title={meter.tooltip} aria-label={meter.ariaLabel}>
         {#if meter.pct !== null}<span class="ctx-bar" aria-hidden="true"><i style:width="{meter.barPct}%"></i></span>{/if}
@@ -799,6 +951,23 @@
   .spin.sm{width:10px;height:10px;border-width:2px}
   @keyframes r{to{transform:rotate(360deg)}}
   .composer-wrap{position:relative;flex:none}
+  .composer-wrap.dragover{outline:2px dashed var(--accent);outline-offset:-3px;background:var(--accent-soft)}
+  .msg-atts{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+  .att-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface2);font:500 11.5px var(--mono);color:var(--text);max-width:240px}
+  .att-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pending-atts{display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px 0;border-top:1px solid var(--border)}
+  .pending-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);max-width:220px}
+  .pending-thumb{width:28px;height:28px;object-fit:cover;border-radius:5px;flex:none}
+  .pending-ic{font-size:14px;flex:none}
+  .pending-meta{display:flex;flex-direction:column;min-width:0;line-height:1.2}
+  .pending-name{font:500 11.5px var(--mono);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pending-size{font:400 10.5px var(--mono);color:var(--muted)}
+  .pending-rm{border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:0 2px}
+  .pending-rm:hover{color:var(--danger)}
+  .att-err{padding:4px 12px 0;font-size:11.5px;color:var(--danger)}
+  .attach-btn{height:38px;width:36px;display:inline-grid;place-items:center;border:1px solid var(--border);border-radius:10px;background:var(--surface2);color:var(--muted);cursor:pointer;flex:none}
+  .attach-btn:hover:not(:disabled){color:var(--text);border-color:var(--accent)}
+  .attach-btn:disabled{opacity:.45;cursor:not-allowed}
   .ac-pop{position:absolute;left:12px;right:12px;bottom:calc(100% + 4px);z-index:20;display:flex;flex-direction:column;max-height:240px;border:1px solid var(--border);border-radius:10px;background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.28);overflow:hidden}
   .ac-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface2);font:600 11px var(--sans);color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
   .ac-cwd{font:500 11px var(--mono);text-transform:none;letter-spacing:0;color:var(--text)}

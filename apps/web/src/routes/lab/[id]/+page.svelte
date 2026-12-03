@@ -8,7 +8,8 @@
   import { env } from "$env/dynamic/public";
   import { readStoredLayout, resolveLayout, storeLayout, forcedClassic, type ShellLayout } from "$lib/layout";
   import { diffLines, statOf, withContext, type DiffLine } from "$lib/diff";
-  import { ChatController } from "$lib/agent/chat.svelte";
+  import { ChatController, type ChatHost } from "$lib/agent/chat.svelte";
+  import { sanitizeAttachmentName } from "$lib/agent/attachments";
   import ChatPanel from "$lib/components/ChatPanel.svelte";
   import type { EditHost } from "$lib/agent/edits";
   import FileTree from "$lib/components/FileTree.svelte";
@@ -462,7 +463,7 @@
   });
 
   // What the chat's edit cards use: the same change list, Keep and Undo as the Changes tab (see lib/agent/edits.ts).
-  const editHost: EditHost = {
+  const editHost: ChatHost = {
     change: (p) => changes[p],
     resolution: (p) => resolutions.get(p),
     version: (p) => changeVer.get(p) ?? 0,
@@ -474,6 +475,26 @@
     undo: (p) => revertChange(p),
     viewDiff: async (p) => { centerView = "changes"; if (!openCards.has(p)) await toggleCard(p); },
     openFile: (p) => openFile(p),
+    uploadAttachment: async (file: File, cwd: string) => {
+      const dest = cwd ? `${cwd}/.lab/attachments` : ".lab/attachments";
+      const safeName = sanitizeAttachmentName(file.name, file.type);
+      const fd = new FormData();
+      fd.append("files", file);
+      fd.append("paths", safeName);
+      const r = await fetch(`${API}/api/playgrounds/${id}/upload?dest=${encodeURIComponent(dest)}`, {
+        method: "POST",
+        body: fd,
+      });
+      if (!r.ok) {
+        const body = await r.json().catch(() => ({}));
+        throw new Error(typeof body?.error === "string" ? body.error : `Upload failed (HTTP ${r.status})`);
+      }
+      return {
+        path: `${dest}/${safeName}`,
+        name: file.name || safeName,
+        mime: file.type || "application/octet-stream",
+      };
+    },
   };
 
   // --- views, quick open, project search ---

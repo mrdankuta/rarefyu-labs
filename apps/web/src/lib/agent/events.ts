@@ -10,8 +10,9 @@ export type ToolStatus = "running" | "done" | "error";
 export type UiPart =
   | { type: "text"; key: string; text: string }
   | { type: "tool"; id: string; name: string; status: ToolStatus; label: string; /** files this call writes (edit cards) */ paths?: string[]; /** Command output or the failure reason (shown collapsed when long). */ output?: string };
+export interface UiAttachment { name: string; mime?: string; previewUrl?: string; }
 export type UiMessage =
-  | { kind: "user"; id: string; text: string; pending?: boolean }
+  | { kind: "user"; id: string; text: string; attachments?: UiAttachment[]; pending?: boolean }
   | { kind: "assistant"; id: string; parts: UiPart[] }
   | { kind: "stopped"; id: string }
   | { kind: "error"; id: string; error: UiError }
@@ -160,10 +161,25 @@ let seq = 0;
 const localId = (p: string) => `${p}-${Date.now().toString(36)}-${seq++}`;
 
 /** Optimistic user bubble; `adoptUserId` swaps in the server id once the prompt is accepted. */
-export function addPendingUser(st: ChatState, text: string): string {
+export function addPendingUser(st: ChatState, text: string, attachments?: UiAttachment[]): string {
   const id = localId("local");
-  st.messages.push({ kind: "user", id, text, pending: true });
+  st.messages.push({ kind: "user", id, text, ...(attachments?.length ? { attachments } : {}), pending: true });
   return id;
+}
+
+function attachmentsOf(raw: unknown): UiAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: UiAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const uri = str(rec.uri) || str(rec.path);
+    const leaf = uri ? decodeURIComponent(uri.split("/").pop() ?? "").replace(/^[a-z0-9]+-/, "") : "";
+    const name = str(rec.name) || leaf || "attachment";
+    const mime = str(rec.mime) || undefined;
+    out.push({ name, ...(mime ? { mime } : {}) });
+  }
+  return out.length ? out : undefined;
 }
 export function adoptUserId(st: ChatState, localIdv: string, serverId: string) {
   const m = st.messages.find((x) => x.kind === "user" && x.id === localIdv);
@@ -254,11 +270,17 @@ export function applyEvent(st: ChatState, ev: AgentEvent): void {
       const item = d.item;
       if (item?.type !== "user") return;
       const text = str(item.payload?.text);
+      const attachments = attachmentsOf(item.payload?.files);
       const id = str(d.inboxID);
       if (!id || st.messages.some((x) => x.kind === "user" && x.id === id)) return;
       const pending = st.messages.find((x) => x.kind === "user" && x.pending && x.text === text);
-      if (pending) { pending.id = id; (pending as any).pending = false; return; }
-      st.messages.push({ kind: "user", id, text });
+      if (pending) {
+        pending.id = id;
+        (pending as any).pending = false;
+        if (pending.kind === "user" && !pending.attachments && attachments) pending.attachments = attachments;
+        return;
+      }
+      st.messages.push({ kind: "user", id, text, ...(attachments ? { attachments } : {}) });
       return;
     }
     case "session.execution.started":
@@ -377,7 +399,8 @@ export function stateFromMessages(msgs: any[], running = false, roots?: string[]
   st.running = running;
   for (const m of msgs) {
     if (m.type === "user") {
-      st.messages.push({ kind: "user", id: m.id, text: str(m.text) });
+      const attachments = attachmentsOf(m.files ?? m.payload?.files);
+      st.messages.push({ kind: "user", id: m.id, text: str(m.text), ...(attachments ? { attachments } : {}) });
     } else if (m.type === "assistant") {
       const parts: UiPart[] = [];
       let ord = 0;

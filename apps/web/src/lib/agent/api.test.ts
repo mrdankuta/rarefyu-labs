@@ -336,4 +336,20 @@ describe("vcs and contextLimit", () => {
       dirHeader: "",
     });
   });
+
+  test("sendPrompt includes files when attachments are provided", async () => {
+    const calls: { url: string; method: string; body?: string }[] = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : undefined });
+      return Response.json({ data: { id: "msg_att" } });
+    }) as unknown as typeof fetch;
+
+    const c = createAgentClient({ base: "/b", fetch: f });
+    expect(await c.sendPrompt("ses_1", "see image", [{ uri: ".lab/attachments/1-shot.png", name: "shot.png", mime: "image/png" }])).toBe("msg_att");
+    expect(calls[0]).toEqual({
+      url: "/b/api/session/ses_1/prompt",
+      method: "POST",
+      body: '{"text":"see image","files":[{"uri":".lab/attachments/1-shot.png","name":"shot.png"}]}',
+    });
+  });
 });

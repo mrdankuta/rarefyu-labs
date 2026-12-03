@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { app } from "../src/app";
-import { upstreamHeaders, upstreamPath, clampAgentDirectory, sanitizeAgentDirectory } from "../src/agent-proxy";
+import { upstreamHeaders, upstreamPath, clampAgentDirectory, clampPromptFileUri, sanitizeAgentDirectory } from "../src/agent-proxy";
 import { extractContextLimit } from "../src/agent-server";
 import { driver } from "../src/drivers";
 import { startServer } from "../src/server";
@@ -271,5 +271,52 @@ describe("context directory clamping and proxy forwarding", () => {
         ws.onerror = () => rej(new Error("refused"));
       }),
     ).rejects.toThrow();
+  });
+
+  test("clampPromptFileUri and POST /api/session/:id/prompt clamp attachment URIs inside workspaceRoot", async () => {
+    const root = "/home/student/workspace";
+    expect(clampPromptFileUri(root, ".lab/attachments/shot.png")).toBe(`file://${root}/.lab/attachments/shot.png`);
+    expect(clampPromptFileUri(root, `file://${root}/subapp/img.png`)).toBe(`file://${root}/subapp/img.png`);
+    expect(clampPromptFileUri(root, "../etc/passwd")).toBeNull();
+    expect(clampPromptFileUri(root, "file:///etc/passwd")).toBeNull();
+    expect(clampPromptFileUri(root, "https://example.com/a.png")).toBeNull();
+    expect(clampPromptFileUri(root, root)).toBeNull();
+
+    await fresh();
+    await app.request(`/api/playgrounds/${id}/agent`, { method: "POST", headers: { cookie } });
+    const wsRoot = driver.workspaceDir!(id);
+
+    const okRes = await app.request(`/api/playgrounds/${id}/agent/api/session/ses_1/prompt`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({
+        text: "inspect this",
+        files: [
+          { uri: ".lab/attachments/shot.png", name: "shot.png" },
+          { uri: `file://${wsRoot}/subapp/diagram.png`, name: "diagram.png" },
+        ],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toMatchObject({
+      data: { id: "msg_1" },
+      body: {
+        text: "inspect this",
+        files: [
+          { uri: `file://${encodeURI(`${wsRoot}/.lab/attachments/shot.png`)}`, name: "shot.png" },
+          { uri: `file://${encodeURI(`${wsRoot}/subapp/diagram.png`)}`, name: "diagram.png" },
+        ],
+      },
+    });
+
+    const badRes = await app.request(`/api/playgrounds/${id}/agent/api/session/ses_1/prompt`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({
+        text: "sneaky",
+        files: [{ uri: "../../etc/passwd", name: "passwd" }],
+      }),
+    });
+    expect(badRes.status).toBe(400);
   });
 });

@@ -95,6 +95,31 @@ export function clampAgentDirectory(workspaceRoot: string, raw: string): string 
   }
 }
 
+/**
+ * Clamp a prompt attachment path or `file://` URI strictly inside `workspaceRoot`.
+ * Rejects traversal, control chars, non-`file:` schemes, and the workspace root itself.
+ */
+export function clampPromptFileUri(workspaceRoot: string, raw: string): string | null {
+  if (typeof workspaceRoot !== "string" || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    if (!/^file:\/\//i.test(trimmed)) return null;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol !== "file:" || u.hostname) return null;
+      candidate = decodeURIComponent(u.pathname);
+    } catch {
+      return null;
+    }
+  }
+  const root = workspaceRoot.trim().replace(/\/+$/, "");
+  const clamped = clampAgentDirectory(root, candidate);
+  if (!clamped || clamped === root) return null;
+  return `file://${encodeURI(clamped)}`;
+}
+
 export function sanitizeAgentDirectory(
   url: URL,
   headers: Headers,
@@ -307,6 +332,7 @@ export function agentRoutes(deps: AgentRouteDeps) {
       redirect: "manual",
       signal: ctl.signal,
     };
+    const isPrompt = method === "POST" && /^\/api\/session\/[^/]+\/prompt$/.test(path);
     const needsDirBody =
       Boolean(dirCheck.directory) &&
       method === "POST" &&
@@ -333,6 +359,43 @@ export function agentRoutes(deps: AgentRouteDeps) {
       headers.set("content-type", "application/json");
       headers.delete("content-length");
       init.body = JSON.stringify(parsed);
+    } else if (isPrompt) {
+      const rawText = await c.req.text().catch(() => "");
+      let parsed: Record<string, unknown> | null = null;
+      if (rawText.trim()) {
+        try {
+          const v = JSON.parse(rawText);
+          if (v && typeof v === "object" && !Array.isArray(v)) parsed = v as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+      }
+      if (parsed && Array.isArray(parsed.files) && parsed.files.length > 0) {
+        if (!root) {
+          untrack();
+          return c.json({ error: "context directory is not available for this workspace" }, 400);
+        }
+        const clampedFiles: { uri: string; name?: string }[] = [];
+        for (const item of parsed.files) {
+          const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+          const rawUri = typeof rec?.uri === "string" ? rec.uri : typeof rec?.path === "string" ? rec.path : "";
+          const uri = clampPromptFileUri(root, rawUri);
+          if (!uri) {
+            untrack();
+            return c.json({ error: "invalid attachment path" }, 400);
+          }
+          clampedFiles.push({
+            uri,
+            ...(typeof rec?.name === "string" && rec.name ? { name: rec.name } : {}),
+          });
+        }
+        parsed.files = clampedFiles;
+        headers.set("content-type", "application/json");
+        headers.delete("content-length");
+        init.body = JSON.stringify(parsed);
+      } else {
+        init.body = rawText;
+      }
     } else if (method !== "GET" && method !== "HEAD") {
       init.body = c.req.raw.body;
       init.duplex = "half";

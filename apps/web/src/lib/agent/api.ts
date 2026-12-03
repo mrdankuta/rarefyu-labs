@@ -77,6 +77,8 @@ export const PATHS = {
 
 export type ConnState = "connecting" | "live" | "reconnecting";
 
+export interface PromptFileAttachment { uri: string; name?: string; mime?: string; }
+
 export interface AgentClient {
   ensure(): Promise<AgentStatus>;
   status(): Promise<AgentStatus>;
@@ -86,7 +88,7 @@ export interface AgentClient {
   renameSession(id: string, title: string): Promise<void>;
   deleteSession(id: string): Promise<void>;
   /** Returns the id OpenCode gave the user message. */
-  sendPrompt(sessionId: string, text: string): Promise<string>;
+  sendPrompt(sessionId: string, text: string, files?: PromptFileAttachment[]): Promise<string>;
   interrupt(sessionId: string): Promise<void>;
   /** Revert conversation history and workspace file edits to before `messageId`. */
   revertSession(sessionId: string, messageId: string): Promise<void>;
@@ -240,8 +242,12 @@ export function createAgentClient(opts: { base: string; fetch?: typeof fetch }):
     },
     async renameSession(id, title) { await call(PATHS.session(id), json("PATCH", { title })); },
     async deleteSession(id) { await call(PATHS.session(id), { method: "DELETE" }); },
-    async sendPrompt(sessionId, text) {
-      const r = await call<{ data: { id: string } }>(PATHS.prompt(sessionId), json("POST", { text }));
+    async sendPrompt(sessionId, text, files) {
+      const payload: Record<string, unknown> = { text };
+      if (files?.length) {
+        payload.files = files.map((file) => ({ uri: file.uri, ...(file.name ? { name: file.name } : {}) }));
+      }
+      const r = await call<{ data: { id: string } }>(PATHS.prompt(sessionId), json("POST", payload));
       return r.data.id;
     },
     async moveSession(sessionId, directory) {

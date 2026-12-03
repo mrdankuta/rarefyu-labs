@@ -711,4 +711,54 @@ describe("ChatController rewindAndResend and forkAndResend", () => {
     expect(cmdCalls).toBe(before + 1);
     ctl.dispose();
   });
+
+  test("send uploads attachments via host.uploadAttachment, sends files to prompt, and renders attachment chips", async () => {
+    const sentPrompts: { sid: string; text: string; files?: unknown }[] = [];
+    const { client } = makeClient({
+      sendPrompt: async (sid, text, files) => {
+        sentPrompts.push({ sid, text, files });
+        return "u_att";
+      },
+    });
+    const ctl = new ChatController("ws_att", client);
+    const uploads: { name: string; cwd: string }[] = [];
+    ctl.host = {
+      change: () => undefined,
+      resolution: () => undefined,
+      version: () => 0,
+      versions: () => new Map(),
+      hasBaseline: () => false,
+      syncNow: async () => {},
+      flushSaves: async () => {},
+      keep: async () => {},
+      undo: async () => {},
+      viewDiff: async () => {},
+      openFile: async () => {},
+      uploadAttachment: async (file, cwd) => {
+        uploads.push({ name: file.name, cwd });
+        return { path: `.lab/attachments/1-${file.name}`, name: file.name, mime: file.type || "image/png" };
+      },
+    };
+
+    await ctl.start();
+    const img = new File(["pngbytes"], "mockup.png", { type: "image/png" });
+    await ctl.send("", [img]);
+
+    expect(uploads).toEqual([{ name: "mockup.png", cwd: "" }]);
+    expect(sentPrompts).toEqual([
+      {
+        sid: "ses_1",
+        text: "Please inspect the attached file(s).",
+        files: [{ uri: ".lab/attachments/1-mockup.png", name: "mockup.png", mime: "image/png" }],
+      },
+    ]);
+    const userMsg = ctl.chat.messages.find((m) => m.kind === "user");
+    expect(userMsg).toMatchObject({
+      kind: "user",
+      id: "u_att",
+      text: "Please inspect the attached file(s).",
+      attachments: [{ name: "mockup.png", mime: "image/png" }],
+    });
+    ctl.dispose();
+  });
 });

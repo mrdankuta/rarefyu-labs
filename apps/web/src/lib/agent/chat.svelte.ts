@@ -3,8 +3,8 @@
 //
 // Resilience (#55): a dropped stream reconnects with backoff and re-syncs from history; a dead agent server is
 // restarted once automatically and then on request; every state maps to one plain-language status line (status.ts).
-import { createAgentClient, type AgentClient, type AgentStatus, type ConnState, type FormAnswer, type PaletteCommand, type SessionInfo, type VcsInfo } from "./api";
-import { addPendingUser, adoptUserId, applyEvent, failPendingUser, formFromPayload, mergeSnapshot, modelOf, newChatState, pushError, stateFromMessages, type AgentEvent } from "./events";
+import { createAgentClient, type AgentClient, type AgentStatus, type ConnState, type FormAnswer, type PaletteCommand, type PromptFileAttachment, type SessionInfo, type VcsInfo } from "./api";
+import { addPendingUser, adoptUserId, applyEvent, failPendingUser, formFromPayload, mergeSnapshot, modelOf, newChatState, pushError, stateFromMessages, type AgentEvent, type UiAttachment } from "./events";
 import { AgentApiError, mapRequestError, type UiError } from "./errors";
 import { permissionFromPayload } from "./permissions";
 import { filterTopLevelSessions } from "./sessions";
@@ -20,6 +20,11 @@ const RECONNECT_SHOW_MS = 1200;
 const AUTO_RESTART_WINDOW_MS = 120_000;
 
 let nid = 0;
+
+export interface ChatHost extends EditHost {
+  /** Upload a pasted/picked/dropped file into the active context directory for `POST /api/session/:id/prompt`. */
+  uploadAttachment?(file: File, cwd: string): Promise<{ path: string; name: string; mime: string }>;
+}
 
 export class ChatController {
   phase = $state<Phase>("idle");
@@ -64,7 +69,7 @@ export class ChatController {
   }
 
   /** The lab page's change tracking + editor (set by the page). Edit cards, editor refresh and save-before-send use it. */
-  host: EditHost | null = null;
+  host: ChatHost | null = null;
   /** Per turn: files the lab saw change while the agent worked (covers shell edits and deletes). */
   turnChanged = $state<Record<number, string[]>>({});
   private snap: Map<string, number> | null = null;
@@ -610,16 +615,28 @@ export class ChatController {
     } else pushError(this.chat, mapRequestError(e));
   }
 
-  private async dispatchPrompt(text: string): Promise<boolean> {
+  private async dispatchPrompt(text: string, attachments?: File[]): Promise<boolean> {
     let local: string | null = null;
     try {
+      let promptFiles: PromptFileAttachment[] | undefined;
+      let uiAttachments: UiAttachment[] | undefined;
+      if (attachments?.length) {
+        if (!this.host?.uploadAttachment) {
+          pushError(this.chat, { kind: "unknown", title: "Uploads are unavailable", hint: "Try again after reloading the workspace." });
+          return false;
+        }
+        const uploaded = await Promise.all(attachments.map((f) => this.host!.uploadAttachment!(f, this.cwd)));
+        promptFiles = uploaded.map((u) => ({ uri: u.path, name: u.name, mime: u.mime }));
+        uiAttachments = uploaded.map((u) => ({ name: u.name, mime: u.mime }));
+      }
       if (!this.sessionId) {
         const s = await this.client.createSession();
         this.sessionId = s.id;
         writeSessionId(this.workspaceId, s.id);
         this.sessions = [s, ...this.sessions.filter((x) => x.id !== s.id)];
       }
-      local = addPendingUser(this.chat, text);
+      const promptText = text || "Please inspect the attached file(s).";
+      local = addPendingUser(this.chat, promptText, uiAttachments);
       this.beginTurn();
       this.chat.running = true; // optimistic: the "working" indicator shows at once
       if (!this.activeSessions.has(this.sessionId)) {
@@ -628,7 +645,7 @@ export class ChatController {
         this.activeSessions = next;
       }
       this.syncReconcileTimer();
-      const serverId = await this.client.sendPrompt(this.sessionId, text);
+      const serverId = await this.client.sendPrompt(this.sessionId, promptText, promptFiles);
       adoptUserId(this.chat, local, serverId);
       return true;
     } catch (e) {
@@ -646,15 +663,16 @@ export class ChatController {
     }
   }
 
-  async send(raw: string) {
+  async send(raw: string, attachments?: File[]) {
     const text = raw.trim();
-    if (!text || this.chat.running || this.sending || this.phase !== "ready" || this.agent !== "up") return;
+    const hasFiles = Boolean(attachments && attachments.length > 0);
+    if ((!text && !hasFiles) || this.chat.running || this.sending || this.phase !== "ready" || this.agent !== "up") return;
     this.sending = true;
     this.chat.retry = null;
     try {
       // the agent must see what the student typed: get unsaved editor edits onto disk first
       try { await this.host?.flushSaves(); } catch { /* the lab reports a failed save itself */ }
-      await this.dispatchPrompt(text);
+      await this.dispatchPrompt(text, attachments);
     } finally { this.sending = false; }
   }
 

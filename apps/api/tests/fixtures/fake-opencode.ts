@@ -69,6 +69,16 @@ Bun.serve({
         }),
       );
     }
+    if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname) && req.method === "POST") {
+      return req.json().catch(() => null).then((body) =>
+        Response.json({
+          data: { id: "msg_1" },
+          body,
+          directoryQuery: url.searchParams.get("directory"),
+          directoryHeader: req.headers.get("x-opencode-directory"),
+        }),
+      );
+    }
     if (url.pathname === "/api/_stub/echo")
       return Response.json({
         authorization: req.headers.get("authorization"), cookie: req.headers.get("cookie"), host: req.headers.get("host"),
